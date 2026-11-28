@@ -15,6 +15,7 @@
 #include "identifier.hpp"
 #include "registry.hpp"
 #include "types.hpp"
+#include "validate.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -40,8 +41,15 @@ rmw_node_t * rmw_create_node(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     context, context->implementation_identifier,
     rmw_uds::identifier, return nullptr);
+  if (!rmw_uds::node_name_ok(name, namespace_)) {
+    return nullptr;
+  }
 
   auto * ctx = reinterpret_cast<rmw_uds::UdsContext *>(context->impl);
+  if (!ctx || ctx->is_shutdown.load()) {
+    RMW_SET_ERROR_MSG("context is not initialized or has been shut down");
+    return nullptr;
+  }
 
   // Create graph guard condition for this node
   rmw_guard_condition_t * graph_gc = rmw_create_guard_condition(context);

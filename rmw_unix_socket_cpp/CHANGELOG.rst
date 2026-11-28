@@ -12,6 +12,12 @@ Forthcoming
   definition no longer matched the header and the Rolling build farm failed
   with "conflicting declaration of C function". The parameter now follows the
   installed rmw version; jazzy and lyrical are unchanged.
+* **Bad arguments get the documented error codes instead of a crash.** A zeroed
+  allocator or output arrays that are not zero-initialized in the graph queries,
+  and a node from another RMW passed to ``rmw_destroy_*``, crashed the process.
+  Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
+  ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
+  code. test_rmw_implementation, rcl and rcl_action check all of these.
 
 0.6.0 (2026-11-18)
 ------------------
