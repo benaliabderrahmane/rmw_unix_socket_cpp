@@ -208,19 +208,22 @@ static constexpr int LAST_EVENT_TYPE =
 static bool is_subscription_type(rmw_event_type_t t)
 {
   return t == RMW_EVENT_MESSAGE_LOST || t == RMW_EVENT_SUBSCRIPTION_MATCHED ||
-         t == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE;
+         t == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE ||
+         t == RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE || t == RMW_EVENT_LIVELINESS_CHANGED;
 }
 
 static bool is_publisher_type(rmw_event_type_t t)
 {
-  return t == RMW_EVENT_PUBLICATION_MATCHED || t == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE;
+  return t == RMW_EVENT_PUBLICATION_MATCHED || t == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE ||
+         t == RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE;
 }
 
-// message_lost, matched and incompatible QoS need no clock; deadline and
-// liveliness do, and incompatible type is not reported yet. Every refused type
-// must be refused through *_event_init with RMW_RET_UNSUPPORTED, the one
-// failure rclcpp swallows (UnsupportedEventTypeException); any other failure
-// surfaces later, unhandled, when the executor registers its callback.
+// message_lost, matched, incompatible QoS and type, and liveliness changed (a
+// publisher is alive while its registry slot is) need no clock; deadlines and
+// liveliness lost do. Every refused type must be refused through
+// *_event_init with RMW_RET_UNSUPPORTED, the one failure rclcpp swallows
+// (UnsupportedEventTypeException); any other failure surfaces later,
+// unhandled, when the executor registers its callback.
 TEST_F(EventTest, OnlyClockFreeEventTypesAreSupported)
 {
   for (int i = 0; i <= LAST_EVENT_TYPE; ++i) {
@@ -383,7 +386,7 @@ TEST_F(EventTest, EventFiniOfAnUninitializedHandleIsANoOp)
 // being this function returning a failure with no message behind it.
 TEST_F(EventTest, EventSetCallbackReportsUnsupportedWithAMessage)
 {
-  rmw_event_t event = our_event(RMW_EVENT_LIVELINESS_CHANGED);
+  rmw_event_t event = our_event(RMW_EVENT_REQUESTED_DEADLINE_MISSED);
   EXPECT_EQ(RMW_RET_UNSUPPORTED, rmw_event_set_callback(&event, nullptr, nullptr));
   EXPECT_TRUE(rmw_error_is_set());
   rmw_reset_error();

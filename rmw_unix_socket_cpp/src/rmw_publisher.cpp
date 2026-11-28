@@ -167,7 +167,9 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
   if (pub_data) {
     // Releases this publisher's matched event state, and waits out a listener
     // recompute of it before the delete.
-    for (auto type : {RMW_EVENT_PUBLICATION_MATCHED, RMW_EVENT_OFFERED_QOS_INCOMPATIBLE}) {
+    for (auto type : {RMW_EVENT_PUBLICATION_MATCHED, RMW_EVENT_OFFERED_QOS_INCOMPATIBLE,
+        RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE})
+    {
       rmw_uds::forget_graph_events(pub_data->context, pub_data, type);
     }
     if (pub_data->context && pub_data->registry_index >= 0) {

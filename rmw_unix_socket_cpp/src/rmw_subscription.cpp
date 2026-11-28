@@ -317,7 +317,9 @@ rmw_ret_t rmw_destroy_subscription(
     rmw_uds::listener_unwatch(sub_data->context, sub_data->socket_fd);
     // Likewise for a listener recompute of its matched event, whose state it
     // releases.
-    for (auto type : {RMW_EVENT_SUBSCRIPTION_MATCHED, RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE}) {
+    for (auto type : {RMW_EVENT_SUBSCRIPTION_MATCHED, RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE,
+        RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE, RMW_EVENT_LIVELINESS_CHANGED})
+    {
       rmw_uds::forget_graph_events(sub_data->context, sub_data, type);
     }
     if (sub_data->context && sub_data->registry_index >= 0) {

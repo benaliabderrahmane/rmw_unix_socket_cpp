@@ -450,6 +450,7 @@ struct UdsPublisher
   std::recursive_mutex event_mutex;
   UdsMatchedState matched;
   UdsMatchedState incompatible;  // RMW_EVENT_OFFERED_QOS_INCOMPATIBLE
+  UdsMatchedState incompatible_type;  // RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE
 };
 
 // Subscription data
@@ -509,6 +510,8 @@ struct UdsSubscription
   std::recursive_mutex event_mutex;
   UdsMatchedState matched;
   UdsMatchedState incompatible;  // RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE
+  UdsMatchedState incompatible_type;  // RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE
+  UdsMatchedState liveliness;  // RMW_EVENT_LIVELINESS_CHANGED (see rmw_event.cpp)
   UdsMessageLostState message_lost;
   // message_lost: highest sequence number seen from each publisher GID.
   // Guarded by drain_mutex - only drain_endpoint() touches it - and never

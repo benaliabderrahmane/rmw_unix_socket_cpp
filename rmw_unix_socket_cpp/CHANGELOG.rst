@@ -17,6 +17,8 @@ Forthcoming
   against the existing peers as rmw_dds_common does.
 * **The incompatible-QoS events**, counting the same-type peers whose profile
   does not match and naming the first failing policy.
+* **The incompatible-type and liveliness-changed events.** A publisher is alive
+  while it is in the graph; no lease or manual assertion is tracked.
 
 **Changed**
 
@@ -24,6 +26,8 @@ Forthcoming
   same type with a compatible QoS profile exchange data, count as matched or get
   latched history: a best-effort publisher and a reliable subscription no longer
   exchange data. ``rmw_qos_profile_check_compatible`` follows rmw_dds_common.
+* **Graph event callbacks fire on every match and unmatch**, as the DDS RMWs do,
+  instead of once per untaken batch. One take still collects every change.
 
 **Fixed**
 
