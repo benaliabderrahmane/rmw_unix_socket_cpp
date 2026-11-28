@@ -5,6 +5,13 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Added**
+
+* **``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``**
+  (#87) answer from the registry on Lyrical and later, instead of the
+  ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
+  is one socket rather than a DDS reader/writer pair.
+
 **Fixed**
 
 * **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
