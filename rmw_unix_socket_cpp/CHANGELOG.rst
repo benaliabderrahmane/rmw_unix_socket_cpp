@@ -5,6 +5,15 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Changed**
+
+* **``rmw_init`` and ``rmw_context_fini`` follow the rmw contract.** ``rmw_init``
+  refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
+  context that was not shut down, and the init options calls refuse an invalid
+  allocator, a foreign source and a second fini, in rmw_fastrtps's order. rcl
+  already does all of this, so ROS applications are unaffected; code that calls
+  the RMW directly must set an enclave and shut down before finalizing.
+
 **Fixed**
 
 * **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made

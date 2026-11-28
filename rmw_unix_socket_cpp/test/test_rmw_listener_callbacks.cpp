@@ -25,6 +25,7 @@
 #include "test_msgs/msg/basic_types.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
+#include "rcutils/strdup.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
@@ -988,6 +989,7 @@ TEST_F(ListenerCallbackTest, RegisteringACallbackWhileTheContextShutsDownDoesNot
     // A private domain: this context is torn down mid-test and must not
     // disturb the fixture's registry.
     opts.domain_id = 97;
+    opts.enclave = rcutils_strdup("/", rcutils_get_default_allocator());
     ASSERT_EQ(RMW_RET_OK, rmw_init(&opts, &ctx));
 
     auto * n = rmw_create_node(&ctx, "shutdown_race", "/test_ns");

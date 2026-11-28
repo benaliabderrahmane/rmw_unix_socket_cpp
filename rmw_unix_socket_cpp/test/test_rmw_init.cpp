@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include "rcutils/strdup.h"
 #include "rmw/rmw.h"
 #include "rmw/init.h"
 #include "rmw/init_options.h"
@@ -55,6 +56,7 @@ TEST(RmwInitTest, InitShutdownLifecycle)
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
   options.domain_id = 96;
+  options.enclave = rcutils_strdup("/", allocator);
 
   rmw_context_t context = rmw_get_zero_initialized_context();
   ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
