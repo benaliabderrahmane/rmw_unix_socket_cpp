@@ -207,20 +207,25 @@ static constexpr int LAST_EVENT_TYPE =
 
 static bool is_subscription_type(rmw_event_type_t t)
 {
-  return t == RMW_EVENT_MESSAGE_LOST || t == RMW_EVENT_SUBSCRIPTION_MATCHED;
+  return t == RMW_EVENT_MESSAGE_LOST || t == RMW_EVENT_SUBSCRIPTION_MATCHED ||
+         t == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE;
 }
 
-// message_lost and both matched events need no clock; deadline and liveliness
-// do, and incompatible QoS and type would report a delivery failure this
-// transport does not have. Every refused type must be refused through
-// *_event_init with RMW_RET_UNSUPPORTED, the one failure rclcpp swallows
-// (UnsupportedEventTypeException); any other failure surfaces later,
-// unhandled, when the executor registers its callback.
+static bool is_publisher_type(rmw_event_type_t t)
+{
+  return t == RMW_EVENT_PUBLICATION_MATCHED || t == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE;
+}
+
+// message_lost, matched and incompatible QoS need no clock; deadline and
+// liveliness do, and incompatible type is not reported yet. Every refused type
+// must be refused through *_event_init with RMW_RET_UNSUPPORTED, the one
+// failure rclcpp swallows (UnsupportedEventTypeException); any other failure
+// surfaces later, unhandled, when the executor registers its callback.
 TEST_F(EventTest, OnlyClockFreeEventTypesAreSupported)
 {
   for (int i = 0; i <= LAST_EVENT_TYPE; ++i) {
     const auto type = static_cast<rmw_event_type_t>(i);
-    const bool expected = is_subscription_type(type) || type == RMW_EVENT_PUBLICATION_MATCHED;
+    const bool expected = is_subscription_type(type) || is_publisher_type(type);
     EXPECT_EQ(expected, rmw_event_type_is_supported(type)) << "event type " << i;
   }
 }
@@ -244,12 +249,12 @@ TEST_F(EventTest, SubscriptionEventInitAcceptsOnlyItsTypes)
   }
 }
 
-TEST_F(EventTest, PublisherEventInitAcceptsOnlyPublicationMatched)
+TEST_F(EventTest, PublisherEventInitAcceptsOnlyItsTypes)
 {
   for (int i = 0; i <= LAST_EVENT_TYPE; ++i) {
     const auto type = static_cast<rmw_event_type_t>(i);
     rmw_event_t event = rmw_get_zero_initialized_event();
-    if (type == RMW_EVENT_PUBLICATION_MATCHED) {
+    if (is_publisher_type(type)) {
       EXPECT_EQ(RMW_RET_OK, rmw_publisher_event_init(&event, pub, type));
       EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&event));
       continue;

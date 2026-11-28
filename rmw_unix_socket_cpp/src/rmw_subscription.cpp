@@ -23,6 +23,7 @@
 #include "transport.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -218,6 +219,9 @@ rmw_subscription_t * rmw_create_subscription(
       {
         continue;  // volatile, ring-less, or old-binary publisher: no cache
       }
+      if (!rmw_uds::endpoints_match(p.type_name, p.qos, sub_data->type_name, sub_data->qos)) {
+        continue;  // another type or incompatible QoS: not matched
+      }
       if (sub_data->ignore_local_publications) {
         rmw_uds::WireHeader gid_probe;
         std::memcpy(gid_probe.gid, p.gid, sizeof(gid_probe.gid));
@@ -313,7 +317,9 @@ rmw_ret_t rmw_destroy_subscription(
     rmw_uds::listener_unwatch(sub_data->context, sub_data->socket_fd);
     // Likewise for a listener recompute of its matched event, whose state it
     // releases.
-    rmw_uds::forget_graph_events(sub_data->context, sub_data, RMW_EVENT_SUBSCRIPTION_MATCHED);
+    for (auto type : {RMW_EVENT_SUBSCRIPTION_MATCHED, RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE}) {
+      rmw_uds::forget_graph_events(sub_data->context, sub_data, type);
+    }
     if (sub_data->context && sub_data->registry_index >= 0) {
       auto * header = rmw_uds::registry_header(sub_data->context->registry_ptr);
       rmw_uds::registry_remove(header, sub_data->registry_index);
@@ -648,7 +654,10 @@ rmw_ret_t rmw_subscription_count_matched_publishers(
   auto pubs = rmw_uds::registry_query(
     header, rmw_uds::ENTRY_PUBLISHER, sub_data->topic_name.c_str(), nullptr, nullptr);
 
-  *publisher_count = pubs.size();
+  *publisher_count = std::count_if(
+    pubs.begin(), pubs.end(), [sub_data](const rmw_uds::RegistryQueryResult & p) {
+      return rmw_uds::endpoints_match(p.type_name, p.qos, sub_data->type_name, sub_data->qos);
+    });
   return RMW_RET_OK;
 }
 

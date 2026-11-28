@@ -15,6 +15,15 @@ Forthcoming
   lifespan, liveliness and lease duration read as zero before. ``get_actual_qos``
   reports unspecified durations as infinite, and BEST_AVAILABLE is resolved
   against the existing peers as rmw_dds_common does.
+* **The incompatible-QoS events**, counting the same-type peers whose profile
+  does not match and naming the first failing policy.
+
+**Changed**
+
+* **Publishers and subscriptions match as DDS does** (#92). Only endpoints of the
+  same type with a compatible QoS profile exchange data, count as matched or get
+  latched history: a best-effort publisher and a reliable subscription no longer
+  exchange data. ``rmw_qos_profile_check_compatible`` follows rmw_dds_common.
 
 **Fixed**
 

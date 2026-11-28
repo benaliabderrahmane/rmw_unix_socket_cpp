@@ -15,9 +15,11 @@
 #ifndef QOS_HPP_
 #define QOS_HPP_
 
+#include <string>
 #include <vector>
 
 #include "registry.hpp"
+#include "rmw/qos_policy_kind.h"
 #include "rmw/qos_profiles.h"
 #include "rmw/time.h"
 #include "rmw/types.h"
@@ -113,6 +115,114 @@ inline rmw_qos_profile_t resolve_qos(
     }
   }
   return r;
+}
+
+// DDS compatibility rules (rmw_dds_common's qos_profile_check_compatible): ERROR when the publisher
+// offers less than the subscription requests, WARNING when a policy that is not resolved yet
+// (system default, unknown, best available) on either side may turn out incompatible.
+// `kind` gets the first incompatible policy; `reason` collects every finding. Unspecified
+// durations mean "none".
+inline rmw_qos_compatibility_type_t qos_compatibility(
+  const rmw_qos_profile_t & pub, const rmw_qos_profile_t & sub,
+  rmw_qos_policy_kind_t * kind = nullptr, std::string * reason = nullptr)
+{
+  rmw_qos_compatibility_type_t result = RMW_QOS_COMPATIBILITY_OK;
+  auto note = [&](const char * why) {
+      if (reason) {
+        *reason += (reason->empty() ? "" : "; ");
+        *reason += why;
+      }
+    };
+  auto error = [&](rmw_qos_policy_kind_t k, const char * why) {
+      if (result != RMW_QOS_COMPATIBILITY_ERROR && kind) {*kind = k;}
+      result = RMW_QOS_COMPATIBILITY_ERROR;
+      note(why);
+    };
+  const rmw_time_t best = RMW_QOS_DEADLINE_BEST_AVAILABLE;
+  // A subscription accepts a publisher whose period is no longer than its own.
+  auto shorter = [&](rmw_time_t s, rmw_time_t p) {
+      const rmw_time_t infinite = RMW_DURATION_INFINITE;
+      if (rmw_time_equal(s, best) || rmw_time_equal(p, best)) {return false;}
+      if (s.sec == 0 && s.nsec == 0) {s = infinite;}
+      if (p.sec == 0 && p.nsec == 0) {p = infinite;}
+      return qos_time_less(s, p);
+    };
+  if (pub.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT &&
+    sub.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE)
+  {
+    error(RMW_QOS_POLICY_RELIABILITY, "best effort publisher and reliable subscription");
+  }
+  if (pub.durability == RMW_QOS_POLICY_DURABILITY_VOLATILE &&
+    sub.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL)
+  {
+    error(RMW_QOS_POLICY_DURABILITY, "volatile publisher and transient local subscription");
+  }
+  if (shorter(sub.deadline, pub.deadline)) {
+    error(RMW_QOS_POLICY_DEADLINE, "subscription deadline is shorter than the publisher's");
+  }
+  if (pub.liveliness == RMW_QOS_POLICY_LIVELINESS_AUTOMATIC &&
+    sub.liveliness == RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_TOPIC)
+  {
+    error(RMW_QOS_POLICY_LIVELINESS, "automatic publisher and manual by topic subscription");
+  }
+  if (shorter(sub.liveliness_lease_duration, pub.liveliness_lease_duration)) {
+    // Reported as liveliness, as DDS does: it has no separate lease policy.
+    error(
+      RMW_QOS_POLICY_LIVELINESS,
+      "subscription liveliness lease duration is shorter than the publisher's");
+  }
+  if (result == RMW_QOS_COMPATIBILITY_ERROR) {
+    return result;
+  }
+  auto unresolved_rel = [](rmw_qos_reliability_policy_t p) {
+      return p == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
+             p == RMW_QOS_POLICY_RELIABILITY_UNKNOWN ||
+             p == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE;
+    };
+  auto unresolved_dur = [](rmw_qos_durability_policy_t p) {
+      return p == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT ||
+             p == RMW_QOS_POLICY_DURABILITY_UNKNOWN ||
+             p == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE;
+    };
+  auto unresolved_live = [](rmw_qos_liveliness_policy_t p) {
+      return p == RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT ||
+             p == RMW_QOS_POLICY_LIVELINESS_UNKNOWN ||
+             p == RMW_QOS_POLICY_LIVELINESS_BEST_AVAILABLE;
+    };
+  auto warn = [&](bool cond, const char * why) {
+      if (cond) {
+        result = RMW_QOS_COMPATIBILITY_WARNING;
+        note(why);
+      }
+    };
+  warn(
+    (unresolved_rel(pub.reliability) && unresolved_rel(sub.reliability)) ||
+    (unresolved_rel(pub.reliability) && sub.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE) ||
+    (unresolved_rel(sub.reliability) && pub.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT),
+    "reliability is not resolved yet and may be incompatible");
+  warn(
+    (unresolved_dur(pub.durability) && unresolved_dur(sub.durability)) ||
+    (unresolved_dur(pub.durability) &&
+    sub.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL) ||
+    (unresolved_dur(sub.durability) && pub.durability == RMW_QOS_POLICY_DURABILITY_VOLATILE),
+    "durability is not resolved yet and may be incompatible");
+  warn(
+    (unresolved_live(pub.liveliness) && unresolved_live(sub.liveliness)) ||
+    (unresolved_live(pub.liveliness) &&
+    sub.liveliness == RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_TOPIC) ||
+    (unresolved_live(sub.liveliness) && pub.liveliness == RMW_QOS_POLICY_LIVELINESS_AUTOMATIC),
+    "liveliness is not resolved yet and may be incompatible");
+  return result;
+}
+
+// A publisher and a subscription on one topic match when their types agree and
+// their QoS is compatible, as with DDS: only matched endpoints exchange data.
+inline bool endpoints_match(
+  const std::string & pub_type, const rmw_qos_profile_t & pub_qos,
+  const std::string & sub_type, const rmw_qos_profile_t & sub_qos)
+{
+  return pub_type == sub_type &&
+         qos_compatibility(pub_qos, sub_qos) != RMW_QOS_COMPATIBILITY_ERROR;
 }
 
 // The resolved QoS of the endpoints of `peer_type` on `topic`, needed only when `qos` asks for

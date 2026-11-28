@@ -34,6 +34,7 @@
 
 #include "rmw/event.h"
 #include "rmw/event_callback_type.h"
+#include "rmw/qos_policy_kind.h"
 #include "rmw/types.h"
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
 
@@ -238,6 +239,8 @@ struct UdsMatchedState
   int32_t current_count_change = 0;
   size_t unread = 0;
   UdsEventCallback cb;
+  // Incompatible-QoS state only: the policy that failed for the latest new peer.
+  rmw_qos_policy_kind_t last_policy_kind = RMW_QOS_POLICY_INVALID;
   // Counted in UdsContext::matched_events since the first event init on this
   // endpoint; released when the endpoint is destroyed.
   bool counted = false;
@@ -446,6 +449,7 @@ struct UdsPublisher
   // QoS status events. Recursive: an event callback may take its own event.
   std::recursive_mutex event_mutex;
   UdsMatchedState matched;
+  UdsMatchedState incompatible;  // RMW_EVENT_OFFERED_QOS_INCOMPATIBLE
 };
 
 // Subscription data
@@ -504,6 +508,7 @@ struct UdsSubscription
   // in rmw_event.cpp), so it never waits on a message callback's lock.
   std::recursive_mutex event_mutex;
   UdsMatchedState matched;
+  UdsMatchedState incompatible;  // RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE
   UdsMessageLostState message_lost;
   // message_lost: highest sequence number seen from each publisher GID.
   // Guarded by drain_mutex - only drain_endpoint() touches it - and never

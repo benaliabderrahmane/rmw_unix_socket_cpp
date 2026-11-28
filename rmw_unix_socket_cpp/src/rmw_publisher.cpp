@@ -21,6 +21,7 @@
 #include "transport.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -166,7 +167,9 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
   if (pub_data) {
     // Releases this publisher's matched event state, and waits out a listener
     // recompute of it before the delete.
-    rmw_uds::forget_graph_events(pub_data->context, pub_data, RMW_EVENT_PUBLICATION_MATCHED);
+    for (auto type : {RMW_EVENT_PUBLICATION_MATCHED, RMW_EVENT_OFFERED_QOS_INCOMPATIBLE}) {
+      rmw_uds::forget_graph_events(pub_data->context, pub_data, type);
+    }
     if (pub_data->context && pub_data->registry_index >= 0) {
       auto * header = rmw_uds::registry_header(pub_data->context->registry_ptr);
       rmw_uds::registry_remove(header, pub_data->registry_index);
@@ -212,7 +215,10 @@ refresh_subscribers(
     auto fresh = std::make_shared<std::vector<rmw_uds::CachedSubscriber>>();
     fresh->reserve(subs.size());
     for (const auto & s : subs) {
-      if (!s.socket_path.empty()) {
+      // Another type or incompatible QoS: not matched, so not delivered to (as with DDS).
+      if (!s.socket_path.empty() &&
+        rmw_uds::endpoints_match(pub_data->type_name, pub_data->qos, s.type_name, s.qos))
+      {
         fresh->push_back(
           {s.socket_path,
             rmw_uds::make_peer_label(
@@ -506,7 +512,10 @@ rmw_ret_t rmw_publisher_count_matched_subscriptions(
   auto subs = rmw_uds::registry_query(
     header, rmw_uds::ENTRY_SUBSCRIPTION, pub_data->topic_name.c_str(), nullptr, nullptr);
 
-  *subscription_count = subs.size();
+  *subscription_count = std::count_if(
+    subs.begin(), subs.end(), [pub_data](const rmw_uds::RegistryQueryResult & s) {
+      return rmw_uds::endpoints_match(pub_data->type_name, pub_data->qos, s.type_name, s.qos);
+    });
   return RMW_RET_OK;
 }
 
