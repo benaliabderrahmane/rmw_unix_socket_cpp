@@ -11,6 +11,10 @@ Forthcoming
   (#87) answer from the registry on Lyrical and later, instead of the
   ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
   is one socket rather than a DDS reader/writer pair.
+* **The graph reports the full QoS profile and the type hash.** Deadline,
+  lifespan, liveliness and lease duration read as zero before. ``get_actual_qos``
+  reports unspecified durations as infinite, and BEST_AVAILABLE is resolved
+  against the existing peers as rmw_dds_common does.
 
 **Fixed**
 
@@ -19,6 +23,12 @@ Forthcoming
   definition no longer matched the header and the Rolling build farm failed
   with "conflicting declaration of C function". The parameter now follows the
   installed rmw version; jazzy and lyrical are unchanged.
+
+**Upgrade notes**
+
+* **Registry layout v6.** Slots grow from 1168 to 1256 bytes (the registry from
+  about 38 to 41 MB). As with every layout change, each build replaces a registry
+  created by the other: upgrade every process on a host together.
 
 0.6.0 (2026-11-18)
 ------------------

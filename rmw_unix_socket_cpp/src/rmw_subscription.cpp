@@ -18,6 +18,7 @@
 #include "listener.hpp"
 #include "logging.hpp"
 #include "registry.hpp"
+#include "qos.hpp"
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
@@ -34,28 +35,6 @@
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
 #include "tracetools/tracetools.h"
-
-static rmw_qos_profile_t resolve_qos(const rmw_qos_profile_t * qos)
-{
-  rmw_qos_profile_t resolved = *qos;
-  if (resolved.history == RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT) {
-    resolved.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  }
-  if (resolved.depth == 0) {
-    resolved.depth = 10;
-  }
-  if (resolved.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
-    resolved.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE)
-  {
-    resolved.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
-  }
-  if (resolved.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT ||
-    resolved.durability == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE)
-  {
-    resolved.durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
-  }
-  return resolved;
-}
 
 static int64_t system_now_ns()
 {
@@ -146,7 +125,9 @@ rmw_subscription_t * rmw_create_subscription(
   sub_data->topic_name = topic_name;
   sub_data->type_name = rmw_uds::make_ros_type_name(
     callbacks->message_namespace_, callbacks->message_name_);
-  sub_data->qos = resolve_qos(qos_policies);
+  sub_data->qos = rmw_uds::resolve_qos(
+    *qos_policies, rmw_uds::QosSide::Subscription,
+    rmw_uds::peer_qos(ctx->registry_ptr, *qos_policies, rmw_uds::ENTRY_PUBLISHER, topic_name));
   sub_data->queue_depth = sub_data->qos.depth;
   sub_data->type_support = type_support;
   sub_data->callbacks = callbacks;
@@ -179,10 +160,9 @@ rmw_subscription_t * rmw_create_subscription(
   std::strncpy(entry.topic_name, topic_name, sizeof(entry.topic_name) - 1);
   std::strncpy(entry.type_name, sub_data->type_name.c_str(), sizeof(entry.type_name) - 1);
   std::strncpy(entry.socket_path, sub_data->socket_path.c_str(), sizeof(entry.socket_path) - 1);
-  entry.qos_reliability = static_cast<uint8_t>(sub_data->qos.reliability);
-  entry.qos_durability = static_cast<uint8_t>(sub_data->qos.durability);
-  entry.qos_history = static_cast<uint8_t>(sub_data->qos.history);
-  entry.qos_depth = static_cast<uint32_t>(sub_data->qos.depth);
+  rmw_uds::registry_entry_set_qos(
+    entry, sub_data->qos,
+    type_support->get_type_hash_func ? type_support->get_type_hash_func(type_support) : nullptr);
 
   sub_data->registry_index = rmw_uds::registry_add(header, entry);
 
