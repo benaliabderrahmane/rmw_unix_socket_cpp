@@ -143,6 +143,50 @@ static rmw_ret_t fill_names_and_types(
 extern "C"
 {
 
+// One registry query for names, namespaces and (when non-null) enclaves, so the
+// three arrays always describe the same set of nodes.
+static rmw_ret_t get_node_names_impl(
+  const rmw_node_t * node,
+  rcutils_string_array_t * node_names,
+  rcutils_string_array_t * node_namespaces,
+  rcutils_string_array_t * enclaves)
+{
+  auto * ctx = get_context(node);
+  auto nodes = query_all(ctx, rmw_uds::ENTRY_NODE);
+
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  auto fini_all = [&]() {
+      auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
+      auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
+      if (enclaves) {
+        auto _re [[maybe_unused]] = rcutils_string_array_fini(enclaves);
+      }
+    };
+  if (rcutils_string_array_init(node_names, nodes.size(), &alloc) != RCUTILS_RET_OK ||
+    rcutils_string_array_init(node_namespaces, nodes.size(), &alloc) != RCUTILS_RET_OK ||
+    (enclaves && rcutils_string_array_init(enclaves, nodes.size(), &alloc) != RCUTILS_RET_OK))
+  {
+    fini_all();
+    return RMW_RET_ERROR;
+  }
+
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    node_names->data[i] = rcutils_strdup(nodes[i].node_name.c_str(), alloc);
+    node_namespaces->data[i] = rcutils_strdup(nodes[i].node_namespace.c_str(), alloc);
+    // Node slots keep the enclave in topic_name (see rmw_create_node).
+    if (enclaves) {
+      enclaves->data[i] = rcutils_strdup(nodes[i].topic_name.c_str(), alloc);
+    }
+    if (!node_names->data[i] || !node_namespaces->data[i] || (enclaves && !enclaves->data[i])) {
+      fini_all();
+      RMW_SET_ERROR_MSG("failed to allocate node name/namespace/enclave");
+      return RMW_RET_BAD_ALLOC;
+    }
+  }
+
+  return RMW_RET_OK;
+}
+
 rmw_ret_t rmw_get_node_names(
   const rmw_node_t * node,
   rcutils_string_array_t * node_names,
@@ -154,31 +198,7 @@ rmw_ret_t rmw_get_node_names(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
-
-  auto * ctx = get_context(node);
-  auto nodes = query_all(ctx, rmw_uds::ENTRY_NODE);
-
-  rcutils_allocator_t alloc = rcutils_get_default_allocator();
-  auto ret = rcutils_string_array_init(node_names, nodes.size(), &alloc);
-  if (ret != RCUTILS_RET_OK) {return RMW_RET_ERROR;}
-  ret = rcutils_string_array_init(node_namespaces, nodes.size(), &alloc);
-  if (ret != RCUTILS_RET_OK) {
-    auto _r [[maybe_unused]] = rcutils_string_array_fini(node_names);
-    return RMW_RET_ERROR;
-  }
-
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    node_names->data[i] = rcutils_strdup(nodes[i].node_name.c_str(), alloc);
-    node_namespaces->data[i] = rcutils_strdup(nodes[i].node_namespace.c_str(), alloc);
-    if (!node_names->data[i] || !node_namespaces->data[i]) {
-      auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
-      auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
-      RMW_SET_ERROR_MSG("failed to allocate node name/namespace");
-      return RMW_RET_BAD_ALLOC;
-    }
-  }
-
-  return RMW_RET_OK;
+  return get_node_names_impl(node, node_names, node_namespaces, nullptr);
 }
 
 rmw_ret_t rmw_get_node_names_with_enclaves(
@@ -188,30 +208,13 @@ rmw_ret_t rmw_get_node_names_with_enclaves(
   rcutils_string_array_t * enclaves)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node_names, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node_namespaces, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(enclaves, RMW_RET_INVALID_ARGUMENT);
-
-  auto ret = rmw_get_node_names(node, node_names, node_namespaces);
-  if (ret != RMW_RET_OK) {return ret;}
-
-  rcutils_allocator_t alloc = rcutils_get_default_allocator();
-  auto ret2 = rcutils_string_array_init(enclaves, node_names->size, &alloc);
-  if (ret2 != RCUTILS_RET_OK) {
-    auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
-    auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
-    return RMW_RET_ERROR;
-  }
-
-  for (size_t i = 0; i < node_names->size; ++i) {
-    enclaves->data[i] = rcutils_strdup("/", alloc);
-    if (!enclaves->data[i]) {
-      auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
-      auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
-      auto _re [[maybe_unused]] = rcutils_string_array_fini(enclaves);
-      RMW_SET_ERROR_MSG("failed to allocate enclave");
-      return RMW_RET_BAD_ALLOC;
-    }
-  }
-  return RMW_RET_OK;
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  return get_node_names_impl(node, node_names, node_namespaces, enclaves);
 }
 
 rmw_ret_t rmw_count_publishers(

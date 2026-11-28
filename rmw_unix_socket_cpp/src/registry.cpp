@@ -688,6 +688,30 @@ void registry_cleanup_stale(RegistryHeader * header)
   }
 }
 
+void registry_remove_context(RegistryHeader * header, pid_t pid, uint64_t context_id)
+{
+  auto * slots = registry_slots(header);
+  uint32_t max = std::min(header->high_water_slot.load(std::memory_order_acquire),
+      std::min(header->max_entries, REGISTRY_MAX_ENTRIES));
+  for (uint32_t i = 0; i < max; ++i) {
+    RegistryEntrySlot snap;
+    if (!snapshot_slot(&slots[i], &snap) || snap.pid != pid) {
+      continue;
+    }
+    const uint8_t st = snap.state.load(std::memory_order_relaxed);
+    if (st != ENTRY_PUBLISHER && st != ENTRY_SUBSCRIPTION && st != ENTRY_SERVICE &&
+      st != ENTRY_CLIENT)
+    {
+      continue;
+    }
+    uint64_t id;
+    std::memcpy(&id, snap.gid + 8, sizeof(id));
+    if (id == context_id) {
+      registry_remove(header, static_cast<int32_t>(i));
+    }
+  }
+}
+
 uint64_t registry_generation(RegistryHeader * header)
 {
   return header->generation.load(std::memory_order_acquire);
