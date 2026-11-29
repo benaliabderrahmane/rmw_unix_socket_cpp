@@ -145,13 +145,15 @@ rmw_publisher_t * rmw_create_publisher(
 
   if (pub_data->registry_index < 0) {
     RMW_UDS_LOG_ERROR(
-      "registry full — cannot create publisher for topic '%s' (node=%s%s). "
-      "Increase REGISTRY_MAX_ENTRIES or check for slot leaks.",
+      "no free registry slot — cannot create publisher for topic '%s' (node=%s%s). "
+      "Free /dev/shm if it is full, otherwise increase REGISTRY_MAX_ENTRIES or check "
+      "for slot leaks.",
       topic_name,
       node_data->ns.c_str(), node_data->name.c_str());
     rmw_uds::tl_ring_close(pub_data->tl_ring);
     delete pub_data;
-    RMW_SET_ERROR_MSG("registry full — cannot create publisher");
+    RMW_SET_ERROR_MSG(
+      "no free registry slot (registry or /dev/shm full) — cannot create publisher");
     return nullptr;
   }
 

@@ -75,7 +75,7 @@ rmw_node_t * rmw_create_node(
   if (node_data->registry_index < 0) {
     auto _r [[maybe_unused]] = rmw_destroy_guard_condition(graph_gc);
     delete node_data;
-    RMW_SET_ERROR_MSG("registry full — cannot create node");
+    RMW_SET_ERROR_MSG("no free registry slot (registry or /dev/shm full) — cannot create node");
     return nullptr;
   }
 

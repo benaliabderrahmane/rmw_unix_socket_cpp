@@ -127,7 +127,7 @@ rmw_service_t * rmw_create_service(
   if (srv_data->registry_index < 0) {
     rmw_uds::close_socket(srv_data->socket_fd, srv_data->socket_path);
     delete srv_data;
-    RMW_SET_ERROR_MSG("registry full");
+    RMW_SET_ERROR_MSG("no free registry slot (registry or /dev/shm full)");
     return nullptr;
   }
 
