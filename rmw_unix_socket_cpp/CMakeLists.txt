@@ -78,6 +78,11 @@ if(RMW_HAS_LOCALHOST_ONLY)
   target_compile_definitions(rmw_unix_socket_cpp PRIVATE RMW_HAS_LOCALHOST_ONLY=1)
 endif()
 
+# rmw 7.11.4 (Rolling, ros2/rmw#437) made rmw_send_response's response const.
+if(rmw_VERSION VERSION_GREATER_EQUAL "7.11.4")
+  target_compile_definitions(rmw_unix_socket_cpp PRIVATE RMW_SEND_RESPONSE_CONST=1)
+endif()
+
 target_link_libraries(rmw_unix_socket_cpp PUBLIC
   rmw::rmw
 )

@@ -2,6 +2,17 @@
 Changelog for package rmw_unix_socket_cpp
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+
+**Fixed**
+
+* **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
+  ``rmw_send_response`` take a ``const void *`` response, so our ``void *``
+  definition no longer matched the header and the Rolling build farm failed
+  with "conflicting declaration of C function". The parameter now follows the
+  installed rmw version; jazzy and lyrical are unchanged.
+
 0.6.0 (2026-11-18)
 ------------------
 The EventsExecutor release, with the message_lost and matched QoS events,
