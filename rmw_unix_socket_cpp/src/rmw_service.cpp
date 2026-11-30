@@ -232,7 +232,11 @@ rmw_ret_t rmw_take_request(
 rmw_ret_t rmw_send_response(
   const rmw_service_t * service,
   rmw_request_id_t * request_header,
+#ifdef RMW_SEND_RESPONSE_CONST
+  const void * ros_response)
+#else
   void * ros_response)
+#endif
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(service, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(request_header, RMW_RET_INVALID_ARGUMENT);
