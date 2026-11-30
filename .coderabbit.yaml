@@ -1,0 +1,176 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit config for rmw_unix_socket_cpp: a ROS 2 RMW implementation
+# (C++ shared library; AF_UNIX datagram sockets, a /dev/shm registry and a
+# shared-memory payload ring; one branch released to jazzy, lyrical, rolling).
+# Goal: fewer comments, more real bugs. Style is left to linters and CI.
+#
+# Which copy is used: for a PR from a branch in this repo, CodeRabbit reads
+# this file from the PR's head branch. Feature branches start from devel, so
+# this file has to be on devel too, not only on main.
+#
+# Tuning loop (every ~2 weeks):
+#   1. Count the share of CodeRabbit comments that led to a code change.
+#   2. Under 30%: set profile to "quiet".
+#   3. Useful comments disappeared: go back to "chill", or narrow one instruction.
+#   4. Check what is really active: comment "@coderabbitai configuration" on a PR.
+# Change one thing at a time so you know what helped.
+
+language: "en-US"
+
+# Changes wording only, not volume. Max 250 characters.
+tone_instructions: "Be short and direct. State the risk in one sentence, then the fix. No praise, no filler. If you are not sure a finding is real, say what would confirm it."
+
+reviews:
+  # Biggest lever.
+  #   quiet     = critical + major inline
+  #   chill     = critical + major + minor inline (default)
+  #   assertive = everything, including nitpicks
+  profile: chill
+
+  # Keep the main summary, drop the extras.
+  high_level_summary: true
+  collapse_walkthrough: true
+  changed_files_summary: false
+  sequence_diagrams: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  estimate_code_review_effort: false
+  in_progress_fortune: false
+  poem: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    # PRs into main (the default branch) are always reviewed. Work lands on
+    # devel first (RELEASING.md), so review PRs into devel too. Entries are
+    # unanchored regexes: "devel" alone would also match "devel-foo".
+    base_branches:
+      - "^devel$"
+    auto_incremental_review: true
+    # Stop re-reviewing a PR that keeps getting pushes.
+    # Resume on a PR with "@coderabbitai resume".
+    auto_pause_after_reviewed_commits: 3
+    # Case-insensitive substring match on the PR title.
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT REVIEW"
+      # devel -> main release PRs (RELEASING.md titles them "Release vX.Y.Z"):
+      # every commit in them was already reviewed on its way into devel.
+      - "Release v"
+
+  # Exclusions only ("!" prefix). A single include pattern turns this into an allowlist.
+  # CHANGELOG.rst stays visible: the "Changelog entry" check below reads it.
+  path_filters:
+    # colcon output
+    - "!**/build/**"
+    - "!**/install/**"
+    - "!**/log/**"
+
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        - Comment only on issues that should block a merge: bugs, undefined behavior,
+          data races, memory or lifetime errors, security, data loss, API or ABI breaks.
+        - Do not comment on style, naming or formatting. clang-format and the ament linters cover them.
+        - If the same problem appears several times, mention it once and list the locations.
+        - Do not suggest adding comments, docstrings or logging unless their absence hides a bug.
+
+    # Brace globs like **/*.{cpp,hpp} are not documented, so each extension
+    # gets its own entry and reuses the same rules through a YAML anchor.
+    # Max 2000 characters per instructions block.
+    - path: "**/*.cpp"
+      instructions: &cpp_rules |
+        Concurrency (executor threads, the listener thread, other processes via /dev/shm):
+        - Flag atomics weaker than seq_cst with no comment saying why that order is enough.
+        - Flag data shared between threads, or between processes through shared memory, with no atomic or mutex.
+        - Flag compare_exchange_weak outside a retry loop, and slot or pointer reuse with no ABA guard (generation, tag).
+        - Flag a mutex held while calling a user callback (new message/request/response, events): callbacks may re-enter rmw_take* or rmw_wait.
+        - Flag two mutexes taken in different orders on different paths.
+        RMW API (extern "C" rmw_* functions):
+        - The signature must match rmw/rmw.h on jazzy, lyrical and rolling. Flag a change not gated on rmw_VERSION or a CMake probe.
+        - Flag a C++ exception that can escape an extern "C" function (allocation, std::string, container growth outside try/catch).
+        - Flag a missing RMW_CHECK_ARGUMENT_FOR_NULL or RMW_CHECK_TYPE_IDENTIFIERS_MATCH, an error return without RMW_SET_ERROR_MSG, or a return code rmw.h does not document.
+        Shared memory and sockets:
+        - Flag a change to a struct mapped in /dev/shm (registry, payload ring) without a layout version bump: processes built from different versions share it.
+        - Flag sizes, offsets or indices read from shared memory or a datagram and used without a bounds check: the peer may have crashed mid-write or run another version.
+        - Flag fd, mmap or shm leaks on error paths, and unhandled EINTR, EAGAIN or short sends.
+        Lifetime:
+        - Flag callbacks or threads that can outlive the node, endpoint or context whose data they use.
+        - Flag raw new or delete outside allocator code.
+    - path: "**/*.hpp"
+      instructions: *cpp_rules
+
+    - path: "**/CMakeLists.txt"
+      instructions: |
+        - Flag a find_package or target dependency with no matching <depend> in package.xml.
+        - Flag a library or executable target that is never installed.
+        - Flag an installed library that is not exported with ament_export_targets.
+        - An API compatibility gate (rmw_VERSION check, check_cxx_source_compiles probe) must
+          name the upstream release or PR it tracks and keep jazzy, lyrical and rolling building.
+
+    - path: "**/package.xml"
+      instructions: |
+        - Flag a <depend> that has no matching find_package in CMakeLists.txt, and the reverse.
+
+    - path: "**/test/**"
+      instructions: |
+        - Flag sleep calls used to wait for messages or threads. Suggest waiting on a
+          condition with a timeout instead.
+        - Flag tests that only pass if the machine is fast enough (wall-clock timing).
+        - The /dev/shm registry outlives a test run and is shared per domain. Flag a test that
+          assumes registry state (free slots, no holes, no other endpoints), and a test that
+          fills or corrupts the registry without its own RMW_TEST_DOMAIN_ID.
+        - Do not ask for more tests here.
+
+    - path: "**/CHANGELOG.rst"
+      instructions: |
+        - Format is checked by the release-metadata CI job. Do not comment on this file's
+          wording or format; it is only read by the "Changelog entry" check.
+
+    - path: ".github/workflows/**"
+      instructions: |
+        - Supported distros are jazzy, lyrical and rolling (RELEASING.md). Flag a CI or release
+          matrix that drops one of them or adds humble or kilted.
+
+  pre_merge_checks:
+    custom_checks:
+      - name: "Changelog entry"
+        mode: "warning"
+        instructions: |
+          RELEASING.md requires every PR that changes the package to add an entry under the
+          "Forthcoming" heading of rmw_unix_socket_cpp/CHANGELOG.rst.
+          Pass if the PR changes no file under rmw_unix_socket_cpp/src/,
+          rmw_unix_socket_cpp/CMakeLists.txt or rmw_unix_socket_cpp/package.xml.
+          Otherwise pass only if the PR adds at least one bullet under a "Forthcoming"
+          heading in rmw_unix_socket_cpp/CHANGELOG.rst. Fail otherwise.
+
+  tools:
+    # No .clang-tidy in the repo yet, so clang-tidy runs with its defaults.
+    # Add one so results match CI.
+    clang:
+      enabled: true
+    cppcheck:
+      enabled: true
+    shellcheck:
+      enabled: true
+    # Off: mostly prose and markdown nitpicks.
+    markdownlint:
+      enabled: false
+    languagetool:
+      enabled: false
+
+knowledge_base:
+  learnings:
+    # auto = repo learnings on public repos, org learnings on private repos.
+    scope: auto
+  code_guidelines:
+    enabled: true
+    # Added on top of the defaults (CLAUDE.md, AGENTS.md, .cursorrules, ...).
+    # DESIGN.md holds the threading, registry and shm-ring invariants;
+    # RELEASING.md holds the supported distros and the changelog rules.
+    filePatterns:
+      - "rmw_unix_socket_cpp/DESIGN.md"
+      - "RELEASING.md"
