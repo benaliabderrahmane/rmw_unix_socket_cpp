@@ -27,6 +27,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "test_msgs/msg/basic_types.hpp"
@@ -515,7 +516,7 @@ TEST_F(RmwUdsNodeTest, IgnoredLocalPublicationIsNotReportedAsTimeout)
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       test_msgs::msg::BasicTypes m;
       m.int32_value = 42;
-      rmw_publish(pub, &m, nullptr);
+      std::ignore = rmw_publish(pub, &m, nullptr);
     });
 
   rmw_subscriptions_t subscriptions;
@@ -599,7 +600,7 @@ TEST_F(RmwUdsNodeTest, InfiniteWaitNeverTimesOutOnIgnoredLocalPublication)
       "publication";
   }
 
-  rmw_trigger_guard_condition(gc);
+  std::ignore = rmw_trigger_guard_condition(gc);
   waiter.join();
   EXPECT_NE(RMW_RET_TIMEOUT, ret.load());
 

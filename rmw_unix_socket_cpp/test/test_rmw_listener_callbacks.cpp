@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <dirent.h>
@@ -843,7 +844,7 @@ TEST_F(ListenerCallbackTest, ASecondWaitSetDoesNotStealTheDeliveryWakeup)
       brief.sec = 0;
       brief.nsec = 2 * 1000 * 1000;
       while (!stop.load()) {
-        (void)rmw_wait(&idle_subs, nullptr, nullptr, nullptr, nullptr, thief_ws, &brief);
+        std::ignore = rmw_wait(&idle_subs, nullptr, nullptr, nullptr, nullptr, thief_ws, &brief);
       }
     });
 
@@ -915,7 +916,7 @@ TEST_F(ListenerCallbackTest, DestroyingWaitSetsWhileTheListenerDeliversIsSafe)
       while (!stop.load()) {
         test_msgs::msg::BasicTypes msg;
         msg.int32_value = i++;
-        (void)rmw_publish(pub, &msg, nullptr);
+        std::ignore = rmw_publish(pub, &msg, nullptr);
         std::this_thread::sleep_for(std::chrono::microseconds(200));
       }
     });
@@ -1011,8 +1012,8 @@ TEST_F(ListenerCallbackTest, RegisteringACallbackWhileTheContextShutsDownDoesNot
           while (!stop.load()) {
             // Both calls reach the listener. One landing between
             // listener_stop's unlock and its join is the crash.
-            (void)rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);
-            (void)rmw_subscription_set_on_new_message_callback(
+            std::ignore = rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);
+            std::ignore = rmw_subscription_set_on_new_message_callback(
               sub, CallbackCounter::fire, &counter);
           }
         });
@@ -1066,7 +1067,7 @@ TEST_F(ListenerCallbackTest, ConcurrentDrainsPreservePublisherOrder)
       for (int32_t i = 0; i < total; ++i) {
         test_msgs::msg::BasicTypes msg;
         msg.int32_value = i;
-        (void)rmw_publish(pub, &msg, nullptr);
+        std::ignore = rmw_publish(pub, &msg, nullptr);
       }
     });
 

@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <poll.h>
@@ -149,7 +150,7 @@ struct GraphWaiter
           void * arr[1] = {gc->data};
           rmw_guard_conditions_t gcs{1, arr};
           rmw_time_t timeout{0, 20000000};
-          (void)rmw_wait(nullptr, &gcs, nullptr, nullptr, nullptr, ws, &timeout);
+          std::ignore = rmw_wait(nullptr, &gcs, nullptr, nullptr, nullptr, ws, &timeout);
         }
       });
   }
@@ -157,7 +158,7 @@ struct GraphWaiter
   {
     stop.store(true);
     thread.join();
-    (void)rmw_destroy_wait_set(ws);
+    std::ignore = rmw_destroy_wait_set(ws);
   }
 };
 
@@ -513,7 +514,7 @@ TEST_F(EventTest, MatchedCallbackFiresWithNoThreadInWait)
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EventCounter counter;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
   // The existing match was paid out at registration, as one take credit.
   EXPECT_EQ(1u, counter.calls.load());
   EXPECT_EQ(1u, counter.events.load());
@@ -543,7 +544,7 @@ TEST_F(EventTest, ReRegisteringAMatchedCallbackDoesNotRepayIt)
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EventCounter counter;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
   EXPECT_EQ(1u, counter.calls.load());
   EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
@@ -568,7 +569,7 @@ TEST_F(EventTest, AChangeReadByAReRegistrationIsStillAnnounced)
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EventCounter counter;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
   rmw_matched_status_t st{};
   bool taken = false;
   ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));  // the existing match
@@ -576,7 +577,7 @@ TEST_F(EventTest, AChangeReadByAReRegistrationIsStillAnnounced)
   auto sub_opts = rmw_get_default_subscription_options();
   auto * second = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
   ASSERT_NE(nullptr, second);
-  OnExit destroy{[&]() {(void)rmw_destroy_subscription(node, second);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_subscription(node, second);}};
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
   EXPECT_TRUE(await_calls(counter, 2)) << "the re-registration absorbed the new match";
 
@@ -593,7 +594,7 @@ TEST_F(EventTest, AChangeReadByASecondHandlesInitIsStillAnnounced)
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EventCounter counter;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
   rmw_matched_status_t st{};
   bool taken = false;
   ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));  // the existing match
@@ -601,7 +602,7 @@ TEST_F(EventTest, AChangeReadByASecondHandlesInitIsStillAnnounced)
   auto sub_opts = rmw_get_default_subscription_options();
   auto * second = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
   ASSERT_NE(nullptr, second);
-  OnExit destroy{[&]() {(void)rmw_destroy_subscription(node, second);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_subscription(node, second);}};
   rmw_event_t other = rmw_get_zero_initialized_event();
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&other, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EXPECT_TRUE(await_calls(counter, 2)) << "the second init absorbed the new match";
@@ -683,8 +684,8 @@ TEST_F(EventTest, MessageLostCallbackFiresFromTheListenerDrain)
     RMW_RET_OK,
     rmw_subscription_set_on_new_message_callback(sub, EventCounter::fire, &messages));
   OnExit clear{[&]() {
-      (void)rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);
-      (void)rmw_event_set_callback(&ev, nullptr, nullptr);
+      std::ignore = rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);
+      std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);
     }};
 
   publish(1);
@@ -719,8 +720,8 @@ TEST_F(EventTest, EventCallbackFiresOncePerUntakenBatch)
     RMW_RET_OK,
     rmw_subscription_set_on_new_message_callback(sub, EventCounter::fire, &arrived));
   OnExit clear{[&]() {
-      (void)rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);
-      (void)rmw_event_set_callback(&ev, nullptr, nullptr);
+      std::ignore = rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);
+      std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);
     }};
   publish(1);
   ASSERT_TRUE(await_calls(arrived, 1));  // baseline
@@ -754,7 +755,7 @@ TEST_F(EventTest, MatchedCallbackFiresWhenAnotherWaitConsumesTheRing)
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EventCounter counter;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
   rmw_matched_status_t st{};
   bool taken = false;
   ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));  // the existing match
@@ -764,7 +765,7 @@ TEST_F(EventTest, MatchedCallbackFiresWhenAnotherWaitConsumesTheRing)
   auto sub_opts = rmw_get_default_subscription_options();
   auto * second = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
   ASSERT_NE(nullptr, second);
-  OnExit destroy{[&]() {(void)rmw_destroy_subscription(node, second);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_subscription(node, second);}};
   EXPECT_TRUE(await_calls(counter, 2)) << "a wait consumed the ring and the listener never heard";
 }
 
@@ -787,7 +788,7 @@ TEST_F(EventTest, MatchedWaitWakesWhenAnotherWaitConsumesTheRing)
       void * arr[1] = {&ev};
       rmw_events_t events{1, arr};
       rmw_time_t timeout{3, 0};
-      (void)rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
+      std::ignore = rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
       was_ready = arr[0] != nullptr;
     });
   OnExit join_waiter{[&]() {if (waiter.joinable()) {waiter.join();}}};
@@ -816,7 +817,7 @@ TEST_F(EventTest, ConcurrentPublishesOnOnePublisherAreNotLost)
   auto sub_opts = rmw_get_default_subscription_options();
   auto * counted = rmw_create_subscription(node, ts, "/event_test_topic", &deep, &sub_opts);
   ASSERT_NE(nullptr, counted);
-  OnExit destroy{[&]() {(void)rmw_destroy_subscription(node, counted);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_subscription(node, counted);}};
   rmw_event_t ev = rmw_get_zero_initialized_event();
   ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&ev, counted, RMW_EVENT_MESSAGE_LOST));
   EventCounter arrived;
@@ -824,7 +825,7 @@ TEST_F(EventTest, ConcurrentPublishesOnOnePublisherAreNotLost)
     RMW_RET_OK,
     rmw_subscription_set_on_new_message_callback(counted, EventCounter::fire, &arrived));
   OnExit clear{[&]() {
-      (void)rmw_subscription_set_on_new_message_callback(counted, nullptr, nullptr);
+      std::ignore = rmw_subscription_set_on_new_message_callback(counted, nullptr, nullptr);
     }};
 
   constexpr size_t per_thread = 2000;
@@ -832,7 +833,7 @@ TEST_F(EventTest, ConcurrentPublishesOnOnePublisherAreNotLost)
       test_msgs::msg::BasicTypes msg;
       for (size_t i = 0; i < per_thread; ++i) {
         msg.int32_value = static_cast<int32_t>(i);
-        (void)rmw_publish(pub, &msg, nullptr);
+        std::ignore = rmw_publish(pub, &msg, nullptr);
       }
     };
   std::thread a(burst);
@@ -860,7 +861,7 @@ TEST_F(EventTest, GapsFromAnIgnoredLocalPublisherAreNotLost)
   sub_opts.ignore_local_publications = true;
   auto * ignoring = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
   ASSERT_NE(nullptr, ignoring);
-  OnExit destroy{[&]() {(void)rmw_destroy_subscription(node, ignoring);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_subscription(node, ignoring);}};
   rmw_event_t ev = rmw_get_zero_initialized_event();
   ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&ev, ignoring, RMW_EVENT_MESSAGE_LOST));
 
@@ -872,7 +873,7 @@ TEST_F(EventTest, GapsFromAnIgnoredLocalPublisherAreNotLost)
   void * arr[1] = {ignoring->data};
   rmw_subscriptions_t subs{1, arr};
   rmw_time_t timeout{0, 200000000};  // drains both datagrams, takes nothing
-  (void)rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, ws, &timeout);
+  std::ignore = rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, ws, &timeout);
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
 
   rmw_message_lost_status_t st{};
@@ -892,7 +893,7 @@ TEST_F(EventTest, AMessageLostCallbackAloneWatchesTheSocket)
   ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&ev, sub, RMW_EVENT_MESSAGE_LOST));
   EventCounter lost;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &lost));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
 
   publish(1);
   skip_publications(pub, 3);
@@ -915,7 +916,7 @@ TEST_F(EventTest, AWaitHoldingOnlyAMessageLostEventFindsTheGap)
   ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&ev, sub, RMW_EVENT_MESSAGE_LOST));
   rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
   ASSERT_NE(nullptr, ws);
-  OnExit destroy{[&]() {(void)rmw_destroy_wait_set(ws);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_wait_set(ws);}};
   auto wait_on_event = [&](rmw_time_t timeout, bool & ready) {
       void * arr[1] = {&ev};
       rmw_events_t events{1, arr};
@@ -951,7 +952,7 @@ TEST_F(EventTest, AnUnresolvableShmDescriptorCountsAsLost)
   ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&ev, sub, RMW_EVENT_MESSAGE_LOST));
   EventCounter lost;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &lost));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
 
   rmw_uds::WireHeader hdr{};
   hdr.gid[0] = 0xAB;  // a publisher this subscription has never heard from
@@ -983,7 +984,7 @@ TEST_F(EventTest, HistoryDeliveredByTheLateJoinerPullIsNotLost)
   auto pub_opts = rmw_get_default_publisher_options();
   auto * tl_pub = rmw_create_publisher(node, ts, "/event_test_tl", &tl, &pub_opts);
   ASSERT_NE(nullptr, tl_pub);
-  OnExit destroy_pub{[&]() {(void)rmw_destroy_publisher(node, tl_pub);}};
+  OnExit destroy_pub{[&]() {std::ignore = rmw_destroy_publisher(node, tl_pub);}};
   test_msgs::msg::BasicTypes msg;
   for (int i = 0; i < 3; ++i) {
     ASSERT_EQ(RMW_RET_OK, rmw_publish(tl_pub, &msg, nullptr));
@@ -991,7 +992,7 @@ TEST_F(EventTest, HistoryDeliveredByTheLateJoinerPullIsNotLost)
   auto sub_opts = rmw_get_default_subscription_options();
   auto * tl_sub = rmw_create_subscription(node, ts, "/event_test_tl", &tl, &sub_opts);
   ASSERT_NE(nullptr, tl_sub);
-  OnExit destroy_sub{[&]() {(void)rmw_destroy_subscription(node, tl_sub);}};
+  OnExit destroy_sub{[&]() {std::ignore = rmw_destroy_subscription(node, tl_sub);}};
   auto * data = static_cast<rmw_uds::UdsSubscription *>(tl_sub->data);
 
   rmw_gid_t gid;
@@ -1045,11 +1046,11 @@ TEST_F(EventTest, AWaitWakesForALossAnotherThreadRecorded)
         void * arr[1] = {&ev};
         rmw_events_t events{1, arr};
         rmw_time_t timeout{1, 0};
-        (void)rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
+        std::ignore = rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
         if (arr[0]) {
           rmw_message_lost_status_t st{};
           bool taken = false;
-          (void)rmw_take_event(&ev, &st, &taken);
+          std::ignore = rmw_take_event(&ev, &st, &taken);
           reported.fetch_add(st.total_count_change);
         }
       }
@@ -1058,15 +1059,15 @@ TEST_F(EventTest, AWaitWakesForALossAnotherThreadRecorded)
       test_msgs::msg::BasicTypes msg;
       while (!stop.load()) {
         bool taken = false;
-        (void)rmw_take(sub, &msg, &taken, nullptr);
+        std::ignore = rmw_take(sub, &msg, &taken, nullptr);
       }
     });
   OnExit join{[&]() {
       stop.store(true);
       taker.join();
       waiter.join();  // within its 1 s timeout
-      (void)rmw_destroy_wait_set(ws);
-      (void)rmw_event_fini(&ev);
+      std::ignore = rmw_destroy_wait_set(ws);
+      std::ignore = rmw_event_fini(&ev);
     }};
 
   publish(0);  // baseline
@@ -1095,7 +1096,7 @@ TEST_F(EventTest, ASubscriptionThatJoinsMidPublishSeesNoFalseGap)
   auto sub_opts = rmw_get_default_subscription_options();
   std::vector<rmw_subscription_t *> bystanders;
   OnExit destroy{[&]() {
-      for (auto * b : bystanders) {(void)rmw_destroy_subscription(node, b);}
+      for (auto * b : bystanders) {std::ignore = rmw_destroy_subscription(node, b);}
     }};
   for (int i = 0; i < 16; ++i) {
     bystanders.push_back(rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts));
@@ -1110,7 +1111,7 @@ TEST_F(EventTest, ASubscriptionThatJoinsMidPublishSeesNoFalseGap)
     auto burst = [&]() {
         test_msgs::msg::BasicTypes msg;
         for (int i = 0; i < 25 && !stop.load(); ++i) {
-          (void)rmw_publish(pub, &msg, nullptr);
+          std::ignore = rmw_publish(pub, &msg, nullptr);
         }
       };
     std::vector<std::thread> publishers;
@@ -1175,7 +1176,7 @@ TEST_F(EventTest, AnEventOnlyWaitWakesTheWaitWhoseSocketItDrained)
         void * arr[1] = {&ev};
         rmw_events_t events{1, arr};
         rmw_time_t timeout{0, 1000000};
-        (void)rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, event_ws, &timeout);
+        std::ignore = rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, event_ws, &timeout);
       }
     });
   std::thread reader([&]() {
@@ -1184,10 +1185,10 @@ TEST_F(EventTest, AnEventOnlyWaitWakesTheWaitWhoseSocketItDrained)
         void * arr[1] = {sub->data};
         rmw_subscriptions_t subs{1, arr};
         rmw_time_t timeout{1, 0};
-        (void)rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, sub_ws, &timeout);
+        std::ignore = rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, sub_ws, &timeout);
         bool taken = true;
         while (arr[0] && taken) {
-          (void)rmw_take(sub, &msg, &taken, nullptr);
+          std::ignore = rmw_take(sub, &msg, &taken, nullptr);
           received.fetch_add(taken ? 1 : 0);
         }
       }
@@ -1196,9 +1197,9 @@ TEST_F(EventTest, AnEventOnlyWaitWakesTheWaitWhoseSocketItDrained)
       stop.store(true);
       drainer.join();
       reader.join();  // within its 1 s timeout
-      (void)rmw_destroy_wait_set(event_ws);
-      (void)rmw_destroy_wait_set(sub_ws);
-      (void)rmw_event_fini(&ev);
+      std::ignore = rmw_destroy_wait_set(event_ws);
+      std::ignore = rmw_destroy_wait_set(sub_ws);
+      std::ignore = rmw_event_fini(&ev);
     }};
 
   size_t late = 0;
@@ -1233,8 +1234,8 @@ TEST_F(EventTest, DestroyingTheLastMatchedCallbacksEndpointUnwatchesTheDoorbell)
   // callback pointing at `counter`, which the listener would later fire.
   OnExit cleanup{[&]() {
       if (other) {
-        (void)rmw_event_set_callback(&ev, nullptr, nullptr);
-        (void)rmw_destroy_publisher(node, other);
+        std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);
+        std::ignore = rmw_destroy_publisher(node, other);
       }
     }};
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, other, RMW_EVENT_PUBLICATION_MATCHED));
@@ -1292,7 +1293,7 @@ TEST_F(EventTest, AWaitThatSeesAGraphChangeDoesNotWaitForTheListener)
       void * arr[1] = {&ev};
       rmw_events_t events{1, arr};
       rmw_time_t timeout{0, 0};
-      (void)rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
+      std::ignore = rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
       returned.store(true);
     });
   for (int waited = 0; !returned.load() && waited < 2000; waited += 5) {
@@ -1347,9 +1348,9 @@ struct TakingCallback
     auto * self = const_cast<TakingCallback *>(static_cast<const TakingCallback *>(user_data));
     self->entered.store(true);
     test_msgs::msg::BasicTypes msg;
-    (void)rmw_publish(self->pub, &msg, nullptr);
+    std::ignore = rmw_publish(self->pub, &msg, nullptr);
     bool taken = false;
-    (void)rmw_take(self->sub, &msg, &taken, nullptr);
+    std::ignore = rmw_take(self->sub, &msg, &taken, nullptr);
   }
 };
 
@@ -1388,7 +1389,7 @@ TEST_F(EventTest, ALossCallbackThatTakesCannotDeadlockAMessageCallback)
   std::thread drainer([&]() {
       test_msgs::msg::BasicTypes msg;
       bool taken = false;
-      (void)rmw_take(sub, &msg, &taken, nullptr);  // finds the gap
+      std::ignore = rmw_take(sub, &msg, &taken, nullptr);  // finds the gap
     });
   for (int waited = 0; !cb.entered.load() && waited < 1000; waited += 5) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1420,7 +1421,7 @@ TEST_F(EventTest, AMatchedCallbackThatTakesCannotDeadlockAMessageCallback)
   auto pub_opts = rmw_get_default_publisher_options();
   auto * second = rmw_create_publisher(node, ts, "/event_test_topic", &qos, &pub_opts);
   ASSERT_NE(nullptr, second);  // a match nobody has read yet
-  OnExit destroy{[&]() {(void)rmw_destroy_publisher(node, second);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_publisher(node, second);}};
 
   // Installed directly, as above, so only the wait below reads the match.
   TakingCallback cb;
@@ -1442,7 +1443,7 @@ TEST_F(EventTest, AMatchedCallbackThatTakesCannotDeadlockAMessageCallback)
       void * arr[1] = {&ev};
       rmw_events_t events{1, arr};
       rmw_time_t timeout{0, 0};
-      (void)rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
+      std::ignore = rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
     });
   for (int waited = 0; !cb.entered.load() && waited < 1000; waited += 5) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1478,7 +1479,7 @@ TEST_F(EventTest, ALossWithNoMessageLostEventWakesNoWaitSet)
 {
   rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
   ASSERT_NE(nullptr, ws);
-  OnExit destroy{[&]() {(void)rmw_destroy_wait_set(ws);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_wait_set(ws);}};
   test_msgs::msg::BasicTypes msg;
   bool taken = false;
   publish(1);
@@ -1511,7 +1512,7 @@ TEST_F(EventTest, AWaitDoesNotSignalItsOwnDeliveryFd)
 
   rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
   ASSERT_NE(nullptr, ws);
-  OnExit destroy{[&]() {(void)rmw_destroy_wait_set(ws);}};
+  OnExit destroy{[&]() {std::ignore = rmw_destroy_wait_set(ws);}};
   void * ev_arr[1] = {&ev};
   rmw_events_t events{1, ev_arr};
   rmw_time_t timeout{2, 0};
@@ -1532,7 +1533,7 @@ TEST_F(EventTest, AMatchedCallbackWithNoDoorbellSocketDoesNotPollForOne)
   rmw_event_t ev = rmw_get_zero_initialized_event();
   EventCounter counter;
   OnExit restore{[&]() {
-      (void)rmw_event_set_callback(&ev, nullptr, nullptr);
+      std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);
       ctx->doorbell_fd = doorbell_fd;
     }};
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
@@ -1627,7 +1628,7 @@ TEST_F(RegistryFullEventTest, AMatchedCallbackRegisteredWhileTheRegistryIsFullHe
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EventCounter counter;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
   ASSERT_FALSE(ctx()->doorbell_registered.load()) << "the registry was not full";
   ASSERT_TRUE(await_calls(counter, 1));  // the existing match
   rmw_matched_status_t st{};
@@ -1640,11 +1641,11 @@ TEST_F(RegistryFullEventTest, AMatchedCallbackRegisteredWhileTheRegistryIsFullHe
   ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&sub_ev, sub, RMW_EVENT_SUBSCRIPTION_MATCHED));
   rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
   ASSERT_NE(nullptr, ws);
-  OnExit destroy_ws{[&]() {(void)rmw_destroy_wait_set(ws);}};
+  OnExit destroy_ws{[&]() {std::ignore = rmw_destroy_wait_set(ws);}};
   void * arr[1] = {&sub_ev};
   rmw_events_t events{1, arr};
   rmw_time_t timeout{0, 0};
-  (void)rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
+  std::ignore = rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout);
   ASSERT_TRUE(ctx()->doorbell_registered.load());
   ASSERT_TRUE(await_doorbell_watched()) << "the listener did not take the doorbell up";
 
@@ -1652,7 +1653,7 @@ TEST_F(RegistryFullEventTest, AMatchedCallbackRegisteredWhileTheRegistryIsFullHe
   auto sub_opts = rmw_get_default_subscription_options();
   auto * second = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
   ASSERT_NE(nullptr, second);
-  OnExit destroy_second{[&]() {(void)rmw_destroy_subscription(node, second);}};
+  OnExit destroy_second{[&]() {std::ignore = rmw_destroy_subscription(node, second);}};
   EXPECT_TRUE(await_calls(counter, before + 1))
     << "the matched callback stayed deaf after the doorbell was registered";
   EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&sub_ev));
@@ -1668,7 +1669,7 @@ TEST_F(RegistryFullEventTest, AWaitingMatchedCallbackRetriesTheDoorbellWithNothi
   ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
   EventCounter counter;
   ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
-  OnExit clear{[&]() {(void)rmw_event_set_callback(&ev, nullptr, nullptr);}};
+  OnExit clear{[&]() {std::ignore = rmw_event_set_callback(&ev, nullptr, nullptr);}};
   ASSERT_FALSE(ctx()->doorbell_registered.load()) << "the registry was not full";
   ASSERT_TRUE(await_calls(counter, 1));  // the existing match
   rmw_matched_status_t st{};
@@ -1682,7 +1683,9 @@ TEST_F(RegistryFullEventTest, AWaitingMatchedCallbackRetriesTheDoorbellWithNothi
   EventCounter messages;
   ASSERT_EQ(
     RMW_RET_OK, rmw_subscription_set_on_new_message_callback(sub, EventCounter::fire, &messages));
-  OnExit clear_messages{[&]() {(void)rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);}};
+  OnExit clear_messages{[&]() {
+      std::ignore = rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr);
+    }};
   publish(1);
   ASSERT_TRUE(await_calls(messages, 1));
 
@@ -1692,6 +1695,6 @@ TEST_F(RegistryFullEventTest, AWaitingMatchedCallbackRetriesTheDoorbellWithNothi
   auto sub_opts = rmw_get_default_subscription_options();
   auto * second = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
   ASSERT_NE(nullptr, second);
-  OnExit destroy_second{[&]() {(void)rmw_destroy_subscription(node, second);}};
+  OnExit destroy_second{[&]() {std::ignore = rmw_destroy_subscription(node, second);}};
   EXPECT_TRUE(await_calls(counter, before + 1));
 }
