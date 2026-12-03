@@ -32,6 +32,7 @@
 
 #include "test_msgs/msg/basic_types.hpp"
 
+#include "rcutils/strdup.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 
@@ -401,6 +402,7 @@ TEST_F(RmwUdsNodeTest, LatchedTopicSurvivesAnUnresponsiveParticipant)
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&opts2, allocator));
   opts2.domain_id = domain_id;
+  opts2.enclave = rcutils_strdup("/", allocator);
   rmw_context_t ctx2 = rmw_get_zero_initialized_context();
   ASSERT_EQ(RMW_RET_OK, rmw_init(&opts2, &ctx2));  // never waits, never drains
 

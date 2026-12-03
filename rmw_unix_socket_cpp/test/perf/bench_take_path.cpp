@@ -33,6 +33,7 @@
 #include <tuple>
 #include <vector>
 
+#include "rcutils/strdup.h"
 #include "rmw/rmw.h"
 #include "rmw/init.h"
 #include "rmw/init_options.h"
@@ -69,6 +70,7 @@ int main(int argc, char ** argv)
   rmw_context_t context = rmw_get_zero_initialized_context();
   if (rmw_init_options_init(&options, rcutils_get_default_allocator()) != RMW_RET_OK) {return 1;}
   options.domain_id = 95;  // private to this benchmark
+  options.enclave = rcutils_strdup("/", rcutils_get_default_allocator());
   if (rmw_init(&options, &context) != RMW_RET_OK) {return 1;}
   rmw_node_t * node = rmw_create_node(&context, "bench_take_path", "/");
   if (!node) {return 1;}
