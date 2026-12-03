@@ -7,7 +7,7 @@ Forthcoming
 
 **Changed**
 
-* **``rmw_init`` and ``rmw_context_fini`` follow the rmw contract.** ``rmw_init``
+* **Init and shutdown follow the rmw contract.** ``rmw_init``
   refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
   context that was not shut down, and the init options calls refuse an invalid
   allocator, a foreign source and a second fini, in rmw_fastrtps's order. rcl

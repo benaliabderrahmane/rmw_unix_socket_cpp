@@ -100,6 +100,13 @@ rmw_ret_t rmw_init_options_copy(
   }
   if (src->enclave) {
     dst->enclave = rcutils_strdup(src->enclave, src->allocator);
+    if (!dst->enclave) {
+      RMW_SET_ERROR_MSG("failed to copy enclave");
+      ret = rmw_discovery_options_fini(&dst->discovery_options);
+      (void)ret;
+      rmw_security_options_fini(&dst->security_options, &dst->allocator);
+      return RMW_RET_BAD_ALLOC;
+    }
   }
   return RMW_RET_OK;
 }
