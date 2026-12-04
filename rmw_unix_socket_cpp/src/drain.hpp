@@ -36,12 +36,12 @@ namespace rmw_uds
 // rmw_take_request() cannot grow one without limit.
 //
 // Deliberate: this makes the take path drop-oldest where it used to be
-// unbounded, so a client with >100 outstanding responses can lose the one it
-// is waiting on. rclcpp always waits before it takes, and rmw_wait was
-// already trimming to this bound on every call, so nothing that goes through
-// an executor changes. The only caller affected is one that polls
-// rmw_take_response() and never waits - and for that caller unbounded growth
-// is the worse failure of the two.
+// unbounded, so a client with more outstanding responses than its bound (its
+// depth, or this for KEEP_ALL) can lose the one it is waiting on. rclcpp
+// always waits before it takes, and rmw_wait trims to the same bound on every
+// call, so the take path drops nothing an executor would have kept. The only
+// caller affected is one that polls rmw_take_response() and never waits - and
+// for that caller unbounded growth is the worse failure of the two.
 static constexpr size_t SERVICE_QUEUE_DEPTH = 100;
 
 inline size_t service_queue_depth(const rmw_qos_profile_t & qos)

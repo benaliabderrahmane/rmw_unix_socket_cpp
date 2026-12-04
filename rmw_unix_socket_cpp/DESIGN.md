@@ -712,7 +712,7 @@ Both checks append to the `reason` buffer rather than overwrite, so when both mi
 | Policy | Status |
 |---|---|
 | `history` = KEEP_LAST | Enforced (subscription, service and client queues trimmed to `depth`) |
-| `history` = KEEP_ALL | Accepted, not enforced (treated as KEEP_LAST) |
+| `history` = KEEP_ALL | Accepted, not enforced (subscriptions treat it as KEEP_LAST; service and client queues keep up to 100 entries) |
 | `depth` | Enforced (subscription, service and client queues, and TRANSIENT_LOCAL cache size) |
 | `durability` = VOLATILE | Enforced (no caching, no replay) |
 | `durability` = TRANSIENT_LOCAL | Enforced (publisher caches last `depth`, replays to late joiners) |
