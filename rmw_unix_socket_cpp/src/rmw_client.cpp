@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <new>
 
 #include "rcutils/strdup.h"
 #include "rmw/allocators.h"
@@ -69,15 +70,19 @@ rmw_client_t * rmw_create_client(
     return nullptr;
   }
 
-  auto * cli_data = new (std::nothrow) rmw_uds::UdsClient();
-  if (!cli_data) {
+  // Out of memory in here fails the create.
+  rmw_uds::UdsClient * cli_data = nullptr;
+  try {
+    cli_data = new rmw_uds::UdsClient();
+    cli_data->gid.generate(ctx->context_id);
+    cli_data->service_name = service_name;
+    cli_data->type_name = rmw_uds::make_ros_type_name(sc.service_namespace, sc.service_name);
+    cli_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "cli");
+  } catch (const std::bad_alloc &) {
+    delete cli_data;
     RMW_SET_ERROR_MSG("failed to allocate client data");
     return nullptr;
   }
-
-  cli_data->gid.generate(ctx->context_id);
-  cli_data->service_name = service_name;
-  cli_data->type_name = rmw_uds::make_ros_type_name(sc.service_namespace, sc.service_name);
   cli_data->qos = rmw_uds::resolve_qos(*qos_policies, rmw_uds::QosSide::Service);
   cli_data->request_callbacks = sc.request;
   cli_data->response_callbacks = sc.response;
@@ -85,7 +90,6 @@ rmw_client_t * rmw_create_client(
   cli_data->node = node_data;
 
   // Create and bind socket for receiving responses
-  cli_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "cli");
   cli_data->socket_fd = rmw_uds::create_bound_socket(cli_data->socket_path);
   if (cli_data->socket_fd < 0) {
     delete cli_data;

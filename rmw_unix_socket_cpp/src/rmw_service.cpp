@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <new>
 
 #include "rcutils/strdup.h"
 #include "rmw/allocators.h"
@@ -67,15 +68,19 @@ rmw_service_t * rmw_create_service(
     return nullptr;
   }
 
-  auto * srv_data = new (std::nothrow) rmw_uds::UdsService();
-  if (!srv_data) {
+  // Out of memory in here fails the create.
+  rmw_uds::UdsService * srv_data = nullptr;
+  try {
+    srv_data = new rmw_uds::UdsService();
+    srv_data->gid.generate(ctx->context_id);
+    srv_data->service_name = service_name;
+    srv_data->type_name = rmw_uds::make_ros_type_name(sc.service_namespace, sc.service_name);
+    srv_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "srv");
+  } catch (const std::bad_alloc &) {
+    delete srv_data;
     RMW_SET_ERROR_MSG("failed to allocate service data");
     return nullptr;
   }
-
-  srv_data->gid.generate(ctx->context_id);
-  srv_data->service_name = service_name;
-  srv_data->type_name = rmw_uds::make_ros_type_name(sc.service_namespace, sc.service_name);
   srv_data->qos = rmw_uds::resolve_qos(*qos_profile, rmw_uds::QosSide::Service);
   srv_data->request_callbacks = sc.request;
   srv_data->response_callbacks = sc.response;
@@ -83,7 +88,6 @@ rmw_service_t * rmw_create_service(
   srv_data->node = node_data;
 
   // Create and bind socket
-  srv_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "srv");
   srv_data->socket_fd = rmw_uds::create_bound_socket(srv_data->socket_path);
   if (srv_data->socket_fd < 0) {
     delete srv_data;
