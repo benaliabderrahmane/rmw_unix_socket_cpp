@@ -284,6 +284,9 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
   // it and, if the version is still 0, initializes it. The kernel releases the
   // lock when its holder dies, so a creator that crashes mid-init leaves the
   // object to the next opener, and no two processes initialize it at once.
+  // But a child the creator forked while holding the lock keeps it until the
+  // child closes the file or exits; until then openers give up after
+  // REGISTRY_LOCK_TIMEOUT_MS.
   // Retries cover a stale object from an incompatible build (unlinked, then
   // recreated) and an object another opener unlinked meanwhile.
   for (int attempt = 0; attempt < 4; ++attempt) {
