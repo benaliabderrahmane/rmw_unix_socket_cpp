@@ -733,23 +733,31 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
 
 // A process without MADV_POPULATE_WRITE lists each mapping it commits whole, so
 // that its adds take EINVAL as committed. When the list is full, the open fails
-// instead of returning a mapping whose adds would then fail on EINVAL.
+// instead of returning a mapping whose adds would then fail on EINVAL, and
+// before it commits the registry, so the refusal takes no memory.
 TEST_F(RegistryTest, OpenWithoutPopulateWriteFailsOnceItCannotListTheMapping)
 {
+  char name[64];
+  std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
   pid_t child = fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
     if (!refuse_populate_write()) {
       _exit(77);
     }
-    for (int i = 0; i < 65; ++i) {  // one more than the list holds
-      void * ptr = nullptr;
-      size_t size = 0;
-      if (rmw_uds::registry_open(domain_id, &ptr, &size) < 0) {
-        _exit(0);
-      }
+    void * ptr = nullptr;
+    size_t size = 0;
+    int opened = 0;
+    while (opened < 65 && rmw_uds::registry_open(domain_id, &ptr, &size) >= 0) {
+      ++opened;
     }
-    _exit(1);
+    // 64 fill the list, or 63 when the fixture's own mapping was listed too.
+    if (opened < 63 || opened > 64) {
+      _exit(2);
+    }
+    // A fresh registry under the same name, for the next open to create.
+    shm_unlink(name);
+    _exit(rmw_uds::registry_open(domain_id, &ptr, &size) < 0 ? 0 : 1);
   }
   int status = 0;
   ASSERT_EQ(child, waitpid(child, &status, 0));
@@ -757,7 +765,12 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteFailsOnceItCannotListTheMapping)
   if (WEXITSTATUS(status) == 77) {
     GTEST_SKIP() << "cannot install a seccomp filter here";
   }
-  EXPECT_EQ(0, WEXITSTATUS(status)) << "every open succeeded, past the list's capacity";
+  ASSERT_EQ(0, WEXITSTATUS(status))
+    << "1: an open succeeded past the list's capacity; 2: the list did not hold 64";
+  // The refused open created that registry and committed its header only.
+  struct stat st;
+  ASSERT_EQ(0, stat((std::string("/dev/shm") + name).c_str(), &st));
+  EXPECT_LT(static_cast<int64_t>(st.st_blocks) * 512, 4 * 1024 * 1024);
 }
 
 // A seccomp filter installed after registry_open can refuse MADV_POPULATE_WRITE
