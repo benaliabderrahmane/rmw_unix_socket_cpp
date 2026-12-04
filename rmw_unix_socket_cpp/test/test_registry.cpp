@@ -615,6 +615,12 @@ TEST_F(RegistryTest, RegistryCommitsOnlyThePagesInUse)
 // on an uncommitted page raises SIGBUS on a full /dev/shm instead of failing.
 TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
 {
+  // Unmapped here, the registry stays sparse for the child to join, and is
+  // freed once the child unlinks it: two fully committed registries would not
+  // fit Docker's default 64 MB /dev/shm.
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
   pid_t child = fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
