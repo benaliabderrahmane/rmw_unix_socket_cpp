@@ -788,6 +788,52 @@ TEST_F(EventTest, AMatchedCallbackIsToldOfEveryMatchAndUnmatch)
   EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
 }
 
+// The same without the race: the publisher's event lock, which every recompute
+// holds, is held while two subscriptions join, so the listener (woken by their
+// registration) reads both in one recompute, and its one callback counts both.
+TEST_F(EventTest, OneRecomputeThatFindsTwoMatchesCountsBoth)
+{
+  rmw_event_t ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
+  EventCounter counter;
+  ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
+  OnExit clear{[&]() {EXPECT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, nullptr, nullptr));}};
+  rmw_matched_status_t st{};
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));  // the fixture's subscription
+  const size_t calls = counter.calls.load();
+  const size_t events = counter.events.load();
+
+  auto sub_opts = rmw_get_default_subscription_options();
+  rmw_subscription_t * a = nullptr;
+  rmw_subscription_t * b = nullptr;
+  OnExit destroy{[&]() {
+      for (auto * s : {a, b}) {
+        if (s) {
+          EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));
+        }
+      }
+    }};
+  {
+    // Creating a subscription takes neither this lock nor the listener's.
+    std::lock_guard<std::recursive_mutex> hold(
+      static_cast<rmw_uds::UdsPublisher *>(pub->data)->event_mutex);
+    a = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
+    b = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
+  }
+  ASSERT_NE(nullptr, a);
+  ASSERT_NE(nullptr, b);
+  ASSERT_TRUE(await_calls(counter, calls + 1)) << "the joins were not announced";
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(calls + 1, counter.calls.load()) << "the joins were not read by one recompute";
+  EXPECT_EQ(events + 2, counter.events.load()) << "one callback for two matches counted one";
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));
+  EXPECT_TRUE(taken);
+  EXPECT_EQ(3u, st.current_count);
+  EXPECT_EQ(2, st.current_count_change);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
+}
+
 // --- message_lost ----------------------------------------------------------
 
 // Skips the publisher's sequence numbers ahead, which is what a subscriber sees
