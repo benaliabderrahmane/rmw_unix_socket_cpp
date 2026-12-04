@@ -120,6 +120,7 @@ rmw_service_t * rmw_create_service(
   std::strncpy(entry.socket_path, srv_data->socket_path.c_str(), sizeof(entry.socket_path) - 1);
   entry.qos_reliability = static_cast<uint8_t>(srv_data->qos.reliability);
   entry.qos_durability = static_cast<uint8_t>(srv_data->qos.durability);
+  entry.qos_history = static_cast<uint8_t>(srv_data->qos.history);
   entry.qos_depth = static_cast<uint32_t>(srv_data->qos.depth);
 
   srv_data->registry_index = rmw_uds::registry_add(header, entry);
