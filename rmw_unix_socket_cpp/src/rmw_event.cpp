@@ -34,11 +34,10 @@
 #include "rmw/events_statuses/events_statuses.h"
 #include "rmw/rmw.h"
 
-// QoS status events. message_lost and the two matched events are reported;
-// everything else is refused, because deadline and liveliness need a clock
-// nothing here runs, and incompatible QoS and type would claim a delivery
-// failure this transport does not have (it sends to every subscriber on the
-// topic). See DESIGN.md, "QoS status events".
+// QoS status events. message_lost, the two matched events and the two
+// incompatible-QoS events are reported; everything else is refused, because
+// deadline and liveliness need a clock nothing here runs, and incompatible
+// type is not reported yet. See DESIGN.md, "QoS status events".
 
 namespace rmw_uds
 {
@@ -195,7 +194,9 @@ bool recompute(const MatchedRef & ref, bool notify)
   st.peers = std::move(now);
   st.generation = gen;
   st.computed = true;
-  if (added == 0 && removed == 0) {
+  // DDS reports an incompatible peer when it discovers one, never when one
+  // leaves: a departure changes no count it reports.
+  if (added == 0 && (removed == 0 || ref.want != PeerClass::Matched)) {
     return false;
   }
   st.total_count += added;
