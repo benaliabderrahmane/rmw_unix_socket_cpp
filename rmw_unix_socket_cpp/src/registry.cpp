@@ -270,29 +270,31 @@ static int finish_open(
   void ** out_ptr, size_t * out_size)
 {
   if (whole) {
+    // Listed before the commit, so a full list costs no tmpfs pages.
+    std::atomic<const void *> * listed = nullptr;
+    for (auto & m : whole_mappings) {
+      const void * empty = nullptr;
+      if (m.compare_exchange_strong(empty, ptr)) {
+        listed = &m;
+        break;
+      }
+    }
+    if (!listed) {
+      // Unlisted, an add that commits a new slot's page would fail on EINVAL.
+      RMW_UDS_LOG_ERROR(
+        "cannot map shared memory registry /dev/shm%s: this process has %zu registries "
+        "open without MADV_POPULATE_WRITE, the most it can track", name,
+        sizeof(whole_mappings) / sizeof(whole_mappings[0]));
+      munmap(ptr, size);
+      close(fd);
+      return -1;
+    }
     const int err = fallocate_registry(fd, size);
     if (err != 0) {
       RMW_UDS_LOG_ERROR(
         "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
         strerror(err));
-      munmap(ptr, size);
-      close(fd);
-      return -1;
-    }
-    bool listed = false;
-    for (auto & m : whole_mappings) {
-      const void * empty = nullptr;
-      if (m.compare_exchange_strong(empty, ptr)) {
-        listed = true;
-        break;
-      }
-    }
-    if (!listed) {
-      // Unlisted, its adds would take EINVAL for a refused commit.
-      RMW_UDS_LOG_ERROR(
-        "cannot map shared memory registry /dev/shm%s: this process has %zu registries "
-        "open without MADV_POPULATE_WRITE, the most it can track", name,
-        sizeof(whole_mappings) / sizeof(whole_mappings[0]));
+      listed->store(nullptr);
       munmap(ptr, size);
       close(fd);
       return -1;
