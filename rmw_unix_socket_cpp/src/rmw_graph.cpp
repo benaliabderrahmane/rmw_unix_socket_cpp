@@ -28,6 +28,9 @@
 #include "rmw/check_type_identifiers_match.h"
 #include "rmw/error_handling.h"
 #include "rmw/get_node_info_and_types.h"
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/get_service_endpoint_info.h"
+#endif
 #include "rmw/get_service_names_and_types.h"
 #include "rmw/get_topic_endpoint_info.h"
 #include "rmw/get_topic_names_and_types.h"
@@ -510,6 +513,8 @@ rmw_ret_t rmw_get_publishers_info_by_topic(
     if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_topic_type(&info, pubs[i].type_name.c_str(), allocator);
     if (r != RMW_RET_OK) {goto fail_pub;}
+    r = rmw_topic_endpoint_info_set_topic_type_hash(&info, &pubs[i].type_hash);
+    if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_endpoint_type(&info, RMW_ENDPOINT_PUBLISHER);
     if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_qos_profile(&info, &pubs[i].qos);
@@ -562,6 +567,8 @@ rmw_ret_t rmw_get_subscriptions_info_by_topic(
     if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_topic_type(&info, subs[i].type_name.c_str(), allocator);
     if (r != RMW_RET_OK) {goto fail_sub;}
+    r = rmw_topic_endpoint_info_set_topic_type_hash(&info, &subs[i].type_hash);
+    if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_endpoint_type(&info, RMW_ENDPOINT_SUBSCRIPTION);
     if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_qos_profile(&info, &subs[i].qos);
@@ -576,6 +583,78 @@ fail_sub:
   auto _rs [[maybe_unused]] = rmw_topic_endpoint_info_array_fini(subscriptions_info, allocator);
   return RMW_RET_ERROR;
 }
+
+#if __has_include("rmw/get_service_endpoint_info.h")
+// Lyrical and later. One endpoint per entity: a service or client is one socket, not a DDS
+// request/reply reader-writer pair.
+static rmw_ret_t get_info_by_service(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * service_name,
+  rmw_service_endpoint_info_array_t * info_array,
+  rmw_uds::RegistryEntryType entry_type,
+  rmw_endpoint_type_t endpoint_type)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(allocator, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(service_name, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(info_array, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
+  if (rmw_service_endpoint_info_array_check_zero(info_array) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+
+  auto entries = query_all(get_context(node), entry_type, service_name);
+  auto ret = rmw_service_endpoint_info_array_init_with_size(info_array, entries.size(), allocator);
+  if (ret != RMW_RET_OK) {return ret;}
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    auto & info = info_array->info_array[i];
+    const auto & e = entries[i];
+    if (rmw_service_endpoint_info_set_node_name(&info, e.node_name.c_str(), allocator) ||
+      rmw_service_endpoint_info_set_node_namespace(&info, e.node_namespace.c_str(), allocator) ||
+      rmw_service_endpoint_info_set_service_type(&info, e.type_name.c_str(), allocator) ||
+      rmw_service_endpoint_info_set_service_type_hash(&info, &e.type_hash) ||
+      rmw_service_endpoint_info_set_endpoint_type(&info, endpoint_type) ||
+      rmw_service_endpoint_info_set_endpoint_count(&info, 1) ||
+      rmw_service_endpoint_info_set_gids(&info, e.gid, 1, RMW_GID_STORAGE_SIZE, allocator) ||
+      rmw_service_endpoint_info_set_qos_profiles(&info, &e.qos, 1, allocator))
+    {
+      auto _r [[maybe_unused]] = rmw_service_endpoint_info_array_fini(info_array, allocator);
+      return RMW_RET_ERROR;
+    }
+  }
+  return RMW_RET_OK;
+}
+
+rmw_ret_t rmw_get_clients_info_by_service(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * service_name,
+  bool no_mangle,
+  rmw_service_endpoint_info_array_t * clients_info)
+{
+  (void)no_mangle;
+  return get_info_by_service(
+    node, allocator, service_name, clients_info, rmw_uds::ENTRY_CLIENT, RMW_ENDPOINT_CLIENT);
+}
+
+rmw_ret_t rmw_get_servers_info_by_service(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * service_name,
+  bool no_mangle,
+  rmw_service_endpoint_info_array_t * servers_info)
+{
+  (void)no_mangle;
+  return get_info_by_service(
+    node, allocator, service_name, servers_info, rmw_uds::ENTRY_SERVICE, RMW_ENDPOINT_SERVER);
+}
+#endif
 
 rmw_ret_t rmw_compare_gids_equal(
   const rmw_gid_t * gid1,

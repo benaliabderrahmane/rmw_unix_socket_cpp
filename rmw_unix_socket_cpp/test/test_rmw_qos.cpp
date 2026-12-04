@@ -63,6 +63,8 @@ protected:
     qos.depth = depth;
     qos.reliability = rel;
     qos.durability = dur;
+    // Explicit: a system-default liveliness on both sides is a possible incompatibility.
+    qos.liveliness = RMW_QOS_POLICY_LIVELINESS_AUTOMATIC;
     return qos;
   }
 };
@@ -783,15 +785,15 @@ TEST_F(QosTest, QosCompatibilityCheck)
       reliable, reliable, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, compat);
 
-  // Best effort pub + Reliable sub = Warning
+  // Best effort pub + Reliable sub = Error (DDS rules: they do not match)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       best_effort, reliable, &compat, reason, sizeof(reason)));
-  EXPECT_EQ(RMW_QOS_COMPATIBILITY_WARNING, compat);
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
 
-  // Volatile pub + Transient local sub = Warning
+  // Volatile pub + Transient local sub = Error
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       volatile_dur, transient, &compat, reason, sizeof(reason)));
-  EXPECT_EQ(RMW_QOS_COMPATIBILITY_WARNING, compat);
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
 
   // Transient local pub + Transient local sub = OK
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(

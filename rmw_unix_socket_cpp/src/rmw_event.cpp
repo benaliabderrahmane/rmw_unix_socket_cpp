@@ -24,6 +24,7 @@
 #include "identifier.hpp"
 #include "listener.hpp"
 #include "logging.hpp"
+#include "qos.hpp"
 #include "registry.hpp"
 #include "types.hpp"
 
@@ -49,9 +50,42 @@ bool is_matched_type(rmw_event_type_t type)
   return type == RMW_EVENT_PUBLICATION_MATCHED || type == RMW_EVENT_SUBSCRIPTION_MATCHED;
 }
 
+// What a peer on the topic is to this endpoint: matched (same type, compatible
+// QoS), or not matched for one reason. The type is checked first, as DDS does.
+enum class PeerClass { Matched, IncompatibleQos, IncompatibleType };
+
+bool is_qos_incompatible_type(rmw_event_type_t type)
+{
+  return type == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE ||
+         type == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE;
+}
+
+bool is_type_incompatible_type(rmw_event_type_t type)
+{
+  return type == RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE ||
+         type == RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE;
+}
+
+bool is_publisher_event(rmw_event_type_t type)
+{
+  return type == RMW_EVENT_PUBLICATION_MATCHED || type == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE ||
+         type == RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE;
+}
+
+// All of these are recomputed from the registry's peers on the topic, each
+// counting the peers of one class. LIVELINESS_CHANGED counts the matched
+// publishers: a publisher is alive while its registry slot is, and a dead
+// process's slots are reaped, so here losing liveliness is leaving the graph.
+// shortcut: no lease expiry or manual assertion tracking; upgrade with deadline events (U35).
+bool is_graph_type(rmw_event_type_t type)
+{
+  return is_matched_type(type) || is_qos_incompatible_type(type) ||
+         is_type_incompatible_type(type) || type == RMW_EVENT_LIVELINESS_CHANGED;
+}
+
 // A matched event's state, and what it is matched against: a publisher's
 // peers are the subscriptions on its topic and vice versa - exactly who a
-// publish reaches (refresh_subscribers matches on the topic alone).
+// publish reaches (refresh_subscribers matches with endpoints_match).
 struct MatchedRef
 {
   std::recursive_mutex * mutex;
@@ -60,18 +94,28 @@ struct MatchedRef
   const std::string * topic;
   RegistryEntryType peer_type;
   std::recursive_mutex * callbacks;  // see lock_callbacks; null for a publisher
+  const rmw_qos_profile_t * qos;     // the endpoint's own resolved QoS
+  const std::string * type_name;     // and its type
+  PeerClass want;                    // the peers this event counts
 };
 
 MatchedRef matched_of(void * endpoint, rmw_event_type_t type)
 {
-  if (type == RMW_EVENT_PUBLICATION_MATCHED) {
+  const PeerClass want = is_qos_incompatible_type(type) ? PeerClass::IncompatibleQos :
+    is_type_incompatible_type(type) ? PeerClass::IncompatibleType : PeerClass::Matched;
+  if (is_publisher_event(type)) {
     auto * pub = static_cast<UdsPublisher *>(endpoint);
-    return {&pub->event_mutex, &pub->matched, pub->context, &pub->topic_name,
-      ENTRY_SUBSCRIPTION, nullptr};
+    UdsMatchedState * st = want == PeerClass::IncompatibleQos ? &pub->incompatible :
+      want == PeerClass::IncompatibleType ? &pub->incompatible_type : &pub->matched;
+    return {&pub->event_mutex, st, pub->context, &pub->topic_name, ENTRY_SUBSCRIPTION, nullptr,
+      &pub->qos, &pub->type_name, want};
   }
   auto * sub = static_cast<UdsSubscription *>(endpoint);
-  return {&sub->event_mutex, &sub->matched, sub->context, &sub->topic_name, ENTRY_PUBLISHER,
-    &sub->callback_mutex};
+  UdsMatchedState * st = want == PeerClass::IncompatibleQos ? &sub->incompatible :
+    want == PeerClass::IncompatibleType ? &sub->incompatible_type :
+    type == RMW_EVENT_LIVELINESS_CHANGED ? &sub->liveliness : &sub->matched;
+  return {&sub->event_mutex, st, sub->context, &sub->topic_name, ENTRY_PUBLISHER,
+    &sub->callback_mutex, &sub->qos, &sub->type_name, want};
 }
 
 // A subscription runs its message callback under callback_mutex and its status
@@ -109,10 +153,28 @@ bool recompute(const MatchedRef & ref, bool notify)
     return false;
   }
   std::set<std::array<uint8_t, 16>> now;
+  rmw_qos_policy_kind_t new_kind = RMW_QOS_POLICY_INVALID;
   try {
     for (const auto & r : registry_query(header, ref.peer_type, ref.topic->c_str(), nullptr, nullptr)) {
+      const bool is_pub = ref.peer_type == ENTRY_SUBSCRIPTION;
+      rmw_qos_policy_kind_t kind = RMW_QOS_POLICY_INVALID;
+      PeerClass cls = PeerClass::Matched;
+      if (r.type_name != *ref.type_name) {
+        cls = PeerClass::IncompatibleType;
+      } else if (qos_compatibility(
+          is_pub ? *ref.qos : r.qos, is_pub ? r.qos : *ref.qos, &kind) ==
+        RMW_QOS_COMPATIBILITY_ERROR)
+      {
+        cls = PeerClass::IncompatibleQos;
+      }
+      if (cls != ref.want) {
+        continue;
+      }
       std::array<uint8_t, 16> gid;
       std::memcpy(gid.data(), r.gid, gid.size());
+      if (cls == PeerClass::IncompatibleQos && st.peers.count(gid) == 0) {
+        new_kind = kind;
+      }
       now.insert(gid);
     }
   } catch (const std::bad_alloc &) {
@@ -138,9 +200,15 @@ bool recompute(const MatchedRef & ref, bool notify)
   }
   st.total_count += added;
   st.total_count_change += added;
+  if (added > 0 && ref.want == PeerClass::IncompatibleQos) {
+    st.last_policy_kind = new_kind;
+  }
   st.current_count_change += static_cast<int32_t>(added) - static_cast<int32_t>(removed);
-  // One take credit per batch, as in record_message_lost.
-  if (st.unread++ == 0 && notify && st.cb.callback) {
+  // Every change is announced, as the DDS RMWs call back on each match and
+  // unmatch; one take still collects them all (a later take reports zero
+  // changes, which rcl and rclcpp accept). unread only says a take has news.
+  ++st.unread;
+  if (notify && st.cb.callback) {
     st.cb.callback(st.cb.user_data, 1);
   }
   return true;
@@ -156,7 +224,7 @@ bool event_init(
   rmw_event->implementation_identifier = identifier;
   rmw_event->data = endpoint;
   rmw_event->event_type = event_type;
-  if (is_matched_type(event_type)) {
+  if (is_graph_type(event_type)) {
     const MatchedRef ref = matched_of(endpoint, event_type);
     const auto callbacks = lock_callbacks(ref.callbacks);
     std::lock_guard<std::recursive_mutex> lock(*ref.mutex);
@@ -199,7 +267,7 @@ bool event_has_unread(const rmw_event_t * event)
     std::lock_guard<std::recursive_mutex> lock(sub->event_mutex);
     return sub->message_lost.unread > 0;
   }
-  if (is_matched_type(event->event_type)) {
+  if (is_graph_type(event->event_type)) {
     const MatchedRef ref = matched_of(event->data, event->event_type);
     const auto callbacks = lock_callbacks(ref.callbacks);
     std::lock_guard<std::recursive_mutex> lock(*ref.mutex);
@@ -211,7 +279,7 @@ bool event_has_unread(const rmw_event_t * event)
 
 bool event_is_graph_driven(const rmw_event_t * event)
 {
-  return is_matched_type(event->event_type);
+  return is_graph_type(event->event_type);
 }
 
 void record_message_lost(UdsSubscription * sub, size_t lost)
@@ -295,7 +363,8 @@ rmw_ret_t rmw_publisher_event_init(
     publisher, publisher->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   if (!rmw_uds::event_init(
-      rmw_event, publisher->data, event_type, event_type == RMW_EVENT_PUBLICATION_MATCHED))
+      rmw_event, publisher->data, event_type,
+      rmw_uds::is_publisher_event(event_type)))
   {
     return RMW_RET_UNSUPPORTED;
   }
@@ -313,7 +382,9 @@ rmw_ret_t rmw_subscription_event_init(
     subscription, subscription->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   const bool supported = event_type == RMW_EVENT_SUBSCRIPTION_MATCHED ||
-    event_type == RMW_EVENT_MESSAGE_LOST;
+    event_type == RMW_EVENT_MESSAGE_LOST || event_type == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE ||
+    event_type == RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE ||
+    event_type == RMW_EVENT_LIVELINESS_CHANGED;
   if (!rmw_uds::event_init(rmw_event, subscription->data, event_type, supported)) {
     return RMW_RET_UNSUPPORTED;
   }
@@ -343,6 +414,44 @@ rmw_ret_t rmw_take_event(
     auto * info = static_cast<rmw_message_lost_status_t *>(event_info);
     info->total_count = st.total_count;
     info->total_count_change = st.total_count_change;
+    st.total_count_change = 0;
+    st.unread = 0;
+    *taken = true;
+    return RMW_RET_OK;
+  }
+  if (event_handle->event_type == RMW_EVENT_LIVELINESS_CHANGED ||
+    rmw_uds::is_type_incompatible_type(event_handle->event_type))
+  {
+    const auto ref = rmw_uds::matched_of(event_handle->data, event_handle->event_type);
+    std::lock_guard<std::recursive_mutex> lock(*ref.mutex);
+    rmw_uds::recompute(ref, false);  // no callback: this take collects the change
+    auto & st = *ref.state;
+    if (event_handle->event_type == RMW_EVENT_LIVELINESS_CHANGED) {
+      auto * info = static_cast<rmw_liveliness_changed_status_t *>(event_info);
+      info->alive_count = static_cast<int32_t>(st.peers.size());
+      info->not_alive_count = 0;
+      info->alive_count_change = st.current_count_change;
+      info->not_alive_count_change = 0;
+    } else {
+      auto * info = static_cast<rmw_incompatible_type_status_t *>(event_info);
+      info->total_count = static_cast<int32_t>(st.total_count);
+      info->total_count_change = static_cast<int32_t>(st.total_count_change);
+    }
+    st.total_count_change = 0;
+    st.current_count_change = 0;
+    st.unread = 0;
+    *taken = true;
+    return RMW_RET_OK;
+  }
+  if (rmw_uds::is_qos_incompatible_type(event_handle->event_type)) {
+    const auto ref = rmw_uds::matched_of(event_handle->data, event_handle->event_type);
+    std::lock_guard<std::recursive_mutex> lock(*ref.mutex);
+    rmw_uds::recompute(ref, false);  // no callback: this take collects the change
+    auto & st = *ref.state;
+    auto * info = static_cast<rmw_qos_incompatible_event_status_t *>(event_info);
+    info->total_count = static_cast<int32_t>(st.total_count);
+    info->total_count_change = static_cast<int32_t>(st.total_count_change);
+    info->last_policy_kind = st.last_policy_kind;
     st.total_count_change = 0;
     st.unread = 0;
     *taken = true;
@@ -383,7 +492,7 @@ rmw_ret_t rmw_event_fini(rmw_event_t * event)
 
 bool rmw_event_type_is_supported(rmw_event_type_t event_type)
 {
-  return event_type == RMW_EVENT_MESSAGE_LOST || rmw_uds::is_matched_type(event_type);
+  return event_type == RMW_EVENT_MESSAGE_LOST || rmw_uds::is_graph_type(event_type);
 }
 
 rmw_ret_t rmw_event_set_callback(

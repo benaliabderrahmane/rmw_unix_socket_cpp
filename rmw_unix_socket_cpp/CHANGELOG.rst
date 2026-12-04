@@ -13,6 +13,27 @@ Forthcoming
   allocator, a foreign source and a second fini, in rmw_fastrtps's order. rcl
   already does all of this, so ROS applications are unaffected; code that calls
   the RMW directly must set an enclave and shut down before finalizing.
+* **Publishers and subscriptions match as DDS does** (#92). Only endpoints of the
+  same type with a compatible QoS profile exchange data, count as matched or get
+  latched history: a best-effort publisher and a reliable subscription no longer
+  exchange data. ``rmw_qos_profile_check_compatible`` follows rmw_dds_common.
+* **Graph event callbacks fire on every match and unmatch**, as the DDS RMWs do,
+  instead of once per untaken batch. One take still collects every change.
+
+**Added**
+
+* **``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``**
+  (#87) answer from the registry on Lyrical and later, instead of the
+  ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
+  is one socket rather than a DDS reader/writer pair.
+* **The graph reports the full QoS profile and the type hash.** Deadline,
+  lifespan, liveliness and lease duration read as zero before. ``get_actual_qos``
+  reports unspecified durations as infinite, and BEST_AVAILABLE is resolved
+  against the existing peers as rmw_dds_common does.
+* **The incompatible-QoS events**, counting the same-type peers whose profile
+  does not match and naming the first failing policy.
+* **The incompatible-type and liveliness-changed events.** A publisher is alive
+  while it is in the graph; no lease or manual assertion is tracked.
 
 **Fixed**
 
@@ -28,7 +49,7 @@ Forthcoming
   ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
   code. test_rmw_implementation, rcl and rcl_action check all of these.
 * **The registry fits Docker's default 64 MB /dev/shm.** On Linux 5.14 and later
-  it no longer zero-fills its ~38 MB at open, so it takes only the pages in use.
+  it no longer zero-fills its ~41 MB at open, so it takes only the pages in use.
   The build.ros2.org devel jobs died with SIGBUS on the second domain, and a
   container no longer needs ``--shm-size=1g`` for the registry. A full
   ``/dev/shm`` now makes ``rmw_init`` or the entity creation fail instead of
@@ -59,6 +80,12 @@ Forthcoming
   with this version can erase this version's registrations when the domain's
   registry is first created, and on a full ``/dev/shm`` it can die with SIGBUS,
   since this version no longer commits the whole registry.
+
+**Upgrade notes**
+
+* **Registry layout v6.** Slots grow from 1168 to 1256 bytes (the registry from
+  about 38 to 41 MB). As with every layout change, each build replaces a registry
+  created by the other: upgrade every process on a host together.
 
 0.6.0 (2026-11-18)
 ------------------

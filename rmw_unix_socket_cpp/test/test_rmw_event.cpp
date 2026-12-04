@@ -208,12 +208,20 @@ static constexpr int LAST_EVENT_TYPE =
 
 static bool is_subscription_type(rmw_event_type_t t)
 {
-  return t == RMW_EVENT_MESSAGE_LOST || t == RMW_EVENT_SUBSCRIPTION_MATCHED;
+  return t == RMW_EVENT_MESSAGE_LOST || t == RMW_EVENT_SUBSCRIPTION_MATCHED ||
+         t == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE ||
+         t == RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE || t == RMW_EVENT_LIVELINESS_CHANGED;
 }
 
-// message_lost and both matched events need no clock; deadline and liveliness
-// do, and incompatible QoS and type would report a delivery failure this
-// transport does not have. Every refused type must be refused through
+static bool is_publisher_type(rmw_event_type_t t)
+{
+  return t == RMW_EVENT_PUBLICATION_MATCHED || t == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE ||
+         t == RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE;
+}
+
+// message_lost, matched, incompatible QoS and type, and liveliness changed (a
+// publisher is alive while its registry slot is) need no clock; deadlines and
+// liveliness lost do. Every refused type must be refused through
 // *_event_init with RMW_RET_UNSUPPORTED, the one failure rclcpp swallows
 // (UnsupportedEventTypeException); any other failure surfaces later,
 // unhandled, when the executor registers its callback.
@@ -221,7 +229,7 @@ TEST_F(EventTest, OnlyClockFreeEventTypesAreSupported)
 {
   for (int i = 0; i <= LAST_EVENT_TYPE; ++i) {
     const auto type = static_cast<rmw_event_type_t>(i);
-    const bool expected = is_subscription_type(type) || type == RMW_EVENT_PUBLICATION_MATCHED;
+    const bool expected = is_subscription_type(type) || is_publisher_type(type);
     EXPECT_EQ(expected, rmw_event_type_is_supported(type)) << "event type " << i;
   }
 }
@@ -245,12 +253,12 @@ TEST_F(EventTest, SubscriptionEventInitAcceptsOnlyItsTypes)
   }
 }
 
-TEST_F(EventTest, PublisherEventInitAcceptsOnlyPublicationMatched)
+TEST_F(EventTest, PublisherEventInitAcceptsOnlyItsTypes)
 {
   for (int i = 0; i <= LAST_EVENT_TYPE; ++i) {
     const auto type = static_cast<rmw_event_type_t>(i);
     rmw_event_t event = rmw_get_zero_initialized_event();
-    if (type == RMW_EVENT_PUBLICATION_MATCHED) {
+    if (is_publisher_type(type)) {
       EXPECT_EQ(RMW_RET_OK, rmw_publisher_event_init(&event, pub, type));
       EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&event));
       continue;
@@ -379,7 +387,7 @@ TEST_F(EventTest, EventFiniOfAnUninitializedHandleIsANoOp)
 // being this function returning a failure with no message behind it.
 TEST_F(EventTest, EventSetCallbackReportsUnsupportedWithAMessage)
 {
-  rmw_event_t event = our_event(RMW_EVENT_LIVELINESS_CHANGED);
+  rmw_event_t event = our_event(RMW_EVENT_REQUESTED_DEADLINE_MISSED);
   EXPECT_EQ(RMW_RET_UNSUPPORTED, rmw_event_set_callback(&event, nullptr, nullptr));
   EXPECT_TRUE(rmw_error_is_set());
   rmw_reset_error();
