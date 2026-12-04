@@ -407,6 +407,34 @@ TEST_F(QosTest, TransientLocalLargeSampleWithoutLatchedCache)
   }
 }
 
+TEST_F(QosTest, TransientLocalUnlatchedSampleWithoutSubscriberSkipsRing)
+{
+  // A sample that is not latched and has no subscriber to go to is not staged in the
+  // publisher's shm ring, so the ring is never created.
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto live = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  const auto qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
+  // Loads the type support for the create below. A publisher, so not a recipient.
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * other = rmw_create_publisher(node, seq_ts, "/tl_no_recipient", &live, &pub_opts);
+  ASSERT_NE(nullptr, other);
+  auto * pub = create_publisher_without_latched_cache(node, seq_ts, "/tl_no_recipient", qos);
+  ASSERT_NE(nullptr, pub);
+  auto * pub_data = static_cast<rmw_uds::UdsPublisher *>(pub->data);
+  ASSERT_EQ(nullptr, pub_data->tl_ring.base) << "the latched cache was created";
+
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(rmw_uds::SHM_PAYLOAD_THRESHOLD);
+  EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  EXPECT_EQ(nullptr, pub_data->shm_ring.base) << "the sample was staged in the shm ring";
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, other));
+}
+
 TEST_F(QosTest, VolatileLargeMessageInlineFallbackWhenShmUnavailable)
 {
   // Ring-path counterpart of the TL test above: when shm staging is

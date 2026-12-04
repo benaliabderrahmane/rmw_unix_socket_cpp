@@ -311,7 +311,8 @@ static rmw_ret_t transient_local_publish(
     // staging or the slot failed), that segment is already destroyed, so the
     // sample goes out as a volatile publish sends it: through the
     // publisher's ring (shm_mutex, taken here under cache_mutex and nowhere
-    // the other way round), inline below the threshold or if shm fails.
+    // the other way round), inline below the threshold or if shm fails. With
+    // no subscriber to send to, nothing is staged in the ring.
     const uint8_t * wire_data = payload.data();
     size_t wire_size = payload.size();
     rmw_uds::ShmPayloadDescriptor ring_desc;
@@ -320,7 +321,7 @@ static rmw_ret_t transient_local_publish(
       hdr.payload_size = static_cast<uint32_t>(sizeof(staged_desc));
       wire_data = reinterpret_cast<const uint8_t *>(&staged_desc);
       wire_size = sizeof(staged_desc);
-    } else {
+    } else if (targets && !targets->empty()) {
       const auto wire = rmw_uds::shm_prepare_send(
         pub_data->shm_ring, pub_data->shm_mutex, pub_data->context->domain_id,
         payload.data(), payload.size(), hdr, ring_desc);
