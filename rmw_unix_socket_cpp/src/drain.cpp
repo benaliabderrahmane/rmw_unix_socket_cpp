@@ -284,7 +284,11 @@ size_t drain_endpoint(const DrainTarget & t)
           ++lost;
         }
         // Drops take the oldest entries; the unnotified ones are the newest.
+        // An overflow keeps the queue full, but a lapped drop shrinks it, and
+        // the credits of the entries it dropped are void: the executor spends
+        // them on takes that find nothing, which never lower credited.
         *t.unnotified = std::min(*t.unnotified, t.queue->size());
+        *t.credited = std::min(*t.credited, t.queue->size());
         if (payload.capacity() == 0) {
           take_spare();  // for the next datagram (a pinned one left it in place)
         }

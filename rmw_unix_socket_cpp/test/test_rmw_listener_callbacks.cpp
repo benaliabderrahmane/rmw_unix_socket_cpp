@@ -23,6 +23,7 @@
 #include <dirent.h>
 
 #include "test_msgs/msg/basic_types.hpp"
+#include "test_msgs/msg/unbounded_sequences.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
 #include "rmw/qos_profiles.h"
@@ -285,6 +286,61 @@ TEST_F(ListenerCallbackTest, BatchCountMatchesWhatCanBeTaken)
   EXPECT_EQ(takeable, events);
   EXPECT_GT(takeable, 0u);
   EXPECT_LE(takeable, qos.depth);
+  EXPECT_FALSE(counter.saw_zero.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// A ring record the publisher overwrote is dropped from the queue at drain
+// time, and the take credit it held goes with it. One 250 KiB publish laps
+// four queued 64 KiB records at once, so the queue shrinks below the credits
+// already handed out; the executor spends those credits on takes that find
+// nothing. If the dropped records kept their credits, every later message would
+// count against them and its callback would never come.
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  qos.depth = 20;  // more than the 15 ring records, so only lapping drops
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_lapped", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_lapped", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter));
+
+  // 15 records of 64 KiB fill the 1 MiB ring (SHM_RING_MIN_BYTES).
+  test_msgs::msg::UnboundedSequences small;
+  small.uint8_values.resize(64 * 1024);
+  for (int i = 0; i < 15; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
+  }
+  ASSERT_TRUE(await_events(counter, 15));
+  // Wraps to the ring's start and overwrites the four oldest records, still
+  // under a quarter of the ring, so the ring is not regrown.
+  test_msgs::msg::UnboundedSequences large;
+  large.uint8_values.resize(250 * 1000);
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &large, nullptr));
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  // The executor: one take per event it was told of.
+  const size_t credits = counter.events.load();
+  size_t taken_count = 0;
+  for (size_t i = 0; i < credits; ++i) {
+    test_msgs::msg::UnboundedSequences recv;
+    bool taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+    taken_count += taken ? 1 : 0;
+  }
+  // The scenario this pins: some credits found nothing because records lapped.
+  ASSERT_LT(taken_count, credits);
+
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
+  EXPECT_TRUE(await_events(counter, credits + 1));
   EXPECT_FALSE(counter.saw_zero.load());
 
   auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
