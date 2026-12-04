@@ -130,7 +130,7 @@ static_assert(offsetof(RegistryEntry, qos_depth) == 1160, "RegistryEntry layout 
 // Protocol (remove):
 //   1. CAS seq <even, as read> -> odd    (claims removal, begins teardown;
 //                                         loses race or slot rewritten => abort)
-//   2. state.store(RESERVED)             -> adders still claim only EMPTY
+//   2. state.store(RESERVED)             -> readers past step 4 skip the zeroed slot
 //   3. copy out socket_path; zero the payload with relaxed atomic stores
 //   4. seq.fetch_add(1)                  -> end teardown
 //   5. state.store(EMPTY, release)       -> only now is the slot reusable

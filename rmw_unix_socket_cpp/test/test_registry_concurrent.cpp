@@ -543,7 +543,9 @@ TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
 
 // Two sweeps of the same dead entry: if B reaps the slot and a live add of the
 // same type lands in it after A vetted the dead entry, A's claim must fail.
-// A claim by type alone succeeded there and tore down the live entry.
+// A claim by type alone succeeded there and tore down the live entry. The race
+// needs cores: against that claim this failed 4 runs in 5 on 20 cores and none
+// on 2 or 4, so on a small runner it guards little.
 TEST_F(RegistryConcurrentTest, ConcurrentSweepsNeverReapALiveReAdd)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
