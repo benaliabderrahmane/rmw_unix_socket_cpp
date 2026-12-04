@@ -27,6 +27,25 @@ Forthcoming
   Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
   ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
   code. test_rmw_implementation, rcl and rcl_action check all of these.
+* **The registry fits Docker's default 64 MB /dev/shm.** On Linux 5.14 and later
+  it no longer zero-fills its ~38 MB at open, so it takes only the pages in use.
+  The build.ros2.org devel jobs died with SIGBUS on the second domain, and a
+  container no longer needs ``--shm-size=1g`` for the registry. A full
+  ``/dev/shm`` now makes ``rmw_init`` or the entity creation fail instead of
+  killing the process. Older kernels zero-fill the registry as before, and a
+  process that locks its memory with ``mlockall`` still commits all of it.
+* **Processes starting a domain together no longer split it.** An exclusive
+  ``flock`` decides who sizes and initializes a new registry. Before, a process
+  that opened it before its creator had sized it took it for a stale one,
+  deleted it and created another, so processes started together could end up on
+  different registries. A held lock cannot hang ``rmw_init``: it fails after 2 s.
+
+**Upgrade notes**
+
+* Upgrade every process on a host together. A 0.6.0 process sharing a domain
+  with this version can erase this version's registrations when the domain's
+  registry is first created, and on a full ``/dev/shm`` it can die with SIGBUS,
+  since this version no longer commits the whole registry.
 
 0.6.0 (2026-11-18)
 ------------------

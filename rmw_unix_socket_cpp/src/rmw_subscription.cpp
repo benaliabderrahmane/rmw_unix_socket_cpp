@@ -193,12 +193,14 @@ rmw_subscription_t * rmw_create_subscription(
 
   if (sub_data->registry_index < 0) {
     RMW_UDS_LOG_ERROR(
-      "registry full — cannot create subscription for topic '%s' (node=%s%s). "
-      "Increase REGISTRY_MAX_ENTRIES or check for slot leaks.",
+      "no free registry slot — cannot create subscription for topic '%s' (node=%s%s). "
+      "Free /dev/shm if it is full, otherwise increase REGISTRY_MAX_ENTRIES or check "
+      "for slot leaks.",
       topic_name, node_data->ns.c_str(), node_data->name.c_str());
     rmw_uds::close_socket(sub_data->socket_fd, sub_data->socket_path);
     delete sub_data;
-    RMW_SET_ERROR_MSG("registry full — cannot create subscription");
+    RMW_SET_ERROR_MSG(
+      "no free registry slot (registry or /dev/shm full) — cannot create subscription");
     return nullptr;
   }
 

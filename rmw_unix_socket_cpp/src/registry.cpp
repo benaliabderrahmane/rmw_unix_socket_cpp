@@ -15,12 +15,14 @@
 #include "registry.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <sched.h>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -162,17 +164,35 @@ static size_t compute_registry_size()
   return sizeof(RegistryHeader) + REGISTRY_MAX_ENTRIES * sizeof(RegistryEntrySlot);
 }
 
-// Initialize a freshly-created shm region. Called by the unique creator.
-static void initialize_header(RegistryHeader * header, size_t total_size)
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23  // the kernel ABI value; older libc headers lack it
+#endif
+
+// A registry page takes tmpfs memory on its first access through the mapping,
+// read or write, and an access that finds /dev/shm full raises SIGBUS.
+// Committing the pages before touching them turns that into an error. Returns
+// 0 or the errno; EINVAL means the kernel lacks MADV_POPULATE_WRITE (before
+// 5.14), where the creator zero-fills the whole registry instead, as builds
+// before did (registry_open).
+static int commit_pages(void * addr, size_t len)
 {
-  // Zero the entire shm region. Cast to void* to suppress -Wclass-memaccess:
-  // the header has non-trivial members (atomics, pthread_mutex_t) that we
-  // (re-)initialize explicitly below; the slot array's atomics work fine when
-  // backed by zeroed memory.
-  std::memset(static_cast<void *>(header), 0, total_size);
+  const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~(page - 1);
+  const uintptr_t end = reinterpret_cast<uintptr_t>(addr) + len;
+  if (madvise(reinterpret_cast<void *>(start), end - start, MADV_POPULATE_WRITE) != 0) {
+    return errno;
+  }
+  return 0;
+}
+
+// Initialize a fresh shm region (version 0). Called with the registry's flock
+// held, so only one process at a time.
+static void initialize_header(RegistryHeader * header)
+{
+  // A new shm object is already zero-filled (generation and high_water_slot
+  // included); zeroing it again would commit the whole registry in tmpfs
+  // instead of only the pages in use.
   header->max_entries = REGISTRY_MAX_ENTRIES;
-  header->generation.store(0, std::memory_order_relaxed);
-  header->high_water_slot.store(0, std::memory_order_relaxed);
 
   pthread_mutexattr_t attr;
   pthread_mutexattr_init(&attr);
@@ -181,9 +201,47 @@ static void initialize_header(RegistryHeader * header, size_t total_size)
   pthread_mutex_init(&header->init_mutex, &attr);
   pthread_mutexattr_destroy(&attr);
 
-  // Publish version LAST with release ordering. Other processes spin on this
-  // field and only proceed once they see REGISTRY_VERSION.
+  // Publish version LAST with release ordering: openers use the registry only
+  // once they see REGISTRY_VERSION.
   header->version.store(REGISTRY_VERSION, std::memory_order_release);
+}
+
+// How long an opener waits for another to finish initializing, which takes
+// microseconds. A holder that keeps the lock longer is stuck (a debugger) or
+// hostile, and must not hang every rmw_init in the domain.
+static constexpr int REGISTRY_LOCK_TIMEOUT_MS = 2000;
+// How long an opener waits for a version-0 registry that another process
+// sized to be finished by a build that takes no lock (0.6.0 zero-fills it
+// first, which takes tens of milliseconds) before initializing it itself.
+static constexpr int REGISTRY_UNLOCKED_INIT_GRACE_MS = 100;
+
+enum class RegistryLock { Locked, Unavailable, TimedOut };
+
+static RegistryLock lock_registry(int fd, const char * name)
+{
+  const auto deadline =
+    std::chrono::steady_clock::now() + std::chrono::milliseconds(REGISTRY_LOCK_TIMEOUT_MS);
+  for (;;) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      return RegistryLock::Locked;
+    }
+    const int lock_err = errno;
+    if (lock_err != EWOULDBLOCK && lock_err != EINTR) {
+      // Locking refused (no lock permission in an AppArmor profile, a kernel
+      // without file locking): open it unlocked, as builds before the lock did.
+      RMW_UDS_LOG_WARN(
+        "cannot lock shared memory registry /dev/shm%s (%s); opening it unlocked",
+        name, strerror(lock_err));
+      return RegistryLock::Unavailable;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      RMW_UDS_LOG_ERROR(
+        "shared memory registry /dev/shm%s stayed locked for %d ms: another process "
+        "holds its flock", name, REGISTRY_LOCK_TIMEOUT_MS);
+      return RegistryLock::TimedOut;
+    }
+    usleep(1000);
+  }
 }
 
 int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
@@ -193,78 +251,162 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
 
   size_t total_size = compute_registry_size();
 
-  // We may need to retry once if we detect a stale shm file from an
-  // incompatible layout version (different REGISTRY_VERSION or different
-  // size). One retry is enough: after the unlink, the next O_CREAT|O_EXCL
-  // creates a fresh file at the right size.
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    bool we_created = false;
+  // An opener that finds the registry sized and initialized maps it without a
+  // lock. Otherwise it holds an exclusive flock on the object while it sizes
+  // it and, if the version is still 0, initializes it. The kernel releases the
+  // lock when its holder dies, so a creator that crashes mid-init leaves the
+  // object to the next opener, and no two processes initialize it at once.
+  // Retries cover a stale object from an incompatible build (unlinked, then
+  // recreated) and an object another opener unlinked meanwhile.
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    // O_EXCL first, then without O_CREAT: fs.protected_regular refuses
+    // O_CREAT on another user's existing file in /dev/shm, root included.
+    bool created = true;
     int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
-    if (fd >= 0) {
-      we_created = true;
-      if (ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
-        close(fd);
-        shm_unlink(name);
-        return -1;
-      }
-    } else if (errno == EEXIST) {
+    if (fd < 0 && errno == EEXIST) {
+      created = false;
       fd = shm_open(name, O_RDWR, 0666);
-      if (fd < 0) {
-        return -1;
+      if (fd < 0 && errno == ENOENT) {
+        continue;  // unlinked in between
       }
-      // Verify the existing file is sized for our layout. If not, it was
-      // created by an incompatible build of this RMW (different version or
-      // different REGISTRY_MAX_ENTRIES). mmap'ing past the actual file size
-      // would SIGBUS on first slot-array access, so we must reclaim the file.
-      struct stat st;
-      if (fstat(fd, &st) != 0) {
-        close(fd);
-        return -1;
-      }
-      if (static_cast<size_t>(st.st_size) != total_size) {
-        close(fd);
-        shm_unlink(name);
-        continue;  // retry create-exclusive
-      }
-    } else {
+    }
+    if (fd < 0) {
       return -1;
     }
-
-    void * ptr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (ptr == MAP_FAILED) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
       close(fd);
       return -1;
     }
 
-    auto * header = static_cast<RegistryHeader *>(ptr);
+    if (!created && static_cast<size_t>(st.st_size) == total_size) {
+      void * ptr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (ptr == MAP_FAILED) {
+        close(fd);
+        return -1;
+      }
+      const int err = commit_pages(ptr, sizeof(RegistryHeader));
+      if (err != 0 && err != EINVAL) {
+        RMW_UDS_LOG_ERROR(
+          "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
+          strerror(err));
+        munmap(ptr, total_size);
+        close(fd);
+        return -1;
+      }
+      if (static_cast<RegistryHeader *>(ptr)->version.load(std::memory_order_acquire) ==
+        REGISTRY_VERSION)
+      {
+        *out_ptr = ptr;
+        *out_size = total_size;
+        return fd;
+      }
+      munmap(ptr, total_size);
+    }
 
-    if (we_created) {
-      initialize_header(header, total_size);
-    } else {
-      // Wait for the creator to finish initializing. Bounded spin so we
-      // don't hang if the creator died mid-init.
-      bool initialized = false;
-      for (int i = 0; i < 10000; ++i) {
-        if (header->version.load(std::memory_order_acquire) == REGISTRY_VERSION) {
-          initialized = true;
-          break;
+    const RegistryLock lock = lock_registry(fd, name);
+    if (lock == RegistryLock::TimedOut) {
+      close(fd);
+      return -1;
+    }
+    // Unlock before every close: a child forked meanwhile would keep the lock.
+    auto unlock_close = [fd, lock]() {
+        if (lock == RegistryLock::Locked) {
+          flock(fd, LOCK_UN);
         }
-        sched_yield();
-      }
-      if (!initialized) {
-        uint32_t v = header->version.load(std::memory_order_acquire);
-        if (v != 0 && v != REGISTRY_VERSION) {
-          // File exists with the right size but a different layout-version
-          // tag (very rare: same struct sizes by coincidence, different
-          // semantics). Treat as stale, unlink, and retry.
-          munmap(ptr, total_size);
-          close(fd);
-          shm_unlink(name);
-          continue;
+        close(fd);
+      };
+    if (fstat(fd, &st) != 0) {
+      unlock_close();
+      return -1;
+    }
+    if (st.st_nlink == 0) {
+      // Another opener reclaimed this stale object while we waited for the
+      // lock; unlinking the name now would delete the fresh one it created.
+      unlock_close();
+      continue;
+    }
+    // Without the lock, reclaiming by name could delete the fresh registry
+    // another opener just created: report the stale object instead.
+    auto reclaim = [&]() {
+        if (lock != RegistryLock::Locked) {
+          RMW_UDS_LOG_ERROR(
+            "shared memory registry /dev/shm%s is from an incompatible build; remove it",
+            name);
+          unlock_close();
+          return false;
         }
-        // Best-effort init: creator crashed in the ~ms window during init.
-        initialize_header(header, total_size);
+        if (shm_unlink(name) != 0) {
+          RMW_UDS_LOG_ERROR(
+            "cannot remove stale shared memory registry /dev/shm%s from an incompatible "
+            "build: %s", name, strerror(errno));
+          unlock_close();
+          return false;
+        }
+        unlock_close();
+        return true;
+      };
+    const bool sized_by_other = static_cast<size_t>(st.st_size) == total_size && !created;
+    if (st.st_size == 0) {
+      // A new object, or one whose creator died before sizing it.
+      if (ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
+        unlock_close();
+        return -1;
       }
+    } else if (static_cast<size_t>(st.st_size) != total_size) {
+      // Created by an incompatible build of this RMW (different version or
+      // different REGISTRY_MAX_ENTRIES). mmap'ing past the actual file size
+      // would SIGBUS on first slot-array access, so we must reclaim the file.
+      if (!reclaim()) {
+        return -1;
+      }
+      continue;
+    }
+
+    void * ptr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+      unlock_close();
+      return -1;
+    }
+
+    // Commit the header before the first read of it (see commit_pages).
+    int err = commit_pages(ptr, sizeof(RegistryHeader));
+    if (err != 0 && err != EINVAL) {
+      RMW_UDS_LOG_ERROR(
+        "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
+        strerror(err));
+      munmap(ptr, total_size);
+      unlock_close();
+      return -1;
+    }
+    auto * header = static_cast<RegistryHeader *>(ptr);
+    uint32_t v = header->version.load(std::memory_order_acquire);
+    const auto grace_end = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(REGISTRY_UNLOCKED_INIT_GRACE_MS);
+    while (v == 0 && sized_by_other && std::chrono::steady_clock::now() < grace_end) {
+      usleep(1000);
+      v = header->version.load(std::memory_order_acquire);
+    }
+    if (v == 0) {
+      if (err == EINVAL) {
+        // Kernels without MADV_POPULATE_WRITE: zero-fill the whole registry, as
+        // builds before did, so no later access can fault on a new page. Cast
+        // to void* to suppress -Wclass-memaccess (initialize_header constructs
+        // the header's non-trivial members).
+        std::memset(static_cast<void *>(header), 0, total_size);
+      }
+      initialize_header(header);
+    } else if (v != REGISTRY_VERSION) {
+      // The right size but a different layout-version tag (very rare: same
+      // struct sizes by coincidence, different semantics). Treat as stale.
+      munmap(ptr, total_size);
+      if (!reclaim()) {
+        return -1;
+      }
+      continue;
+    }
+    if (lock == RegistryLock::Locked) {
+      flock(fd, LOCK_UN);
     }
 
     *out_ptr = ptr;
@@ -370,7 +512,20 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
   // hold exactly REGISTRY_MAX_ENTRIES entries whatever it says.
   const uint32_t max = std::min(header->max_entries, REGISTRY_MAX_ENTRIES);
 
+  // Slots below the high-water mark have been written, so their pages are
+  // committed; one at or above it may sit on a page nothing has touched yet.
+  const uint32_t touched = header->high_water_slot.load(std::memory_order_relaxed);
+
   for (uint32_t i = 0; i < max; ++i) {
+    // Commit before the CAS below, the slot's first access: a full /dev/shm
+    // then fails the add instead of killing the process mid-claim.
+    const int err = i >= touched ? commit_pages(&slots[i], sizeof(slots[i])) : 0;
+    if (err != 0 && err != EINVAL) {
+      RMW_UDS_LOG_ERROR_THROTTLE(
+        1000, "cannot commit a shared memory registry slot: %s (is /dev/shm full?)",
+        strerror(err));
+      return -1;
+    }
     uint8_t expected = ENTRY_EMPTY;
     // CAS state EMPTY -> RESERVED. Winner owns the slot, but readers still see
     // it as empty until we publish the real type below — so no reader can
