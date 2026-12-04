@@ -294,6 +294,48 @@ TEST_F(ListenerCallbackTest, BatchCountMatchesWhatCanBeTaken)
   auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
 }
 
+// A take pops the oldest entry, which may be one no callback was told of yet.
+// What is left must still be reported once and only once: here B is reported
+// to the first callback, and a callback set after a clear is not told of it
+// again (a cleared callback's credits are dropped, not its reports).
+TEST_F(ListenerCallbackTest, AnEntryTakenBeforeAnyCallbackIsNotReportedTwice)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::BasicTypes>();
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_taken_first", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_taken_first", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+
+  for (int32_t i = 0; i < 2; ++i) {  // A, B
+    test_msgs::msg::BasicTypes msg;
+    msg.int32_value = i;
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  }
+  wait_on_subscription(sub);  // drains both, no callback yet
+  test_msgs::msg::BasicTypes recv;
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+  ASSERT_TRUE(taken);
+  EXPECT_EQ(0, recv.int32_value);
+
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter));
+  EXPECT_EQ(1u, counter.events.load());  // B
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr));
+  CallbackCounter second;
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &second));
+  EXPECT_EQ(0u, second.events.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
 // A ring record the publisher overwrote is dropped from the queue at drain
 // time, and the take credit it held goes with it. One 250 kB publish laps
 // four queued 64 KiB records at once, so the queue shrinks below the credits
