@@ -297,4 +297,27 @@ TEST_F(RmwUdsNodeTest, InfoByServiceReportsBadAllocFromSetters)
 
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
 }
+
+// A valid allocator may return null for a zero-size request.
+static void * null_for_zero_allocate(size_t size, void *)
+{
+  return size ? std::malloc(size) : nullptr;
+}
+
+// With no endpoint the result is empty and nothing is allocated, as rmw_dds_common returns it.
+TEST_F(RmwUdsNodeTest, InfoByServiceWithoutEndpointsAllocatesNothing)
+{
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  alloc.allocate = null_for_zero_allocate;
+  for (bool servers : {true, false}) {
+    auto info = rmw_get_zero_initialized_service_endpoint_info_array();
+    EXPECT_EQ(
+      RMW_RET_OK, servers ?
+      rmw_get_servers_info_by_service(node, &alloc, "/no_such_service", false, &info) :
+      rmw_get_clients_info_by_service(node, &alloc, "/no_such_service", false, &info));
+    EXPECT_EQ(0u, info.size);
+    EXPECT_EQ(nullptr, info.info_array);
+  }
+  rmw_reset_error();
+}
 #endif
