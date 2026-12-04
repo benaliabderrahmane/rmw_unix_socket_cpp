@@ -487,6 +487,7 @@ TEST_F(RegistryTest, OpenFinishesARegistryWhoseCreatorDied)
 // version-0 object) waits for it rather than initializing the registry again.
 TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
 {
+  constexpr uint64_t kChildMark = 0x5eed;
   rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
   registry_ptr = nullptr;
   registry_fd = -1;
@@ -505,7 +506,9 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
     void * ptr = mmap(nullptr, unpublished_size(), PROT_READ | PROT_WRITE, MAP_SHARED, obj, 0);
     if (ptr == MAP_FAILED) {_exit(2);}
     auto * h = rmw_uds::registry_header(ptr);
+    if (h->version.load() != 0) {_exit(3);}  // the parent initialized it meanwhile
     h->max_entries = rmw_uds::REGISTRY_MAX_ENTRIES;
+    h->generation.store(kChildMark);  // initialize_header leaves generation 0
     h->version.store(rmw_uds::REGISTRY_VERSION, std::memory_order_release);
     _exit(0);  // releases the lock
   }
@@ -517,10 +520,13 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
 
   registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
   const auto waited = std::chrono::steady_clock::now() - start;
+  ASSERT_GE(registry_fd, 0);
+  // Before waitpid: the open must have returned the child's registry.
+  EXPECT_EQ(kChildMark, rmw_uds::registry_header(registry_ptr)->generation.load())
+    << "initialized instead of waiting";
   int status = 0;
   EXPECT_EQ(child, waitpid(child, &status, 0));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  ASSERT_GE(registry_fd, 0);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "3: initialized meanwhile";
   EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
   EXPECT_EQ(rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
 }
