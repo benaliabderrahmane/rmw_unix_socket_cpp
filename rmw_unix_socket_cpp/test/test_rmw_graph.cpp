@@ -220,6 +220,8 @@ TEST_F(RmwUdsNodeTest, CompareGidsEqual)
   rmw_gid_t gid1, gid2;
   std::memset(&gid1, 0, sizeof(gid1));
   std::memset(&gid2, 0, sizeof(gid2));
+  gid1.implementation_identifier = rmw_get_implementation_identifier();
+  gid2.implementation_identifier = rmw_get_implementation_identifier();
   gid1.data[0] = 1;
   gid2.data[0] = 1;
 

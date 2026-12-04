@@ -13,6 +13,15 @@ Forthcoming
   ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
   is one socket rather than a DDS reader/writer pair.
 
+**Changed**
+
+* **Init and shutdown follow the rmw contract.** ``rmw_init``
+  refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
+  context that was not shut down, and the init options calls refuse an invalid
+  allocator, a foreign source and a second fini, in rmw_fastrtps's order. rcl
+  already does all of this, so ROS applications are unaffected; code that calls
+  the RMW directly must set an enclave and shut down before finalizing.
+
 **Fixed**
 
 * **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
@@ -20,6 +29,12 @@ Forthcoming
   definition no longer matched the header and the Rolling build farm failed
   with "conflicting declaration of C function". The parameter now follows the
   installed rmw version; jazzy and lyrical are unchanged.
+* **Bad arguments get the documented error codes instead of a crash.** A zeroed
+  allocator or output arrays that are not zero-initialized in the graph queries,
+  and a node from another RMW passed to ``rmw_destroy_*``, crashed the process.
+  Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
+  ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
+  code. test_rmw_implementation, rcl and rcl_action check all of these.
 
 0.6.0 (2026-11-18)
 ------------------
