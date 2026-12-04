@@ -458,6 +458,7 @@ rmw_ret_t rmw_take_event(
     info->total_count_change = static_cast<int32_t>(st.total_count_change);
     info->last_policy_kind = st.last_policy_kind;
     st.total_count_change = 0;
+    st.current_count_change = 0;  // not reported, but recompute keeps it
     st.unread = 0;
     *taken = true;
     return RMW_RET_OK;

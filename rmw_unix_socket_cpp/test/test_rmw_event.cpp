@@ -588,6 +588,10 @@ TEST_F(EventTest, IncompatibleQosReportsTheNewPeerAndItsPolicy)
     EXPECT_EQ(1, st.total_count_change);
     EXPECT_EQ(RMW_QOS_POLICY_RELIABILITY, st.last_policy_kind);
   }
+  // The status has no current count, but the recompute keeps a signed delta of
+  // it: a take must reset that too, or churn grows it to an overflow.
+  EXPECT_EQ(0, static_cast<rmw_uds::UdsSubscription *>(sub->data)->incompatible.current_count_change);
+  EXPECT_EQ(0, static_cast<rmw_uds::UdsPublisher *>(be_pub->data)->incompatible.current_count_change);
 
   size_t count = 0;
   ASSERT_EQ(RMW_RET_OK, rmw_subscription_count_matched_publishers(sub, &count));
