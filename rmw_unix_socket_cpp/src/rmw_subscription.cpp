@@ -198,6 +198,11 @@ rmw_subscription_t * rmw_create_subscription(
   sub->implementation_identifier = rmw_uds::identifier;
   sub->data = sub_data;
   sub->topic_name = rcutils_strdup(topic_name, node->context->options.allocator);
+  if (!sub->topic_name) {
+    auto _r [[maybe_unused]] = rmw_destroy_subscription(const_cast<rmw_node_t *>(node), sub);
+    RMW_SET_ERROR_MSG("failed to copy subscription topic name");
+    return nullptr;
+  }
   sub->options = subscription_options ?
     *subscription_options : rmw_get_default_subscription_options();
   sub->can_loan_messages = false;

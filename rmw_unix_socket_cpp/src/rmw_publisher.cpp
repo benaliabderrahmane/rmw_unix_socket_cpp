@@ -155,6 +155,11 @@ rmw_publisher_t * rmw_create_publisher(
   pub->implementation_identifier = rmw_uds::identifier;
   pub->data = pub_data;
   pub->topic_name = rcutils_strdup(topic_name, node->context->options.allocator);
+  if (!pub->topic_name) {
+    auto _r [[maybe_unused]] = rmw_destroy_publisher(const_cast<rmw_node_t *>(node), pub);
+    RMW_SET_ERROR_MSG("failed to copy publisher topic name");
+    return nullptr;
+  }
   pub->options = publisher_options ? *publisher_options : rmw_get_default_publisher_options();
   pub->can_loan_messages = false;
 

@@ -1757,7 +1757,9 @@ static size_t uds_mappings()
 // sanitizer job checks the heap, the counts below the latched caches in /dev/shm and
 // the segments mapped). Covers a BEST_AVAILABLE publisher (registry read, latched cache),
 // a BEST_AVAILABLE subscription (registry read, history pull from a latched publisher,
-// a large sample included), a service and a client.
+// a large sample included), a service and a client. Only the publisher may still be
+// created after a failed allocation, and only without its latched cache. The context
+// allocator's copy of each endpoint's name fails the create too.
 TEST_F(QosTest, CreateReportsBadAlloc)
 {
   auto latched = make_qos(
@@ -1793,8 +1795,9 @@ TEST_F(QosTest, CreateReportsBadAlloc)
   const size_t tl_before = shm_objects(tl_prefix);
   const size_t mapped_before = uds_mappings();
 
-  // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer.
-  auto sweep = [](auto create, auto destroy) {
+  // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer. A
+  // create that succeeds although allocation n failed must be one `degraded` accepts.
+  auto sweep = [](auto create, auto destroy, auto degraded) {
       for (int n = 1; n < 1000; ++n) {
         decltype(create()) endpoint = nullptr;
         fail_allocation_at = n;
@@ -1807,6 +1810,8 @@ TEST_F(QosTest, CreateReportsBadAlloc)
         const bool failed_one = fail_allocation_at == 0;
         fail_allocation_at = 0;
         if (endpoint) {
+          EXPECT_TRUE(!failed_one || degraded(endpoint))
+            << "allocation " << n << " failed and the create succeeded";
           destroy(endpoint);
           if (!failed_one) {return;}
         } else {
@@ -1816,21 +1821,78 @@ TEST_F(QosTest, CreateReportsBadAlloc)
       }
       ADD_FAILURE() << "no create succeeded";
     };
-  sweep(
-    [&] {return rmw_create_publisher(node, seq_ts, "/ba_alloc", &qos, &pub_opts);},
-    [&](rmw_publisher_t * p) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));});
+  const auto never = [](auto) {return false;};
+  // tl_ring_create's own allocations (its name, its slot table) only disable the cache.
+  const auto without_cache = [](rmw_publisher_t * p) {
+      return static_cast<rmw_uds::UdsPublisher *>(p->data)->tl_ring.base == nullptr;
+    };
+  auto destroy_pub = [&](rmw_publisher_t * p) {
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));
+    };
+  auto destroy_sub = [&](rmw_subscription_t * s) {
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));
+    };
+  auto destroy_srv = [&](rmw_service_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, s));};
+  auto destroy_cli = [&](rmw_client_t * c) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, c));};
+  auto create_pub = [&] {return rmw_create_publisher(node, seq_ts, "/ba_alloc", &qos, &pub_opts);};
+  auto create_sub = [&] {
+      return rmw_create_subscription(node, seq_ts, "/ba_alloc", &qos, &sub_opts);
+    };
+  auto create_srv = [&] {return rmw_create_service(node, srv_ts, "/ba_alloc_srv", &srv_qos);};
+  auto create_cli = [&] {return rmw_create_client(node, srv_ts, "/ba_alloc_srv", &srv_qos);};
+  sweep(create_pub, destroy_pub, without_cache);
   EXPECT_EQ(tl_before, shm_objects(tl_prefix));
   EXPECT_EQ(mapped_before, uds_mappings());
-  sweep(
-    [&] {return rmw_create_subscription(node, seq_ts, "/ba_alloc", &qos, &sub_opts);},
-    [&](rmw_subscription_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));});
+  sweep(create_sub, destroy_sub, never);
   EXPECT_EQ(mapped_before, uds_mappings());
-  sweep(
-    [&] {return rmw_create_service(node, srv_ts, "/ba_alloc_srv", &srv_qos);},
-    [&](rmw_service_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, s));});
-  sweep(
-    [&] {return rmw_create_client(node, srv_ts, "/ba_alloc_srv", &srv_qos);},
-    [&](rmw_client_t * c) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, c));});
+  sweep(create_srv, destroy_srv, never);
+  sweep(create_cli, destroy_cli, never);
+
+  // The copy of the name through the context allocator, which operator new does not
+  // reach, fails each create, which then removes its registry slot and socket file.
+  const std::string sock_dir = "/tmp/ros2_uds/" +
+    std::to_string(node->context->actual_domain_id);
+  const std::string sock_tag = "_" + std::to_string(getpid()) + "_";
+  auto sockets = [&] {
+      size_t n = 0;
+      if (DIR * dir = opendir(sock_dir.c_str())) {
+        while (auto * e = readdir(dir)) {
+          n += std::strstr(e->d_name, sock_tag.c_str()) != nullptr;
+        }
+        closedir(dir);
+      }
+      return n;
+    };
+  auto entries = [&] {
+      size_t pubs = 0, subs = 0, srvs = 0, clis = 0;
+      EXPECT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/ba_alloc", &pubs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_subscribers(node, "/ba_alloc", &subs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_services(node, "/ba_alloc_srv", &srvs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_clients(node, "/ba_alloc_srv", &clis));
+      return pubs + subs + srvs + clis;
+    };
+  const size_t sockets_before = sockets();
+  const size_t entries_before = entries();
+  auto copy_fails = [&](auto create, auto destroy) {
+      const rcutils_allocator_t saved = context.options.allocator;
+      context.options.allocator.allocate = [](size_t, void *) -> void * {return nullptr;};
+      const auto endpoint = create();
+      context.options.allocator = saved;
+      EXPECT_EQ(nullptr, endpoint);
+      if (endpoint) {
+        destroy(endpoint);
+      }
+      EXPECT_TRUE(rmw_error_is_set());
+      rmw_reset_error();
+    };
+  copy_fails(create_pub, destroy_pub);
+  copy_fails(create_sub, destroy_sub);
+  copy_fails(create_srv, destroy_srv);
+  copy_fails(create_cli, destroy_cli);
+  EXPECT_EQ(sockets_before, sockets());
+  EXPECT_EQ(entries_before, entries());
+  EXPECT_EQ(tl_before, shm_objects(tl_prefix));
+  EXPECT_EQ(mapped_before, uds_mappings());
 
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, peer_sub));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, peer_pub));
