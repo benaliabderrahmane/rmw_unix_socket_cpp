@@ -103,13 +103,16 @@ struct DrainTarget
 };
 
 // How many new entries to announce to the callback, recording them as told of
-// and credited. Caller holds *t.queue_mutex.
+// and credited. Caller holds *t.queue_mutex. The takes pop the oldest entries
+// without touching unnotified, so it can exceed the queue: then every entry
+// left is one no callback was told of.
 inline size_t report_fresh(const DrainTarget & t)
 {
   const size_t size = t.queue->size();
   const size_t room = size > *t.credited ? size - *t.credited : 0;
-  const size_t fresh = std::min(std::min(*t.unnotified, size), room);
-  *t.unnotified -= fresh;
+  const size_t unnotified = std::min(*t.unnotified, size);
+  const size_t fresh = std::min(unnotified, room);
+  *t.unnotified = unnotified - fresh;
   *t.credited += fresh;
   return fresh;
 }
