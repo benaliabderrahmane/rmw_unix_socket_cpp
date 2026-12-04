@@ -27,10 +27,12 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "test_msgs/msg/basic_types.hpp"
 
+#include "rcutils/strdup.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 
@@ -400,6 +402,7 @@ TEST_F(RmwUdsNodeTest, LatchedTopicSurvivesAnUnresponsiveParticipant)
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&opts2, allocator));
   opts2.domain_id = domain_id;
+  opts2.enclave = rcutils_strdup("/", allocator);
   rmw_context_t ctx2 = rmw_get_zero_initialized_context();
   ASSERT_EQ(RMW_RET_OK, rmw_init(&opts2, &ctx2));  // never waits, never drains
 
@@ -515,7 +518,7 @@ TEST_F(RmwUdsNodeTest, IgnoredLocalPublicationIsNotReportedAsTimeout)
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       test_msgs::msg::BasicTypes m;
       m.int32_value = 42;
-      rmw_publish(pub, &m, nullptr);
+      std::ignore = rmw_publish(pub, &m, nullptr);
     });
 
   rmw_subscriptions_t subscriptions;
@@ -599,7 +602,7 @@ TEST_F(RmwUdsNodeTest, InfiniteWaitNeverTimesOutOnIgnoredLocalPublication)
       "publication";
   }
 
-  rmw_trigger_guard_condition(gc);
+  std::ignore = rmw_trigger_guard_condition(gc);
   waiter.join();
   EXPECT_NE(RMW_RET_TIMEOUT, ret.load());
 

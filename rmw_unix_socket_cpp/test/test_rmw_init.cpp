@@ -14,6 +14,10 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+
+#include "rcutils/strdup.h"
+#include "rmw/error_handling.h"
 #include "rmw/rmw.h"
 #include "rmw/init.h"
 #include "rmw/init_options.h"
@@ -49,12 +53,37 @@ TEST(RmwInitTest, InitOptionsLifecycle)
   EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
 }
 
+static void * failing_allocate(size_t, void *) {return nullptr;}
+
+TEST(RmwInitTest, InitOptionsCopyReportsEnclaveAllocFailure)
+{
+  rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+  options.enclave = rcutils_strdup("/", allocator);
+  // Only the enclave copy allocates: no security root path, no static peers.
+  options.allocator.allocate = failing_allocate;
+
+  rmw_init_options_t copy = rmw_get_zero_initialized_init_options();
+  EXPECT_EQ(RMW_RET_BAD_ALLOC, rmw_init_options_copy(&options, &copy));
+  EXPECT_NE(
+    std::string::npos,
+    std::string(rmw_get_error_string().str).find("failed to copy enclave"));
+  rmw_reset_error();
+  // rcl finalizes dst after a failed copy.
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&copy));
+
+  options.allocator = allocator;
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
 TEST(RmwInitTest, InitShutdownLifecycle)
 {
   rmw_init_options_t options = rmw_get_zero_initialized_init_options();
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
   options.domain_id = 96;
+  options.enclave = rcutils_strdup("/", allocator);
 
   rmw_context_t context = rmw_get_zero_initialized_context();
   ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
