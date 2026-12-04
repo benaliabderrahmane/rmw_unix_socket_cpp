@@ -181,9 +181,8 @@ inline rmw_qos_compatibility_type_t qos_compatibility(
       RMW_QOS_POLICY_LIVELINESS,
       "subscription liveliness lease duration is shorter than the publisher's");
   }
-  if (result == RMW_QOS_COMPATIBILITY_ERROR) {
-    return result;
-  }
+  // Warnings follow the errors in `reason`, as rmw's API describes the buffer
+  // (rmw_dds_common stops at an error); they never weaken an ERROR.
   auto unresolved_rel = [](rmw_qos_reliability_policy_t p) {
       return p == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
              p == RMW_QOS_POLICY_RELIABILITY_UNKNOWN ||
@@ -201,7 +200,9 @@ inline rmw_qos_compatibility_type_t qos_compatibility(
     };
   auto warn = [&](bool cond, const char * why) {
       if (cond) {
-        result = RMW_QOS_COMPATIBILITY_WARNING;
+        if (result != RMW_QOS_COMPATIBILITY_ERROR) {
+          result = RMW_QOS_COMPATIBILITY_WARNING;
+        }
         note(why);
       }
     };

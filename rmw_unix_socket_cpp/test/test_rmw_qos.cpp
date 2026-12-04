@@ -823,6 +823,24 @@ TEST_F(QosTest, QosCompatibilityCheck)
     EXPECT_EQ('x', mid[i]) << i;
   }
 
+  // A warning that applies is reported after the errors too, as rmw's API
+  // describes the buffer; the verdict and its first policy stay the error's.
+  auto pub_unknown_live = best_effort;
+  auto sub_unknown_live = reliable;
+  pub_unknown_live.liveliness = RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT;
+  sub_unknown_live.liveliness = RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT;
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      pub_unknown_live, sub_unknown_live, &compat, reason, sizeof(reason)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ(
+    "best effort publisher and reliable subscription; "
+    "liveliness is not resolved yet and may be incompatible", reason);
+  rmw_qos_policy_kind_t kind = RMW_QOS_POLICY_INVALID;
+  EXPECT_EQ(
+    RMW_QOS_COMPATIBILITY_ERROR,
+    rmw_uds::qos_compatibility(pub_unknown_live, sub_unknown_live, &kind));
+  EXPECT_EQ(RMW_QOS_POLICY_RELIABILITY, kind);
+
   // Volatile pub + Transient local sub = Error
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       volatile_dur, transient, &compat, reason, sizeof(reason)));

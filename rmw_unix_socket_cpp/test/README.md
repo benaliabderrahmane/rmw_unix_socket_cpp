@@ -236,7 +236,7 @@ Tests QoS policies, TRANSIENT_LOCAL (latched), and multi-endpoint scenarios.
 | `TransientLocalCacheDepthEnforced` | Publish 5 into depth=3 cache → late joiner gets only the 3 most recent + current | Prevents unbounded memory growth. The cache evicts oldest messages when full. |
 | `VolatileNoCache` | Publish before subscriber with VOLATILE → late joiner gets nothing | Confirms VOLATILE publishers don't cache. A bug here would waste memory on every publisher. |
 | `QueueDepthEnforced` | Publish 5 into depth=3 subscription queue → take returns only last 3 | Subscription message queues must respect KEEP_LAST depth. Without enforcement, a slow subscriber would consume unbounded memory. |
-| `QosCompatibilityCheck` | RELIABLE+RELIABLE=OK, BEST_EFFORT+RELIABLE=ERROR, VOLATILE+TRANSIENT_LOCAL=ERROR, TRANSIENT_LOCAL+TRANSIENT_LOCAL=OK | `rmw_qos_profile_check_compatible` is called by rclcpp to warn users about mismatched QoS. Wrong results = silent data loss or misleading warnings. |
+| `QosCompatibilityCheck` | RELIABLE+RELIABLE=OK, BEST_EFFORT+RELIABLE=ERROR, VOLATILE+TRANSIENT_LOCAL=ERROR, TRANSIENT_LOCAL+TRANSIENT_LOCAL=OK; an ERROR's reason still lists the warnings that apply | `rmw_qos_profile_check_compatible` is called by rclcpp to warn users about mismatched QoS. Wrong results = silent data loss or misleading warnings. |
 | `MultipleSubscribersOnePublisher` | 1 publisher, 3 subscribers — all 3 receive the message | Validates the publisher fanout loop sends to every subscriber socket in the registry. A bug here would cause some subscribers to miss messages. |
 | `MultipleClientsOneService` | 2 clients, 1 service — both clients see the service as available | Validates service discovery works with multiple clients. |
 
