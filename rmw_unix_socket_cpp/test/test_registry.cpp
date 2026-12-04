@@ -15,17 +15,30 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 
 #include "../src/registry.hpp"
+
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23  // the kernel ABI value; older libc headers lack it
+#endif
 
 class RegistryTest : public ::testing::Test
 {
@@ -38,8 +51,7 @@ protected:
   void SetUp() override
   {
     // Make sure no stale registry from a previous test (or older layout) is
-    // lying around — the new code uses O_CREAT|O_EXCL and would otherwise
-    // attach to a v2 file.
+    // lying around — registry_open would otherwise attach to it.
     char name[64];
     std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
     shm_unlink(name);
@@ -48,6 +60,27 @@ protected:
     ASSERT_GE(registry_fd, 0);
     ASSERT_NE(nullptr, registry_ptr);
     ASSERT_GT(registry_size, 0u);
+  }
+
+  static size_t unpublished_size()
+  {
+    return sizeof(rmw_uds::RegistryHeader) +
+           rmw_uds::REGISTRY_MAX_ENTRIES * sizeof(rmw_uds::RegistryEntrySlot);
+  }
+
+  // A registry object as a creator leaves it after sizing it and before
+  // publishing the version: the right size, version 0.
+  int create_unpublished_registry()
+  {
+    char name[64];
+    std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+    shm_unlink(name);
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+    if (fd >= 0 && ftruncate(fd, static_cast<off_t>(unpublished_size())) != 0) {
+      close(fd);
+      return -1;
+    }
+    return fd;
   }
 
   void TearDown() override
@@ -424,6 +457,355 @@ TEST_F(RegistryTest, OpenReplacesShmWithWrongSize)
   int32_t idx = rmw_uds::registry_add(header, e);
   ASSERT_GE(idx, 0);
   rmw_uds::registry_remove(header, idx);
+}
+
+// A creator that dies after sizing the object but before publishing the
+// version leaves version 0, and its flock goes with it: the next opener
+// initializes the registry instead of waiting or failing.
+TEST_F(RegistryTest, OpenFinishesARegistryWhoseCreatorDied)
+{
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  int dead_fd = create_unpublished_registry();
+  ASSERT_GE(dead_fd, 0);
+  struct stat dead;
+  ASSERT_EQ(0, fstat(dead_fd, &dead));
+  close(dead_fd);  // right size, version still 0, no lock held
+
+  registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
+  ASSERT_GE(registry_fd, 0);
+  struct stat opened;
+  ASSERT_EQ(0, fstat(registry_fd, &opened));
+  EXPECT_EQ(dead.st_ino, opened.st_ino) << "replaced the object instead of finishing it";
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  EXPECT_EQ(rmw_uds::REGISTRY_VERSION, header->version.load());
+  EXPECT_EQ(rmw_uds::REGISTRY_MAX_ENTRIES, header->max_entries);
+}
+
+// An opener that finds another process initializing (holding the flock on a
+// version-0 object) waits for it rather than initializing the registry again.
+TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
+{
+  constexpr uint64_t kChildMark = 0x5eed;
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  int obj = create_unpublished_registry();
+  ASSERT_GE(obj, 0);
+  int locked[2];
+  ASSERT_EQ(0, pipe(locked));
+  const auto start = std::chrono::steady_clock::now();  // before the child's sleep starts
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    close(locked[0]);
+    if (flock(obj, LOCK_EX) != 0) {_exit(1);}
+    auto _w [[maybe_unused]] = write(locked[1], "x", 1);
+    usleep(300 * 1000);  // a slow initializer
+    void * ptr = mmap(nullptr, unpublished_size(), PROT_READ | PROT_WRITE, MAP_SHARED, obj, 0);
+    if (ptr == MAP_FAILED) {_exit(2);}
+    auto * h = rmw_uds::registry_header(ptr);
+    if (h->version.load() != 0) {_exit(3);}  // the parent initialized it meanwhile
+    h->max_entries = rmw_uds::REGISTRY_MAX_ENTRIES;
+    h->generation.store(kChildMark);  // initialize_header leaves generation 0
+    h->version.store(rmw_uds::REGISTRY_VERSION, std::memory_order_release);
+    _exit(0);  // releases the lock
+  }
+  close(locked[1]);
+  char c;
+  auto _r [[maybe_unused]] = read(locked[0], &c, 1);
+  close(locked[0]);
+  close(obj);
+
+  registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
+  const auto waited = std::chrono::steady_clock::now() - start;
+  ASSERT_GE(registry_fd, 0);
+  // Before waitpid: the open must have returned the child's registry.
+  EXPECT_EQ(kChildMark, rmw_uds::registry_header(registry_ptr)->generation.load())
+    << "initialized instead of waiting";
+  int status = 0;
+  EXPECT_EQ(child, waitpid(child, &status, 0));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "3: initialized meanwhile";
+  EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
+  EXPECT_EQ(rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
+}
+
+// The wait is bounded: a lock held for good (a stuck or hostile process) makes
+// the open fail instead of hanging every rmw_init in the domain.
+TEST_F(RegistryTest, OpenGivesUpOnAStuckLockHolder)
+{
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  int obj = create_unpublished_registry();
+  ASSERT_GE(obj, 0);
+  ASSERT_EQ(0, flock(obj, LOCK_EX));  // held by this test's own open file
+
+  void * ptr = nullptr;
+  size_t size = 0;
+  const auto start = std::chrono::steady_clock::now();
+  int fd = rmw_uds::registry_open(domain_id, &ptr, &size);
+  const auto waited = std::chrono::steady_clock::now() - start;
+  EXPECT_EQ(-1, fd);
+  EXPECT_GE(waited, std::chrono::milliseconds(1500));
+  EXPECT_LT(waited, std::chrono::seconds(10));
+  if (fd >= 0) {
+    rmw_uds::registry_close(fd, ptr, size);
+  }
+  close(obj);
+}
+
+// Joining a running domain takes no lock, so a held lock does not stop it.
+TEST_F(RegistryTest, OpenOfAnInitializedRegistryIgnoresTheLock)
+{
+  char name[64];
+  std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+  int other = shm_open(name, O_RDWR, 0666);
+  ASSERT_GE(other, 0);
+  ASSERT_EQ(0, flock(other, LOCK_EX));
+
+  void * ptr = nullptr;
+  size_t size = 0;
+  const auto start = std::chrono::steady_clock::now();
+  int fd = rmw_uds::registry_open(domain_id, &ptr, &size);
+  const auto waited = std::chrono::steady_clock::now() - start;
+  EXPECT_GE(fd, 0);
+  EXPECT_LT(waited, std::chrono::milliseconds(500));
+  if (fd >= 0) {
+    rmw_uds::registry_close(fd, ptr, size);
+  }
+  close(other);
+}
+
+// The registry takes tmpfs memory only for the pages in use, so it fits a
+// small /dev/shm (Docker's default is 64 MB). A whole-region memset at open
+// would commit all of it.
+TEST_F(RegistryTest, RegistryCommitsOnlyThePagesInUse)
+{
+  const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  void * first = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(registry_ptr) & ~(page - 1));
+  if (madvise(first, page, MADV_POPULATE_WRITE) != 0 && errno == EINVAL) {
+    GTEST_SKIP() << "kernel before 5.14: the registry is zero-filled at creation, as before";
+  }
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  std::vector<int32_t> indices;
+  for (int i = 0; i < 10; ++i) {
+    rmw_uds::RegistryEntry e;
+    std::memset(&e, 0, sizeof(e));
+    e.type = rmw_uds::ENTRY_NODE;
+    e.pid = getpid();
+    std::snprintf(e.node_name, sizeof(e.node_name), "sparse_%d", i);
+    int32_t idx = rmw_uds::registry_add(header, e);
+    ASSERT_GE(idx, 0);
+    indices.push_back(idx);
+  }
+  struct stat st;
+  ASSERT_EQ(0, fstat(registry_fd, &st));
+  EXPECT_LT(static_cast<int64_t>(st.st_blocks) * 512, 4 * 1024 * 1024);
+  for (int32_t idx : indices) {
+    rmw_uds::registry_remove(header, idx);
+  }
+}
+
+// A process that gets EINVAL for MADV_POPULATE_WRITE (a kernel before 5.14, or
+// a seccomp policy that answers it so) cannot commit registry pages as it
+// touches them, so it commits the whole registry when it opens it: the one
+// another process created sparse, and one it creates. Otherwise a slot write
+// on an uncommitted page raises SIGBUS on a full /dev/shm instead of failing.
+TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
+{
+  // Unmapped here, the registry stays sparse for the child to join, and is
+  // freed once the child unlinks it: two fully committed registries would not
+  // fit Docker's default 64 MB /dev/shm.
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 3),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_POPULATE_WRITE, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EINVAL),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])), filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+      prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+    {
+      _exit(77);
+    }
+    auto committed = [](int fd, size_t size) {
+        struct stat st;
+        return fstat(fd, &st) == 0 &&
+               static_cast<uint64_t>(st.st_blocks) * 512 >= static_cast<uint64_t>(size);
+      };
+    void * ptr = nullptr;
+    size_t size = 0;
+    int fd = rmw_uds::registry_open(domain_id, &ptr, &size);  // joins the parent's
+    if (fd < 0) {_exit(2);}
+    if (!committed(fd, size)) {_exit(3);}
+    rmw_uds::registry_close(fd, ptr, size);
+    char name[64];
+    std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+    shm_unlink(name);
+    fd = rmw_uds::registry_open(domain_id, &ptr, &size);  // creates one
+    if (fd < 0) {_exit(4);}
+    if (rmw_uds::registry_header(ptr)->version.load() != rmw_uds::REGISTRY_VERSION) {_exit(5);}
+    _exit(committed(fd, size) ? 0 : 6);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "cannot install a seccomp filter here";
+  }
+  EXPECT_EQ(0, WEXITSTATUS(status))
+    << "2/4: open failed, 3: joined without committing, 5: no version, 6: created without "
+    "committing";
+}
+
+// Two openers waiting on the lock of the same stale (wrong-size) object: the
+// first reclaims it and creates a fresh registry; the second must join that
+// one, not unlink it and split the domain.
+TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
+{
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  char name[64];
+  std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+  shm_unlink(name);
+  int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+  ASSERT_GE(stale, 0);
+  ASSERT_EQ(0, ftruncate(stale, 4096));
+  ASSERT_EQ(0, flock(stale, LOCK_EX));  // both openers queue behind this
+
+  int inode_pipe[2];
+  ASSERT_EQ(0, pipe(inode_pipe));
+  std::vector<pid_t> children;
+  for (int i = 0; i < 2; ++i) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      ADD_FAILURE() << "fork failed";
+      break;
+    }
+    if (pid == 0) {
+      close(stale);
+      close(inode_pipe[0]);
+      void * ptr = nullptr;
+      size_t sz = 0;
+      int fd = rmw_uds::registry_open(domain_id, &ptr, &sz);
+      struct stat st;
+      ino_t ino = (fd >= 0 && fstat(fd, &st) == 0) ? st.st_ino : 0;
+      auto _w [[maybe_unused]] = write(inode_pipe[1], &ino, sizeof(ino));
+      _exit(fd >= 0 ? 0 : 1);
+    }
+    children.push_back(pid);
+  }
+  close(inode_pipe[1]);
+  usleep(300 * 1000);  // let both reach the lock
+  flock(stale, LOCK_UN);
+  close(stale);
+
+  std::vector<ino_t> inodes;
+  ino_t ino;
+  while (read(inode_pipe[0], &ino, sizeof(ino)) == static_cast<ssize_t>(sizeof(ino))) {
+    inodes.push_back(ino);
+  }
+  close(inode_pipe[0]);
+  for (pid_t pid : children) {
+    int status = 0;
+    EXPECT_EQ(pid, waitpid(pid, &status, 0));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  ASSERT_EQ(2u, inodes.size());
+  EXPECT_EQ(inodes[0], inodes[1]) << "the openers ended up on different registries";
+  int now = shm_open(name, O_RDWR, 0666);
+  ASSERT_GE(now, 0);
+  struct stat st;
+  ASSERT_EQ(0, fstat(now, &st));
+  EXPECT_EQ(st.st_ino, inodes[0]) << "the name no longer points at their registry";
+  close(now);
+
+  registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);  // for TearDown
+  ASSERT_GE(registry_fd, 0);
+}
+
+// Processes that open a new registry at the same instant all end up on one
+// registry, and every entry they add is visible.
+TEST_F(RegistryTest, ConcurrentOpensKeepEveryEntry)
+{
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  char name[64];
+  std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+  shm_unlink(name);
+
+  constexpr int kProcs = 16;
+  int go[2], added[2], hold[2];
+  ASSERT_EQ(0, pipe(go));
+  ASSERT_EQ(0, pipe(added));
+  ASSERT_EQ(0, pipe(hold));
+  std::vector<pid_t> children;
+  for (int i = 0; i < kProcs; ++i) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      ADD_FAILURE() << "fork failed";
+      break;
+    }
+    if (pid == 0) {
+      close(go[1]);
+      close(added[0]);
+      close(hold[1]);
+      char c;
+      // Returns once the parent closes go[1]: every child starts together.
+      auto _g [[maybe_unused]] = read(go[0], &c, 1);
+      void * ptr = nullptr;
+      size_t sz = 0;
+      if (rmw_uds::registry_open(domain_id, &ptr, &sz) < 0) {_exit(1);}
+      rmw_uds::RegistryEntry e;
+      std::memset(&e, 0, sizeof(e));
+      e.type = rmw_uds::ENTRY_NODE;
+      e.pid = getpid();
+      std::snprintf(e.node_name, sizeof(e.node_name), "racer_%d", i);
+      if (rmw_uds::registry_add(rmw_uds::registry_header(ptr), e) < 0) {_exit(2);}
+      auto _a [[maybe_unused]] = write(added[1], "x", 1);
+      close(added[1]);
+      // Stay alive (a live pid) until the parent has counted.
+      auto _h [[maybe_unused]] = read(hold[0], &c, 1);
+      _exit(0);
+    }
+    children.push_back(pid);
+  }
+  close(go[0]);
+  close(go[1]);
+  close(added[1]);  // so the read below ends if a child dies before writing
+  int got = 0;
+  char c;
+  while (got < kProcs && read(added[0], &c, 1) == 1) {++got;}
+  EXPECT_EQ(kProcs, got) << "some child failed to open or add";
+
+  registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
+  EXPECT_GE(registry_fd, 0);
+  if (registry_fd >= 0) {
+    auto nodes = rmw_uds::registry_query(
+      rmw_uds::registry_header(registry_ptr), rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr);
+    EXPECT_EQ(static_cast<size_t>(got), nodes.size());
+  }
+
+  close(hold[1]);
+  for (pid_t pid : children) {
+    int status = 0;
+    EXPECT_EQ(pid, waitpid(pid, &status, 0));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  close(added[0]);
+  close(hold[0]);
 }
 
 // Live-PID entries must survive the overflow reclamation pass.

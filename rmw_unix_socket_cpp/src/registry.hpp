@@ -168,8 +168,9 @@ struct RegistryHeader
   std::atomic<uint32_t> version;
   uint32_t max_entries;
   std::atomic<uint64_t> generation;
-  // Robust mutex retained only for the one-time init handshake on shm creation.
-  // Hot paths (add / remove / query / cleanup) never take it.
+  // Reserved: nothing initializes or locks it (builds up to 0.6.0 initialized
+  // it, never locked it). A flock on the shm file serializes creation
+  // (registry_open); the field keeps the layout and REGISTRY_VERSION unchanged.
   pthread_mutex_t init_mutex;
   // Monotonic upper bound on used slot indices: max(idx)+1 ever stored. Lets
   // query/cleanup scan only [0, high_water_slot) instead of all max_entries.
@@ -199,8 +200,8 @@ int registry_open(
 // Close the shared memory registry.
 void registry_close(int fd, void * ptr, size_t size);
 
-// Add an entry. Lock-free. Returns slot index or -1 if registry is full
-// (after attempting to reclaim stale slots).
+// Add an entry. Lock-free. Returns slot index or -1 if no slot is free (after
+// attempting to reclaim stale slots) or /dev/shm is too full to commit one.
 int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry);
 
 // Remove an entry by index. Lock-free. No-op if index is out of range or
