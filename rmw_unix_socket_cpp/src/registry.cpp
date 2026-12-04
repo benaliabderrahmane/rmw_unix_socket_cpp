@@ -430,7 +430,9 @@ int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry)
 // step. A claim by state alone was not: a slot removed and re-added with the
 // same type since the read shows the same state, but a later seq, since every
 // remove claims here and every add bumps seq in write_slot_payload. The winner
-// parks the slot RESERVED (adders claim only EMPTY) and runs teardown_slot.
+// parks the slot RESERVED, so a reader between the teardown's last seq bump and
+// the EMPTY store skips the zeroed payload instead of seeing a nameless entry,
+// and runs teardown_slot.
 static bool claim_slot(RegistryEntrySlot * slot, uint32_t seq)
 {
   if ((seq & 1u) != 0 ||
