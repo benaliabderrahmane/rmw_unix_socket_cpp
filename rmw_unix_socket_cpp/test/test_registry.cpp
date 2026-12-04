@@ -43,17 +43,18 @@
 #endif
 
 // Install a seccomp filter on this process that answers MADV_POPULATE_WRITE
-// with EINVAL, as a kernel before 5.14 does, and a fallocate of more than
-// fallocate_max bytes with ENOSPC, as a /dev/shm without that much room does.
-// Returns false if it cannot.
-static bool refuse_populate_write(uint32_t fallocate_max = UINT32_MAX)
+// with madvise_errno (EINVAL as a kernel before 5.14 does, EFAULT as on a full
+// /dev/shm), and a fallocate of more than fallocate_max bytes with ENOSPC, as a
+// /dev/shm without that much room does. Returns false if it cannot.
+static bool refuse_populate_write(
+  uint32_t fallocate_max = UINT32_MAX, uint32_t madvise_errno = EINVAL)
 {
   struct sock_filter filter[] = {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 4),
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_POPULATE_WRITE, 0, 1),
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EINVAL),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | madvise_errno),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fallocate, 0, 3),
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3])),  // len, low word
@@ -755,43 +756,52 @@ TEST_F(RegistryTest, AddFailsWhenAFilterAfterTheOpenRefusesPopulateWrite)
   EXPECT_EQ(0, WEXITSTATUS(status)) << "added to a registry it had not committed";
 }
 
-// A process without MADV_POPULATE_WRITE commits only the header before it
-// checks the version: on a /dev/shm without room for the whole registry, it
-// still reclaims a stale object of the right size instead of failing on it at
-// every open.
-TEST_F(RegistryTest, OpenWithoutPopulateWriteReclaimsAStaleRegistryOnAFullDevShm)
+// On a /dev/shm with no room left, not even for the header's second page, an
+// open still reclaims a stale object of the right size instead of failing on it
+// at every open: it reads the version with pread, which takes no tmpfs memory,
+// before it commits anything. Both ways a commit fails are covered: fallocate's
+// ENOSPC for a process without MADV_POPULATE_WRITE, and MADV_POPULATE_WRITE's
+// EFAULT.
+TEST_F(RegistryTest, OpenReclaimsAStaleRegistryOnAFullDevShm)
 {
   rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
   registry_ptr = nullptr;
   registry_fd = -1;
-  int stale = create_unpublished_registry();
-  ASSERT_GE(stale, 0);
-  const uint32_t wrong = rmw_uds::REGISTRY_VERSION + 1;
-  const bool staged =
-    pwrite(stale, &wrong, sizeof(wrong), 0) == static_cast<ssize_t>(sizeof(wrong));
-  pid_t child = staged ? fork() : -1;
-  if (child == 0) {
-    if (!refuse_populate_write(sizeof(rmw_uds::RegistryHeader))) {
-      _exit(77);
+  for (const uint32_t madvise_errno : {EINVAL, EFAULT}) {
+    int stale = create_unpublished_registry();
+    ASSERT_GE(stale, 0);
+    // Only the version's page is written: the rest of the header stays sparse.
+    const uint32_t wrong = rmw_uds::REGISTRY_VERSION + 1;
+    const bool staged =
+      pwrite(stale, &wrong, sizeof(wrong), 0) == static_cast<ssize_t>(sizeof(wrong));
+    struct stat before {};
+    const bool statted_before = fstat(stale, &before) == 0;
+    pid_t child = staged ? fork() : -1;
+    if (child == 0) {
+      if (!refuse_populate_write(0, madvise_errno)) {
+        _exit(77);
+      }
+      void * ptr = nullptr;
+      size_t size = 0;
+      int fd = rmw_uds::registry_open(domain_id, &ptr, &size);
+      if (fd >= 0) {
+        rmw_uds::registry_close(fd, ptr, size);
+      }
+      _exit(0);
     }
-    void * ptr = nullptr;
-    size_t size = 0;
-    int fd = rmw_uds::registry_open(domain_id, &ptr, &size);
-    if (fd >= 0) {
-      rmw_uds::registry_close(fd, ptr, size);
+    int status = 0;
+    const bool reaped = child > 0 && waitpid(child, &status, 0) == child;
+    struct stat st {};
+    const bool statted = fstat(stale, &st) == 0;  // st_nlink 0 once the name is unlinked
+    close(stale);
+    ASSERT_TRUE(staged && statted_before && reaped && statted && WIFEXITED(status));
+    if (WEXITSTATUS(status) == 77) {
+      GTEST_SKIP() << "cannot install a seccomp filter here";
     }
-    _exit(0);
+    EXPECT_EQ(0u, st.st_nlink) << "the stale registry was not reclaimed, madvise errno "
+                               << madvise_errno;
+    EXPECT_EQ(before.st_blocks, st.st_blocks) << "the open took memory for a stale registry";
   }
-  int status = 0;
-  const bool reaped = child > 0 && waitpid(child, &status, 0) == child;
-  struct stat st {};
-  const bool statted = fstat(stale, &st) == 0;  // st_nlink 0 once the name is unlinked
-  close(stale);
-  ASSERT_TRUE(staged && reaped && statted && WIFEXITED(status));
-  if (WEXITSTATUS(status) == 77) {
-    GTEST_SKIP() << "cannot install a seccomp filter here";
-  }
-  EXPECT_EQ(0u, st.st_nlink) << "the stale registry was not reclaimed";
 }
 
 // Two openers waiting on the lock of the same stale (wrong-size) object: the

@@ -173,8 +173,8 @@ static size_t compute_registry_size()
 // Committing the pages before touching them turns that into an error. Returns
 // 0 or the errno; EINVAL means this process cannot use MADV_POPULATE_WRITE
 // (a kernel before 5.14, or a seccomp policy), and registry_open then commits
-// the whole registry instead (commit_header), unless the policy came after the
-// open (committed_whole).
+// the whole registry instead (commit_header, finish_open), unless the policy
+// came after the open (committed_whole).
 static int commit_pages(void * addr, size_t len)
 {
   const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -210,12 +210,26 @@ static int fallocate_registry(int fd, size_t size)
   return 0;
 }
 
+// The version, read with pread rather than through a mapping: a read of a tmpfs
+// hole takes no memory, so a full /dev/shm cannot keep an open from seeing that
+// an object is stale and reclaiming it. 0 if it cannot be read.
+static uint32_t read_version(int fd)
+{
+  uint32_t v = 0;
+  if (pread(fd, &v, sizeof(v), offsetof(RegistryHeader, version)) !=
+    static_cast<ssize_t>(sizeof(v)))
+  {
+    return 0;
+  }
+  return v;
+}
+
 // Commit the header before the first access to it. A process that cannot
 // commit pages one by one commits it with fallocate and sets *whole: it must
 // commit the whole registry too (finish_open), as builds before did by
 // zero-filling it, whoever created it, since another process may have created
-// it sparse. It does so only once the version is checked, so that a full
-// /dev/shm does not stop it reclaiming a stale object. Returns 0 or the errno.
+// it sparse. It does so only once the version is checked. Returns 0 or the
+// errno.
 static int commit_header(int fd, void * ptr, bool * whole)
 {
   const int err = commit_pages(ptr, sizeof(RegistryHeader));
@@ -365,7 +379,9 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
 
-    if (!created && static_cast<size_t>(st.st_size) == total_size) {
+    if (!created && static_cast<size_t>(st.st_size) == total_size &&
+      read_version(fd) == REGISTRY_VERSION)
+    {
       void * ptr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
       if (ptr == MAP_FAILED) {
         close(fd);
@@ -446,6 +462,16 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
         return -1;
       }
       continue;
+    } else if (sized_by_other) {
+      // A stale layout version is reclaimed before the header is committed,
+      // which a full /dev/shm can refuse (read_version).
+      const uint32_t v = read_version(fd);
+      if (v != 0 && v != REGISTRY_VERSION) {
+        if (!reclaim()) {
+          return -1;
+        }
+        continue;
+      }
     }
 
     void * ptr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
