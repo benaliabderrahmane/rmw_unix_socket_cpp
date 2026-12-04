@@ -259,6 +259,11 @@ refresh_subscribers(
 // registration, the sample goes out as a datagram; the overlap is deduped by
 // the subscriber against its pull watermark. Reusing a generation loaded
 // before step 1 would reopen the lost-sample window — never do that here.
+//
+// An error after step 1 leaves the sample latched: EMSGSIZE in step 4
+// returns RMW_RET_ERROR, and running out of memory in step 3 makes the
+// caller return RMW_RET_BAD_ALLOC. Late joiners still get the sample, and a
+// caller that retries latches a second copy.
 static rmw_ret_t transient_local_publish(
   rmw_uds::UdsPublisher * pub_data,
   rmw_uds::WireHeader hdr,
