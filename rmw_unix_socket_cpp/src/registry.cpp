@@ -249,8 +249,8 @@ static int commit_header(int fd, void * ptr, bool * whole)
 // registry_open can refuse MADV_POPULATE_WRITE on a mapping opened sparse.
 // Trivially destructible: registry_close may run from another library's static
 // destructor at exit (rmw_context_fini of a context finalized there).
-// ponytail: 64 mappings at once; past that a mapping is not listed and its
-// adds fail on EINVAL as if it were sparse. Grow it if a process needs more.
+// ponytail: 64 mappings at once; past that the open fails (finish_open). Grow
+// it if a process needs more.
 static std::atomic<const void *> whole_mappings[64];
 
 static bool committed_whole(const void * ptr)
@@ -279,11 +279,23 @@ static int finish_open(
       close(fd);
       return -1;
     }
+    bool listed = false;
     for (auto & m : whole_mappings) {
       const void * empty = nullptr;
       if (m.compare_exchange_strong(empty, ptr)) {
+        listed = true;
         break;
       }
+    }
+    if (!listed) {
+      // Unlisted, its adds would take EINVAL for a refused commit.
+      RMW_UDS_LOG_ERROR(
+        "cannot map shared memory registry /dev/shm%s: this process has %zu registries "
+        "open without MADV_POPULATE_WRITE, the most it can track", name,
+        sizeof(whole_mappings) / sizeof(whole_mappings[0]));
+      munmap(ptr, size);
+      close(fd);
+      return -1;
     }
   }
   *out_ptr = ptr;

@@ -622,15 +622,22 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   const auto start = std::chrono::steady_clock::now();
   registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
   const auto waited = std::chrono::steady_clock::now() - start;
+  // Read before the reap: once the child has exited it has published, so a
+  // read after it would also pass for an open that returned too early.
+  uint64_t mark = 0;
+  uint32_t version = 0;
+  if (registry_fd >= 0) {
+    mark = rmw_uds::registry_header(registry_ptr)->generation.load();
+    version = rmw_uds::registry_header(registry_ptr)->version.load();
+  }
   int status = 0;  // reaped before the ASSERT below can return
   EXPECT_EQ(child, waitpid(child, &status, 0));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
     << "3: initialized meanwhile, 4: the open never held the object";
   ASSERT_GE(registry_fd, 0);
-  EXPECT_EQ(kChildMark, rmw_uds::registry_header(registry_ptr)->generation.load())
-    << "initialized instead of waiting";
+  EXPECT_EQ(kChildMark, mark) << "initialized instead of waiting";
   EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
-  EXPECT_EQ(rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
+  EXPECT_EQ(rmw_uds::REGISTRY_VERSION, version);
 }
 
 // The wait is bounded: a lock held for good (a stuck or hostile process) makes
@@ -764,6 +771,35 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
     "committing, 7: could not add to the one it joined";
 }
 
+// A process without MADV_POPULATE_WRITE lists each mapping it commits whole, so
+// that its adds take EINVAL as committed. When the list is full, the open fails
+// instead of returning a mapping whose adds would then fail on EINVAL.
+TEST_F(RegistryTest, OpenWithoutPopulateWriteFailsOnceItCannotListTheMapping)
+{
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    if (!refuse_populate_write()) {
+      _exit(77);
+    }
+    for (int i = 0; i < 65; ++i) {  // one more than the list holds
+      void * ptr = nullptr;
+      size_t size = 0;
+      if (rmw_uds::registry_open(domain_id, &ptr, &size) < 0) {
+        _exit(0);
+      }
+    }
+    _exit(1);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "cannot install a seccomp filter here";
+  }
+  EXPECT_EQ(0, WEXITSTATUS(status)) << "every open succeeded, past the list's capacity";
+}
+
 // A seccomp filter installed after registry_open can refuse MADV_POPULATE_WRITE
 // on a registry the open did not commit whole. EINVAL then says nothing about
 // a new slot's page, so the add fails rather than claim a slot whose first
@@ -794,6 +830,10 @@ TEST_F(RegistryTest, AddFailsWhenAFilterAfterTheOpenRefusesPopulateWrite)
     GTEST_SKIP() << "cannot install a seccomp filter here";
   }
   EXPECT_EQ(0, WEXITSTATUS(status)) << "added to a registry it had not committed";
+  // Refused before the claim: the fresh registry's first slot is still free.
+  EXPECT_EQ(
+    rmw_uds::ENTRY_EMPTY,
+    rmw_uds::registry_slots(rmw_uds::registry_header(registry_ptr))[0].state.load());
 }
 
 // On a /dev/shm with no room left, not even for the header's second page, an
