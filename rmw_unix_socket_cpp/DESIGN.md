@@ -259,7 +259,7 @@ The registry is one POSIX shared-memory object per ROS domain, mapped `MAP_SHARE
   /dev/shm/ros2_uds_0          (POSIX shm, mmap'd MAP_SHARED into every process)
   ┌──────────────────────────────────────────────────────────────┐
   │ RegistryHeader                                                 │
-  │   version    = 5          (layout tag + init handshake)        │
+  │   version    = 6          (layout tag + init handshake)        │
   │   max_entries = 32768                                          │
   │   generation  = N         (bumped on every add/remove/reclaim) │
   │   init_mutex              (one-time creation handshake only)   │
@@ -288,7 +288,7 @@ The registry is one POSIX shared-memory object per ROS domain, mapped `MAP_SHARE
   │   topic_name[256]   (service name for services/clients)        │
   │   type_name[256]    e.g. "pkg/msg/Name"                        │
   │   socket_path[108]  <-- the Unix socket address to connect to  │
-  │   qos: reliability, durability, history, depth                 │
+  │   qos: the full resolved profile, type_hash[32]                │
   └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -316,7 +316,7 @@ A slot is the `RegistryEntrySlot` struct mapped into shared memory (`registry.hp
 - `topic_name[256]` — the topic for publishers and subscriptions, or the service name for services and clients.
 - `type_name[256]` — the ROS type string in `pkg/msg/Name` form, used to match endpoints by type.
 - `socket_path[108]` — the filesystem path of this endpoint's bound `AF_UNIX` socket. The 108-byte size matches the kernel's `sockaddr_un.sun_path` limit, so the path can be copied straight into a socket address without a length check.
-- QoS, stored as four small fields: `qos_reliability`, `qos_durability`, `qos_history`, and `qos_depth`. These are kept as compact integers rather than the full `rmw_qos_profile_t` because only these four policies affect behavior on this transport.
+- The resolved QoS profile: `qos_reliability`, `qos_durability`, `qos_history`, `qos_liveliness` and `qos_depth` as compact integers, and `qos_deadline`, `qos_lifespan` and `qos_lease_duration` as 16-byte durations, plus the type hash (`type_hash_version`, `type_hash[32]`), so graph queries report every endpoint's full profile and type hash.
 
 The `socket_path` is the field everything else exists to deliver. The wire protocol addresses a datagram to a path, not to a GID or a topic name. So the entire purpose of discovery is to turn a query ("who subscribes to topic `/foo` with a matching type?") into the set of `socket_path` strings a publisher can send to. Every other field in the slot is there to answer that query correctly: `state` and `type_name` and `topic_name` decide whether a slot matches, `pid` decides whether it is still alive, and `socket_path` is the answer that gets returned.
 
