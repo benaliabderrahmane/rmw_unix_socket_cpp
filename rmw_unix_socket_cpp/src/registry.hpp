@@ -128,15 +128,19 @@ static_assert(offsetof(RegistryEntry, qos_depth) == 1160, "RegistryEntry layout 
 // torn copy. Relaxed is enough; the fences and seq give the ordering.
 //
 // Protocol (remove):
-//   1. CAS state <current> -> RESERVED   (claims removal; loses race => abort)
-//   2. seq.fetch_add(1)                  -> begin payload teardown
+//   1. CAS seq <even, as read> -> odd    (claims removal, begins teardown;
+//                                         loses race or slot rewritten => abort)
+//   2. state.store(RESERVED)             -> adders still claim only EMPTY
 //   3. copy out socket_path; zero the payload with relaxed atomic stores
 //   4. seq.fetch_add(1)                  -> end teardown
 //   5. state.store(EMPTY, release)       -> only now is the slot reusable
 //   6. generation.fetch_add(1)
 //   7. unlink(socket_path)               -> syscall, deliberately after step 5
 //
-// Step 5 must follow the teardown, not replace step 1: a slot published as
+// Step 1 claims by seq, not by state: a slot removed and re-added with the same
+// type since the remover read it shows the same state but a later seq.
+//
+// Step 5 must follow the teardown, not replace step 2: a slot published as
 // EMPTY while its payload is still being erased can be claimed by a concurrent
 // add, whose fresh payload the teardown then zeroes and whose live socket it
 // unlinks — leaving a slot with a valid type but an empty node_name that

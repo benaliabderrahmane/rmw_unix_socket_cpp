@@ -133,6 +133,11 @@ rmw_client_t * rmw_create_client(
   cli->implementation_identifier = rmw_uds::identifier;
   cli->data = cli_data;
   cli->service_name = rcutils_strdup(service_name, node->context->options.allocator);
+  if (!cli->service_name) {
+    auto _r [[maybe_unused]] = rmw_destroy_client(const_cast<rmw_node_t *>(node), cli);
+    RMW_SET_ERROR_MSG("failed to copy client service name");
+    return nullptr;
+  }
   return cli;
 }
 
