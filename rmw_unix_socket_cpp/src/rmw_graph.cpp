@@ -616,6 +616,8 @@ static rmw_ret_t get_info_by_service(
     RMW_SET_ERROR_MSG("out of memory reading the registry");
     return RMW_RET_BAD_ALLOC;
   }
+  // Empty result: the zeroed array as given, since an allocator may return null for allocate(0).
+  if (entries.empty()) {return RMW_RET_OK;}
   auto ret = rmw_service_endpoint_info_array_init_with_size(info_array, entries.size(), allocator);
   if (ret != RMW_RET_OK) {return ret;}
 
