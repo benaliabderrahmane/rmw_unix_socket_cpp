@@ -26,6 +26,7 @@
 #include <sys/types.h>
 
 #include "rmw/types.h"
+#include "rosidl_runtime_c/type_hash.h"
 
 namespace rmw_uds
 {
@@ -36,7 +37,9 @@ static constexpr uint32_t REGISTRY_MAX_ENTRIES = 32768;
 // cleanup scan only the used slot prefix instead of all REGISTRY_MAX_ENTRIES.
 // Layout v5: adds the doorbell_bits bitmap to the header so ring_doorbells
 // visits only doorbell slots instead of every slot below high_water_slot.
-static constexpr uint32_t REGISTRY_VERSION = 5;
+// Layout v6: adds liveliness, deadline, lifespan, lease duration and the type
+// hash to every slot, so graph queries report the full QoS profile and type.
+static constexpr uint32_t REGISTRY_VERSION = 6;
 
 enum RegistryEntryType : uint8_t
 {
@@ -78,13 +81,23 @@ struct RegistryEntry
   uint8_t qos_history;
   uint8_t pad2;
   uint32_t qos_depth;
+  // v6. The durations are rmw_time_t copied bytewise: a uint64_t member would
+  // be misaligned in either this struct or the slot (their payloads sit 4 bytes apart).
+  uint8_t qos_liveliness;
+  uint8_t type_hash_version;
+  uint8_t type_hash[32];
+  uint8_t pad3[2];
+  uint8_t qos_deadline[16];
+  uint8_t qos_lifespan[16];
+  uint8_t qos_lease_duration[16];
+  uint8_t pad4[4];
 };
 
 // Shm-mapped layout guard (see RegistryEntrySlot below). These structs are
 // copied byte-for-byte through shared memory; the offsets below depend only on
 // the Linux ABI (pid_t == 4) and the fixed char-array sizes. A change here must
 // bump REGISTRY_VERSION.
-static_assert(sizeof(RegistryEntry) == 1164, "RegistryEntry shm layout changed");
+static_assert(sizeof(RegistryEntry) == 1252, "RegistryEntry shm layout changed");
 static_assert(offsetof(RegistryEntry, type) == 0, "RegistryEntry layout changed");
 static_assert(offsetof(RegistryEntry, pid) == 4, "RegistryEntry layout changed");
 static_assert(offsetof(RegistryEntry, gid) == 8, "RegistryEntry layout changed");
@@ -149,13 +162,21 @@ struct RegistryEntrySlot
   uint8_t qos_history;
   uint8_t pad2;
   uint32_t qos_depth;
+  uint8_t qos_liveliness;
+  uint8_t type_hash_version;
+  uint8_t type_hash[32];
+  uint8_t pad3[2];
+  uint8_t qos_deadline[16];
+  uint8_t qos_lifespan[16];
+  uint8_t qos_lease_duration[16];
+  uint8_t pad4[4];
 };
 
 // Shm-mapped layout guard: RegistryEntrySlot is mapped across processes; DESIGN
-// pins it at 1168 bytes. The seqlock head (seq + state + pad) makes it 4 bytes
+// pins it at 1256 bytes. The seqlock head (seq + state + pad) makes it 4 bytes
 // larger than RegistryEntry. sizeof(pthread_mutex_t) is NOT asserted (libc/arch
 // specific), so RegistryHeader's total size is intentionally left unguarded.
-static_assert(sizeof(RegistryEntrySlot) == 1168, "RegistryEntrySlot shm layout changed");
+static_assert(sizeof(RegistryEntrySlot) == 1256, "RegistryEntrySlot shm layout changed");
 static_assert(offsetof(RegistryEntrySlot, seq) == 0, "RegistryEntrySlot layout changed");
 static_assert(offsetof(RegistryEntrySlot, state) == 4, "RegistryEntrySlot layout changed");
 static_assert(offsetof(RegistryEntrySlot, pid) == 8, "RegistryEntrySlot layout changed");
@@ -230,7 +251,12 @@ struct RegistryQueryResult
   uint8_t gid[16];
   RegistryEntryType type;
   rmw_qos_profile_t qos;
+  rosidl_type_hash_t type_hash;
 };
+
+// Fill an entry's QoS fields and type hash (type_hash may be null: zeros).
+void registry_entry_set_qos(
+  RegistryEntry & entry, const rmw_qos_profile_t & qos, const rosidl_type_hash_t * type_hash);
 
 // Iterate all slots and return entries matching all non-null filters.
 // type_filter == ENTRY_EMPTY matches any type. Lock-free; readers may run

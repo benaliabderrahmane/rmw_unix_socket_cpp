@@ -175,12 +175,12 @@ callbacks, and the listener thread that fires them without a wait.
 
 ### test_rmw_event.cpp
 
-Tests the QoS status events: which types are accepted or refused, the entry points' argument checks, and the behaviour of `message_lost` and both `matched` events.
+Tests the QoS status events: which types are accepted or refused, the entry points' argument checks, and the behaviour of `message_lost`, both `matched`, both incompatible-QoS, both incompatible-type and the liveliness-changed events.
 
 | Test | What it validates | Why it matters |
 |------|-------------------|----------------|
-| `OnlyClockFreeEventTypesAreSupported` | `rmw_event_type_is_supported` is true for `message_lost` and both `matched` events, false for every other type | Iterates the whole enum, whose ordinals differ across distros. |
-| `SubscriptionEventInitAcceptsOnlyItsTypes` / `PublisherEventInitAcceptsOnlyPublicationMatched` | Supported types init and fini cleanly; every other type returns `RMW_RET_UNSUPPORTED` with an error message | `RMW_RET_UNSUPPORTED` is the one init failure `rclcpp` swallows; anything else crashes later, when the executor registers its callback. |
+| `OnlyClockFreeEventTypesAreSupported` | `rmw_event_type_is_supported` is true for `message_lost`, both `matched`, both incompatible-QoS, both incompatible-type and the liveliness-changed events, false for every other type | Iterates the whole enum, whose ordinals differ across distros. |
+| `SubscriptionEventInitAcceptsOnlyItsTypes` / `PublisherEventInitAcceptsOnlyItsTypes` | Supported types init and fini cleanly; every other type returns `RMW_RET_UNSUPPORTED` with an error message | `RMW_RET_UNSUPPORTED` is the one init failure `rclcpp` swallows; anything else crashes later, when the executor registers its callback. |
 | `RejectedEventInitLeavesTheHandleZeroInitialized` | A refused init leaves the handle untouched | A failed `EventHandler` construction must not leave rcl holding a handle that looks like ours. |
 | `EventInitRejectsForeignEndpoints` / `SetOnNewMessageCallbackRejectsForeignSubscription` / `EventInitRejectsNullArguments` / `TakeEventRejectsBadArguments` | Identifier and null-argument checks on every event entry point | Mixing RMWs, or a null handle, must fail with the documented code rather than dereference. |
 | `TakeEventWithNothingNewReportsZeroChanges` | A take with nothing new still succeeds and reports zero changes | Like the DDS RMWs: rcl turns `taken == false` into `RCL_RET_EVENT_TAKE_FAILED`, which rclcpp logs as an error, and a MultiThreadedExecutor can race two takes of one ready event. |
@@ -191,6 +191,12 @@ Tests the QoS status events: which types are accepted or refused, the entry poin
 | `MatchedEventWakesABlockedWait` | A wait holding only a publisher's matched event wakes when a subscriber appears | image_pipeline's lazy nodes block exactly like this until someone subscribes; the wait needs the doorbell. |
 | `MatchedCallbackFiresWithNoThreadInWait` | A matched callback fires for a new subscriber with no thread in `rmw_wait` | An `EventsExecutor` never waits: the listener thread must hear the registry change itself. |
 | `ReRegisteringAMatchedCallbackDoesNotRepayIt` | Setting the callback twice pays the unread change out once | `rclcpp` sets event callbacks twice in a row on purpose. |
+| `IncompatibleQosReportsTheNewPeerAndItsPolicy` | A best-effort publisher on a reliable subscription's topic: both incompatible-QoS events report one peer and `RMW_QOS_POLICY_RELIABILITY`, neither side counts the other as matched, and nothing it publishes is delivered | The DDS rule: a publisher offering less than a subscription asks for does not match it. |
+| `IncompatibleQosIsNotReportedWhenThePeerLeaves` | The incompatible peer leaving neither calls the callback nor makes the event ready | DDS reports an incompatible peer on discovery only; `rclcpp`'s default handler logs "New ... discovered" on every take. |
+| `IncompatibleTypeCountsThePeersOfAnotherType` | A publisher and a subscription of another type on the topic: each incompatible-type event counts one peer, a second take reports zero change, neither is matched, and its departure readies nothing | Type is checked before QoS, as DDS does; like incompatible QoS, the event is raised on discovery only. |
+| `LivelinessChangedFollowsTheMatchedPublishers` | A matched publisher joining is `alive_count` +1, leaving −1; taking the matched event leaves the liveliness change for its own take | Each event keeps its own state: taking one must not clear another's pending change. |
+| `AMatchedCallbackIsToldOfEveryMatchAndUnmatch` | Two subscriptions created, then destroyed, back to back tell the matched callback of four changes in all | DDS calls its listener per match; one recompute often sees both. Told of 2 instead of 3, or 4 instead of 5, in 6 of 10 runs before. |
+| `OneRecomputeThatFindsTwoMatchesCountsBoth` | With the publisher's event lock held while two subscriptions join, the listener's one recompute reads both, and its one callback is told of 2 | The race above made certain: every recompute holds that lock. Told of 1 in every run before. |
 | `MessageLostCountsSequenceGaps` | The first message from a publisher sets the baseline; skipped sequence numbers count as lost, cumulatively | A gap in a publisher's numbering is what a dropped datagram leaves. |
 | `MessageLostIsReportedByTheWaitThatFoundIt` | A wait holding the subscription and its message_lost event reports the event from the drain that found the gap | rosbag2's recorder runs a waiting executor; before this, `ros2 bag record` exited at startup on jazzy. |
 | `MessageLostCallbackFiresFromTheListenerDrain` | With a message callback set, the listener's drain fires the message_lost callback | The `EventsExecutor` path: no thread waits or takes. |
@@ -242,7 +248,7 @@ Tests QoS policies, TRANSIENT_LOCAL (latched), and multi-endpoint scenarios.
 | `TransientLocalCacheDepthEnforced` | Publish 5 into depth=3 cache → late joiner gets only the 3 most recent + current | Prevents unbounded memory growth. The cache evicts oldest messages when full. |
 | `VolatileNoCache` | Publish before subscriber with VOLATILE → late joiner gets nothing | Confirms VOLATILE publishers don't cache. A bug here would waste memory on every publisher. |
 | `QueueDepthEnforced` | Publish 5 into depth=3 subscription queue → take returns only last 3 | Subscription message queues must respect KEEP_LAST depth. Without enforcement, a slow subscriber would consume unbounded memory. |
-| `QosCompatibilityCheck` | RELIABLE+RELIABLE=OK, BEST_EFFORT+RELIABLE=WARNING, VOLATILE+TRANSIENT_LOCAL=WARNING, TRANSIENT_LOCAL+TRANSIENT_LOCAL=OK | `rmw_qos_profile_check_compatible` is called by rclcpp to warn users about mismatched QoS. Wrong results = silent data loss or misleading warnings. |
+| `QosCompatibilityCheck` | RELIABLE+RELIABLE=OK, BEST_EFFORT+RELIABLE=ERROR, VOLATILE+TRANSIENT_LOCAL=ERROR, TRANSIENT_LOCAL+TRANSIENT_LOCAL=OK | `rmw_qos_profile_check_compatible` is called by rclcpp to warn users about mismatched QoS. Wrong results = silent data loss or misleading warnings. |
 | `MultipleSubscribersOnePublisher` | 1 publisher, 3 subscribers — all 3 receive the message | Validates the publisher fanout loop sends to every subscriber socket in the registry. A bug here would cause some subscribers to miss messages. |
 | `MultipleClientsOneService` | 2 clients, 1 service — both clients see the service as available | Validates service discovery works with multiple clients. |
 
@@ -258,7 +264,7 @@ Tests QoS policies, TRANSIENT_LOCAL (latched), and multi-endpoint scenarios.
 | Content filtering | Not implemented. Returns `RMW_RET_UNSUPPORTED`. |
 | Cross-process tests | All tests run in a single process. Cross-process communication works via the same shared-memory registry and socket paths, but testing it requires launching separate processes (integration test territory). |
 | Deadline / lifespan QoS | Not enforced — these are timer-based policies that require background monitoring. The listener thread is event-driven, not timer-driven (socket readiness, never a clock), so it does not make them enforceable. Accepted as a known limitation for this lightweight implementation. |
-| Deadline, liveliness, incompatible-QoS and incompatible-type events | Not generated. `test_rmw_event.cpp` tests the refusal instead: `rmw_event_type_is_supported` returns `false` for them and both `*_event_init` functions reject with `RMW_RET_UNSUPPORTED`, which `rclcpp` catches for the handlers it installs by default. |
+| Deadline and liveliness-lost events | Not generated. `test_rmw_event.cpp` tests the refusal instead: `rmw_event_type_is_supported` returns `false` for them and both `*_event_init` functions reject with `RMW_RET_UNSUPPORTED`, which `rclcpp` catches for the handlers it installs by default. |
 | `message_lost` from a real kernel drop | `test_rmw_event.cpp` injects the sequence gap a drop leaves instead of making the kernel drop datagrams, which a test cannot do on demand. |
 | Stress / scale tests (200+ nodes) | Requires a launch file and process management. Can be tested with the `test200.launch.xml` launch file separately. |
 

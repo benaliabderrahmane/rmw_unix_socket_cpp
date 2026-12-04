@@ -143,16 +143,12 @@ for the full rationale.
 Localhost only; Linux only; no DDS interoperability. Loaned (zero-copy) messages,
 dynamic message types, network flow endpoints, and content filtering return
 `RMW_RET_UNSUPPORTED`. `deadline`, `lifespan`, and `liveliness` QoS are accepted
-but not enforced. Of the QoS status events, `message_lost` and both `matched`
-events are reported; deadline, liveliness, incompatible-QoS and
-incompatible-type are refused with `RMW_RET_UNSUPPORTED`. Deadline and liveliness
-need a clock nothing here runs, and this transport delivers to every
-subscription on a topic whatever its QoS or type, so an incompatible-QoS event
-would report a failure that does not happen (#92 plans QoS- and type-aware
-matching). `rclcpp` catches the refusal for
-the handlers it installs by default (with a warning per handler on kilted and
-later); on jazzy, a handler for a refused type that the application registers
-itself throws. The listener callbacks an `EventsExecutor` needs are supported. The full list and the reasoning behind each is in
+but not enforced. Publishers and subscriptions match as with DDS: only the same
+type with a compatible QoS profile exchanges data. Of the QoS status events,
+`message_lost`, both `matched`, incompatible QoS, incompatible type and
+liveliness changed are reported; deadline and liveliness lost are refused with
+`RMW_RET_UNSUPPORTED`, since they need a clock nothing here runs. On jazzy, a
+handler for a refused type that the application registers itself throws. The listener callbacks an `EventsExecutor` needs are supported. The full list and the reasoning behind each is in
 [DESIGN.md → Limitations and Unsupported Features](rmw_unix_socket_cpp/DESIGN.md#limitations-and-unsupported-features).
 
 ## Documentation

@@ -5,8 +5,31 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Added**
+
+* **The clients and servers of a service** (#87).
+  ``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``
+  answer from the registry on Lyrical and later, instead of the
+  ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
+  is one socket rather than a DDS reader/writer pair.
+* **The graph reports the full QoS profile and the type hash.** Deadline,
+  lifespan, liveliness and lease duration read as zero before. ``get_actual_qos``
+  reports unspecified durations as infinite, and BEST_AVAILABLE is resolved
+  against the existing peers as rmw_dds_common does.
+* **The incompatible-QoS events**, counting the same-type peers whose profile
+  does not match and naming the first failing policy.
+* **The incompatible-type and liveliness-changed events.** A publisher is alive
+  while it is in the graph; no lease or manual assertion is tracked.
+
 **Changed**
 
+* **Publishers and subscriptions match as DDS does** (#92). Only endpoints of the
+  same type with a compatible QoS profile exchange data, count as matched or get
+  latched history: a best-effort publisher and a reliable subscription no longer
+  exchange data. ``rmw_qos_profile_check_compatible`` follows rmw_dds_common.
+* **Graph event callbacks are told of every match and unmatch**, as the DDS RMWs
+  do, instead of once per untaken batch: a callback hears the number of changes
+  one registry read found. One take still collects every change.
 * **Init and shutdown follow the rmw contract.** ``rmw_init``
   refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
   context that was not shut down, and the init options calls refuse an invalid
@@ -60,6 +83,12 @@ Forthcoming
   with this version can erase this version's registrations when the domain's
   registry is first created, and on a full ``/dev/shm`` it can die with SIGBUS,
   since this version no longer commits the whole registry.
+
+**Upgrade notes**
+
+* **Registry layout v6.** Slots grow from 1168 to 1256 bytes (the registry from
+  about 38 to 41 MB). As with every layout change, each build replaces a registry
+  created by the other: upgrade every process on a host together.
 
 0.6.0 (2026-11-18)
 ------------------

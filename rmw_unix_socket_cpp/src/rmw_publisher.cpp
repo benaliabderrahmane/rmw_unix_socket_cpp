@@ -16,11 +16,13 @@
 #include "identifier.hpp"
 #include "logging.hpp"
 #include "registry.hpp"
+#include "qos.hpp"
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
 #include "validate.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -31,28 +33,6 @@
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
 #include "tracetools/tracetools.h"
-
-static rmw_qos_profile_t resolve_qos(const rmw_qos_profile_t * qos)
-{
-  rmw_qos_profile_t resolved = *qos;
-  if (resolved.history == RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT) {
-    resolved.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  }
-  if (resolved.depth == 0) {
-    resolved.depth = 10;
-  }
-  if (resolved.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
-    resolved.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE)
-  {
-    resolved.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
-  }
-  if (resolved.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT ||
-    resolved.durability == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE)
-  {
-    resolved.durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
-  }
-  return resolved;
-}
 
 static int64_t system_now_ns()
 {
@@ -102,7 +82,9 @@ rmw_publisher_t * rmw_create_publisher(
   pub_data->topic_name = topic_name;
   pub_data->type_name = rmw_uds::make_ros_type_name(
     callbacks->message_namespace_, callbacks->message_name_);
-  pub_data->qos = resolve_qos(qos_profile);
+  pub_data->qos = rmw_uds::resolve_qos(
+    *qos_profile, rmw_uds::QosSide::Publisher,
+    rmw_uds::peer_qos(ctx->registry_ptr, *qos_profile, rmw_uds::ENTRY_SUBSCRIPTION, topic_name));
   pub_data->type_support = type_support;
   pub_data->callbacks = callbacks;
   pub_data->context = ctx;
@@ -140,10 +122,9 @@ rmw_publisher_t * rmw_create_publisher(
   // locate and pull the history themselves (see tl_ring_pull).
   std::strncpy(entry.socket_path, pub_data->tl_ring.shm_name.c_str(),
     sizeof(entry.socket_path) - 1);
-  entry.qos_reliability = static_cast<uint8_t>(pub_data->qos.reliability);
-  entry.qos_durability = static_cast<uint8_t>(pub_data->qos.durability);
-  entry.qos_history = static_cast<uint8_t>(pub_data->qos.history);
-  entry.qos_depth = static_cast<uint32_t>(pub_data->qos.depth);
+  rmw_uds::registry_entry_set_qos(
+    entry, pub_data->qos,
+    type_support->get_type_hash_func ? type_support->get_type_hash_func(type_support) : nullptr);
 
   pub_data->registry_index = rmw_uds::registry_add(header, entry);
 
@@ -195,7 +176,11 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
   if (pub_data) {
     // Releases this publisher's matched event state, and waits out a listener
     // recompute of it before the delete.
-    rmw_uds::forget_graph_events(pub_data->context, pub_data, RMW_EVENT_PUBLICATION_MATCHED);
+    for (auto type : {RMW_EVENT_PUBLICATION_MATCHED, RMW_EVENT_OFFERED_QOS_INCOMPATIBLE,
+        RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE})
+    {
+      rmw_uds::forget_graph_events(pub_data->context, pub_data, type);
+    }
     if (pub_data->context && pub_data->registry_index >= 0) {
       auto * header = rmw_uds::registry_header(pub_data->context->registry_ptr);
       rmw_uds::registry_remove(header, pub_data->registry_index);
@@ -241,7 +226,10 @@ refresh_subscribers(
     auto fresh = std::make_shared<std::vector<rmw_uds::CachedSubscriber>>();
     fresh->reserve(subs.size());
     for (const auto & s : subs) {
-      if (!s.socket_path.empty()) {
+      // Another type or incompatible QoS: not matched, so not delivered to (as with DDS).
+      if (!s.socket_path.empty() &&
+        rmw_uds::endpoints_match(pub_data->type_name, pub_data->qos, s.type_name, s.qos))
+      {
         fresh->push_back(
           {s.socket_path,
             rmw_uds::make_peer_label(
@@ -535,7 +523,10 @@ rmw_ret_t rmw_publisher_count_matched_subscriptions(
   auto subs = rmw_uds::registry_query(
     header, rmw_uds::ENTRY_SUBSCRIPTION, pub_data->topic_name.c_str(), nullptr, nullptr);
 
-  *subscription_count = subs.size();
+  *subscription_count = std::count_if(
+    subs.begin(), subs.end(), [pub_data](const rmw_uds::RegistryQueryResult & s) {
+      return rmw_uds::endpoints_match(pub_data->type_name, pub_data->qos, s.type_name, s.qos);
+    });
   return RMW_RET_OK;
 }
 

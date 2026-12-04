@@ -18,6 +18,7 @@
 #include "listener.hpp"
 #include "logging.hpp"
 #include "registry.hpp"
+#include "qos.hpp"
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
@@ -36,28 +37,6 @@
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
 #include "tracetools/tracetools.h"
-
-static rmw_qos_profile_t resolve_qos(const rmw_qos_profile_t * qos)
-{
-  rmw_qos_profile_t resolved = *qos;
-  if (resolved.history == RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT) {
-    resolved.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  }
-  if (resolved.depth == 0) {
-    resolved.depth = 10;
-  }
-  if (resolved.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
-    resolved.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE)
-  {
-    resolved.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
-  }
-  if (resolved.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT ||
-    resolved.durability == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE)
-  {
-    resolved.durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
-  }
-  return resolved;
-}
 
 static int64_t system_now_ns()
 {
@@ -153,7 +132,9 @@ rmw_subscription_t * rmw_create_subscription(
   sub_data->topic_name = topic_name;
   sub_data->type_name = rmw_uds::make_ros_type_name(
     callbacks->message_namespace_, callbacks->message_name_);
-  sub_data->qos = resolve_qos(qos_policies);
+  sub_data->qos = rmw_uds::resolve_qos(
+    *qos_policies, rmw_uds::QosSide::Subscription,
+    rmw_uds::peer_qos(ctx->registry_ptr, *qos_policies, rmw_uds::ENTRY_PUBLISHER, topic_name));
   sub_data->queue_depth = sub_data->qos.depth;
   sub_data->type_support = type_support;
   sub_data->callbacks = callbacks;
@@ -186,10 +167,9 @@ rmw_subscription_t * rmw_create_subscription(
   std::strncpy(entry.topic_name, topic_name, sizeof(entry.topic_name) - 1);
   std::strncpy(entry.type_name, sub_data->type_name.c_str(), sizeof(entry.type_name) - 1);
   std::strncpy(entry.socket_path, sub_data->socket_path.c_str(), sizeof(entry.socket_path) - 1);
-  entry.qos_reliability = static_cast<uint8_t>(sub_data->qos.reliability);
-  entry.qos_durability = static_cast<uint8_t>(sub_data->qos.durability);
-  entry.qos_history = static_cast<uint8_t>(sub_data->qos.history);
-  entry.qos_depth = static_cast<uint32_t>(sub_data->qos.depth);
+  rmw_uds::registry_entry_set_qos(
+    entry, sub_data->qos,
+    type_support->get_type_hash_func ? type_support->get_type_hash_func(type_support) : nullptr);
 
   sub_data->registry_index = rmw_uds::registry_add(header, entry);
 
@@ -246,6 +226,9 @@ rmw_subscription_t * rmw_create_subscription(
         p.socket_path.empty())
       {
         continue;  // volatile, ring-less, or old-binary publisher: no cache
+      }
+      if (!rmw_uds::endpoints_match(p.type_name, p.qos, sub_data->type_name, sub_data->qos)) {
+        continue;  // another type or incompatible QoS: not matched
       }
       if (sub_data->ignore_local_publications) {
         rmw_uds::WireHeader gid_probe;
@@ -347,7 +330,11 @@ rmw_ret_t rmw_destroy_subscription(
     rmw_uds::listener_unwatch(sub_data->context, sub_data->socket_fd);
     // Likewise for a listener recompute of its matched event, whose state it
     // releases.
-    rmw_uds::forget_graph_events(sub_data->context, sub_data, RMW_EVENT_SUBSCRIPTION_MATCHED);
+    for (auto type : {RMW_EVENT_SUBSCRIPTION_MATCHED, RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE,
+        RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE, RMW_EVENT_LIVELINESS_CHANGED})
+    {
+      rmw_uds::forget_graph_events(sub_data->context, sub_data, type);
+    }
     if (sub_data->context && sub_data->registry_index >= 0) {
       auto * header = rmw_uds::registry_header(sub_data->context->registry_ptr);
       rmw_uds::registry_remove(header, sub_data->registry_index);
@@ -690,7 +677,10 @@ rmw_ret_t rmw_subscription_count_matched_publishers(
   auto pubs = rmw_uds::registry_query(
     header, rmw_uds::ENTRY_PUBLISHER, sub_data->topic_name.c_str(), nullptr, nullptr);
 
-  *publisher_count = pubs.size();
+  *publisher_count = std::count_if(
+    pubs.begin(), pubs.end(), [sub_data](const rmw_uds::RegistryQueryResult & p) {
+      return rmw_uds::endpoints_match(p.type_name, p.qos, sub_data->type_name, sub_data->qos);
+    });
   return RMW_RET_OK;
 }
 
