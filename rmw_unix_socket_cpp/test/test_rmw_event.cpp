@@ -554,6 +554,102 @@ TEST_F(EventTest, ReRegisteringAMatchedCallbackDoesNotRepayIt)
   EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
 }
 
+// --- incompatible QoS ------------------------------------------------------
+
+// A best-effort publisher joins the fixture's reliable subscription's topic:
+// each side reports the other as incompatible on reliability, and the two
+// endpoints do not match.
+TEST_F(EventTest, IncompatibleQosReportsTheNewPeerAndItsPolicy)
+{
+  rmw_qos_profile_t best_effort = qos;
+  best_effort.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * be_pub = rmw_create_publisher(node, ts, "/event_test_topic", &best_effort, &pub_opts);
+  ASSERT_NE(nullptr, be_pub);
+  OnExit destroy{[&]() {EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, be_pub));}};
+
+  rmw_event_t sub_ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_subscription_event_init(&sub_ev, sub, RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE));
+  rmw_event_t pub_ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_publisher_event_init(&pub_ev, be_pub, RMW_EVENT_OFFERED_QOS_INCOMPATIBLE));
+  for (rmw_event_t * ev : {&sub_ev, &pub_ev}) {
+    rmw_qos_incompatible_event_status_t st{};
+    bool taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take_event(ev, &st, &taken));
+    ASSERT_TRUE(taken);
+    EXPECT_EQ(1, st.total_count);
+    EXPECT_EQ(1, st.total_count_change);
+    EXPECT_EQ(RMW_QOS_POLICY_RELIABILITY, st.last_policy_kind);
+  }
+
+  size_t count = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_count_matched_publishers(sub, &count));
+  EXPECT_EQ(1u, count);  // the fixture's reliable publisher only
+  ASSERT_EQ(RMW_RET_OK, rmw_publisher_count_matched_subscriptions(be_pub, &count));
+  EXPECT_EQ(0u, count);
+
+  // Nothing the best-effort publisher sends reaches the subscription. Sent
+  // first to the same socket, it would be taken first if it were delivered.
+  test_msgs::msg::BasicTypes msg;
+  msg.int32_value = 1;
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(be_pub, &msg, nullptr));
+  publish(2);
+  wait_on_sub(sub);
+  test_msgs::msg::BasicTypes got;
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &got, &taken, nullptr));
+  ASSERT_TRUE(taken);
+  EXPECT_EQ(2, got.int32_value);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&sub_ev));
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&pub_ev));
+}
+
+// DDS raises *_INCOMPATIBLE_QOS when it discovers an incompatible peer, never
+// when one leaves. rclcpp installs a handler on every endpoint that logs "New
+// ... discovered ... incompatible QoS" for each take, so a departure must
+// neither make the event ready nor call its callback.
+TEST_F(EventTest, IncompatibleQosIsNotReportedWhenThePeerLeaves)
+{
+  rmw_event_t ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_subscription_event_init(&ev, sub, RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE));
+  EventCounter counter;
+  ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
+  OnExit clear{[&]() {EXPECT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, nullptr, nullptr));}};
+  EXPECT_EQ(0u, counter.calls.load());  // no incompatible peer yet
+
+  rmw_qos_profile_t best_effort = qos;
+  best_effort.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * be_pub = rmw_create_publisher(node, ts, "/event_test_topic", &best_effort, &pub_opts);
+  ASSERT_NE(nullptr, be_pub);
+  ASSERT_TRUE(await_calls(counter, 1)) << "the incompatible publisher was not reported";
+  rmw_qos_incompatible_event_status_t st{};
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));
+  EXPECT_EQ(1, st.total_count_change);
+
+  ASSERT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, be_pub));
+  EXPECT_FALSE(await_calls(counter, 2, 300)) << "a departure called the callback";
+
+  rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
+  ASSERT_NE(nullptr, ws);
+  void * arr[1] = {&ev};
+  rmw_events_t events{1, arr};
+  rmw_time_t timeout{0, 50000000};
+  EXPECT_EQ(RMW_RET_TIMEOUT, rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout));
+  EXPECT_EQ(nullptr, arr[0]) << "a departure made the event ready";
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
+
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));
+  EXPECT_EQ(1, st.total_count);
+  EXPECT_EQ(0, st.total_count_change);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
+}
+
 // --- message_lost ----------------------------------------------------------
 
 // Skips the publisher's sequence numbers ahead, which is what a subscriber sees
