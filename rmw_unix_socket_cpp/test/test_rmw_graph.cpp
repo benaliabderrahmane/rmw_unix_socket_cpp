@@ -18,11 +18,14 @@
 #include <cstring>
 #include <string>
 
+#include <unistd.h>
+
 #include "../src/registry.hpp"
 #include "../src/types.hpp"
 
 #include "test_msgs/msg/basic_types.hpp"
 
+#include "rcutils/strdup.h"
 #include "rmw/get_topic_names_and_types.h"
 #include "rmw/names_and_types.h"
 #include "rmw/qos_profiles.h"
@@ -48,6 +51,88 @@ TEST_F(RmwUdsNodeTest, GetNodeNames)
 
   auto _r1 [[maybe_unused]] = rcutils_string_array_fini(&names);
   auto _r2 [[maybe_unused]] = rcutils_string_array_fini(&namespaces);
+}
+
+// Each node reports its own context's enclave: "/test_enclave" for the second
+// context, "/" for the fixture's.
+TEST_F(RmwUdsNodeTest, GetNodeNamesWithEnclavesReportsEachNodesEnclave)
+{
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_init_options_t options2 = rmw_get_zero_initialized_init_options();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options2, allocator));
+  options2.domain_id = domain_id;
+  options2.enclave = rcutils_strdup("/test_enclave", allocator);
+  ASSERT_NE(nullptr, options2.enclave);
+  rmw_context_t context2 = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options2, &context2));
+  rmw_node_t * node2 = rmw_create_node(&context2, "enclave_node", "/test_ns");
+  ASSERT_NE(nullptr, node2);
+
+  rcutils_string_array_t names = rcutils_get_zero_initialized_string_array();
+  rcutils_string_array_t namespaces = rcutils_get_zero_initialized_string_array();
+  rcutils_string_array_t enclaves = rcutils_get_zero_initialized_string_array();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_get_node_names_with_enclaves(node, &names, &namespaces, &enclaves));
+  ASSERT_EQ(names.size, enclaves.size);
+  int seen = 0;
+  for (size_t i = 0; i < names.size; ++i) {
+    if (std::string(namespaces.data[i]) != "/test_ns") {
+      continue;
+    }
+    if (std::string(names.data[i]) == "enclave_node") {
+      EXPECT_STREQ("/test_enclave", enclaves.data[i]);
+      ++seen;
+    } else if (std::string(names.data[i]) == "test_node") {
+      EXPECT_STREQ("/", enclaves.data[i]);
+      ++seen;
+    }
+  }
+  EXPECT_EQ(2, seen);
+
+  auto _r1 [[maybe_unused]] = rcutils_string_array_fini(&names);
+  auto _r2 [[maybe_unused]] = rcutils_string_array_fini(&namespaces);
+  auto _r3 [[maybe_unused]] = rcutils_string_array_fini(&enclaves);
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(node2));
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options2));
+}
+
+// rmw_context_fini drops the endpoints its context never destroyed. The
+// publisher is a seeded registry slot carrying the context's id in GID bytes
+// 8-15, as rmw_create_publisher writes it: a real publisher left undestroyed
+// would leak its heap state under ASAN.
+TEST_F(RmwUdsNodeTest, ContextFiniDropsItsUndestroyedEndpoints)
+{
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_init_options_t options2 = rmw_get_zero_initialized_init_options();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options2, allocator));
+  options2.domain_id = domain_id;
+  options2.enclave = rcutils_strdup("/", allocator);
+  ASSERT_NE(nullptr, options2.enclave);
+  rmw_context_t context2 = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options2, &context2));
+  auto * ctx2 = reinterpret_cast<rmw_uds::UdsContext *>(context2.impl);
+
+  const char * topic = "/context_fini_drops_endpoints";
+  rmw_uds::RegistryEntry entry;
+  std::memset(&entry, 0, sizeof(entry));
+  entry.type = rmw_uds::ENTRY_PUBLISHER;
+  entry.pid = getpid();
+  std::memcpy(entry.gid + 8, &ctx2->context_id, sizeof(ctx2->context_id));
+  std::strncpy(entry.topic_name, topic, sizeof(entry.topic_name) - 1);
+  ASSERT_GE(rmw_uds::registry_add(rmw_uds::registry_header(ctx2->registry_ptr), entry), 0);
+
+  size_t count = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, topic, &count));
+  EXPECT_EQ(1u, count);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options2));
+
+  ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, topic, &count));
+  EXPECT_EQ(0u, count);
 }
 
 // registry_cleanup_stale walks every live slot and stats /proc/<pid> for each
