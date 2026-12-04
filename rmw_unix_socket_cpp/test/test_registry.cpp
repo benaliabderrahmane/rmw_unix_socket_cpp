@@ -42,6 +42,30 @@
 #define MADV_POPULATE_WRITE 23  // the kernel ABI value; older libc headers lack it
 #endif
 
+// Install a seccomp filter on this process that answers MADV_POPULATE_WRITE
+// with EINVAL, as a kernel before 5.14 does, and a fallocate of more than
+// fallocate_max bytes with ENOSPC, as a /dev/shm without that much room does.
+// Returns false if it cannot.
+static bool refuse_populate_write(uint32_t fallocate_max = UINT32_MAX)
+{
+  struct sock_filter filter[] = {
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 4),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_POPULATE_WRITE, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EINVAL),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fallocate, 0, 3),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3])),  // len, low word
+    BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, fallocate_max, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSPC),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])), filter};
+  return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+}
+
 class RegistryTest : public ::testing::Test
 {
 protected:
@@ -661,18 +685,7 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
   pid_t child = fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
-    struct sock_filter filter[] = {
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 3),
-      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_POPULATE_WRITE, 0, 1),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EINVAL),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    };
-    struct sock_fprog prog = {static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])), filter};
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
-      prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
-    {
+    if (!refuse_populate_write()) {
       _exit(77);
     }
     auto committed = [](int fd, size_t size) {
@@ -703,6 +716,45 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
   EXPECT_EQ(0, WEXITSTATUS(status))
     << "2/4: open failed, 3: joined without committing, 5: no version, 6: created without "
     "committing";
+}
+
+// A process without MADV_POPULATE_WRITE commits only the header before it
+// checks the version: on a /dev/shm without room for the whole registry, it
+// still reclaims a stale object of the right size instead of failing on it at
+// every open.
+TEST_F(RegistryTest, OpenWithoutPopulateWriteReclaimsAStaleRegistryOnAFullDevShm)
+{
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  int stale = create_unpublished_registry();
+  ASSERT_GE(stale, 0);
+  const uint32_t wrong = rmw_uds::REGISTRY_VERSION + 1;
+  const bool staged =
+    pwrite(stale, &wrong, sizeof(wrong), 0) == static_cast<ssize_t>(sizeof(wrong));
+  pid_t child = staged ? fork() : -1;
+  if (child == 0) {
+    if (!refuse_populate_write(sizeof(rmw_uds::RegistryHeader))) {
+      _exit(77);
+    }
+    void * ptr = nullptr;
+    size_t size = 0;
+    int fd = rmw_uds::registry_open(domain_id, &ptr, &size);
+    if (fd >= 0) {
+      rmw_uds::registry_close(fd, ptr, size);
+    }
+    _exit(0);
+  }
+  int status = 0;
+  const bool reaped = child > 0 && waitpid(child, &status, 0) == child;
+  struct stat st {};
+  const bool statted = fstat(stale, &st) == 0;  // st_nlink 0 once the name is unlinked
+  close(stale);
+  ASSERT_TRUE(staged && reaped && statted && WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "cannot install a seccomp filter here";
+  }
+  EXPECT_EQ(0u, st.st_nlink) << "the stale registry was not reclaimed";
 }
 
 // Two openers waiting on the lock of the same stale (wrong-size) object: the

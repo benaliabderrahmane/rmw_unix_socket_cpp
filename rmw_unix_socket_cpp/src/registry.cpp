@@ -172,8 +172,8 @@ static size_t compute_registry_size()
 // read or write, and an access that finds /dev/shm full raises SIGBUS.
 // Committing the pages before touching them turns that into an error. Returns
 // 0 or the errno; EINVAL means this process cannot use MADV_POPULATE_WRITE
-// (a kernel before 5.14, or a seccomp policy), and it then committed the whole
-// registry when it opened it (commit_registry).
+// (a kernel before 5.14, or a seccomp policy), and registry_open then commits
+// the whole registry instead (commit_header).
 static int commit_pages(void * addr, size_t len)
 {
   const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -185,17 +185,11 @@ static int commit_pages(void * addr, size_t len)
   return 0;
 }
 
-// Commit the header before the first access to it. A process that cannot
-// commit pages one by one commits the whole registry instead, as builds before
-// did by zero-filling it, whoever created it: another process may have
-// created it sparse. fallocate reports a full /dev/shm where touching the
-// pages would raise SIGBUS. Returns 0 or the errno.
-static int commit_registry(int fd, void * ptr, size_t size)
+// Commit the first size bytes of the registry with fallocate, which reports a
+// full /dev/shm where touching the pages would raise SIGBUS. Returns 0 or the
+// errno.
+static int fallocate_registry(int fd, size_t size)
 {
-  const int err = commit_pages(ptr, sizeof(RegistryHeader));
-  if (err != EINVAL) {
-    return err;
-  }
   // 1 MiB per call, retried on EINTR: before Linux 6.11 tmpfs fallocate gives
   // up on any pending signal (rclcpp's SIGINT handler, a profiling timer), 6.11+
   // only on a fatal one, and undoes only that call, so earlier chunks stay
@@ -213,6 +207,41 @@ static int commit_registry(int fd, void * ptr, size_t size)
     off += len;
   }
   return 0;
+}
+
+// Commit the header before the first access to it. A process that cannot
+// commit pages one by one commits it with fallocate and sets *whole: it must
+// commit the whole registry too (finish_open), as builds before did by
+// zero-filling it, whoever created it, since another process may have created
+// it sparse. It does so only once the version is checked, so that a full
+// /dev/shm does not stop it reclaiming a stale object. Returns 0 or the errno.
+static int commit_header(int fd, void * ptr, bool * whole)
+{
+  const int err = commit_pages(ptr, sizeof(RegistryHeader));
+  *whole = err == EINVAL;
+  return *whole ? fallocate_registry(fd, sizeof(RegistryHeader)) : err;
+}
+
+// The last step of a successful registry_open: commit the rest of the registry
+// if commit_header said so. Returns fd, or -1 with ptr unmapped and fd closed.
+static int finish_open(
+  int fd, void * ptr, size_t size, bool whole, const char * name,
+  void ** out_ptr, size_t * out_size)
+{
+  if (whole) {
+    const int err = fallocate_registry(fd, size);
+    if (err != 0) {
+      RMW_UDS_LOG_ERROR(
+        "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
+        strerror(err));
+      munmap(ptr, size);
+      close(fd);
+      return -1;
+    }
+  }
+  *out_ptr = ptr;
+  *out_size = size;
+  return fd;
 }
 
 // Initialize a fresh shm region (version 0). Called with the registry's flock
@@ -316,7 +345,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
         close(fd);
         return -1;
       }
-      const int err = commit_registry(fd, ptr, total_size);
+      bool whole = false;
+      const int err = commit_header(fd, ptr, &whole);
       if (err != 0) {
         RMW_UDS_LOG_ERROR(
           "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
@@ -328,9 +358,7 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       if (static_cast<RegistryHeader *>(ptr)->version.load(std::memory_order_acquire) ==
         REGISTRY_VERSION)
       {
-        *out_ptr = ptr;
-        *out_size = total_size;
-        return fd;
+        return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
       }
       munmap(ptr, total_size);
     }
@@ -400,7 +428,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
 
-    const int err = commit_registry(fd, ptr, total_size);
+    bool whole = false;
+    const int err = commit_header(fd, ptr, &whole);
     if (err != 0) {
       RMW_UDS_LOG_ERROR(
         "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
@@ -431,10 +460,7 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
     if (lock == RegistryLock::Locked) {
       flock(fd, LOCK_UN);
     }
-
-    *out_ptr = ptr;
-    *out_size = total_size;
-    return fd;
+    return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
   }
   return -1;
 }
