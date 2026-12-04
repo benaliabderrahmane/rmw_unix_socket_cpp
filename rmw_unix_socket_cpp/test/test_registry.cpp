@@ -91,6 +91,46 @@ TEST_F(RegistryTest, AddAndRemoveEntry)
   EXPECT_EQ(0u, results.size());
 }
 
+// rmw_context_fini drops the endpoints a context never destroyed: only that
+// context's, in this process. GID bytes 8-15 carry the context id.
+TEST_F(RegistryTest, RemoveContextDropsOnlyThatContextsEndpoints)
+{
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  const uint64_t ctx_a = 0x1111222233334444ull;
+  const uint64_t ctx_b = 0x5555666677778888ull;
+  auto add = [&](rmw_uds::RegistryEntryType type, pid_t pid, uint64_t ctx, const char * topic) {
+      rmw_uds::RegistryEntry entry;
+      std::memset(&entry, 0, sizeof(entry));
+      entry.type = type;
+      entry.pid = pid;
+      std::memcpy(entry.gid + 8, &ctx, sizeof(ctx));
+      std::strncpy(entry.topic_name, topic, sizeof(entry.topic_name) - 1);
+      return rmw_uds::registry_add(header, entry);
+    };
+  ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getpid(), ctx_a, "/ctx_pub_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_SUBSCRIPTION, getpid(), ctx_a, "/ctx_sub_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_SERVICE, getpid(), ctx_a, "/ctx_srv_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_CLIENT, getpid(), ctx_a, "/ctx_cli_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getpid(), ctx_b, "/ctx_pub_b"), 0);
+  // Same context id in another (live) process: not ours to remove.
+  ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getppid(), ctx_a, "/ctx_pub_other_pid"), 0);
+  // Node slots carry a zero GID and stay until rmw_destroy_node.
+  ASSERT_GE(add(rmw_uds::ENTRY_NODE, getpid(), ctx_a, "/enclave"), 0);
+
+  rmw_uds::registry_remove_context(header, getpid(), ctx_a);
+
+  auto count = [&](rmw_uds::RegistryEntryType type, const char * topic) {
+      return rmw_uds::registry_query(header, type, topic, nullptr, nullptr).size();
+    };
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_a"));
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_SUBSCRIPTION, "/ctx_sub_a"));
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_SERVICE, "/ctx_srv_a"));
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_CLIENT, "/ctx_cli_a"));
+  EXPECT_EQ(1u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_b"));
+  EXPECT_EQ(1u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_other_pid"));
+  EXPECT_EQ(1u, count(rmw_uds::ENTRY_NODE, "/enclave"));
+}
+
 TEST_F(RegistryTest, GenerationIncrementsOnChange)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);

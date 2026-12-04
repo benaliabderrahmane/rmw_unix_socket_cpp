@@ -23,6 +23,7 @@
 
 #include "test_msgs/msg/basic_types.hpp"
 
+#include "rcutils/strdup.h"
 #include "rmw/get_topic_names_and_types.h"
 #include "rmw/names_and_types.h"
 #include "rmw/qos_profiles.h"
@@ -48,6 +49,51 @@ TEST_F(RmwUdsNodeTest, GetNodeNames)
 
   auto _r1 [[maybe_unused]] = rcutils_string_array_fini(&names);
   auto _r2 [[maybe_unused]] = rcutils_string_array_fini(&namespaces);
+}
+
+// Each node reports its own context's enclave, and a context without one
+// reports "/".
+TEST_F(RmwUdsNodeTest, GetNodeNamesWithEnclavesReportsEachNodesEnclave)
+{
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_init_options_t options2 = rmw_get_zero_initialized_init_options();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options2, allocator));
+  options2.domain_id = domain_id;
+  options2.enclave = rcutils_strdup("/test_enclave", allocator);
+  ASSERT_NE(nullptr, options2.enclave);
+  rmw_context_t context2 = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options2, &context2));
+  rmw_node_t * node2 = rmw_create_node(&context2, "enclave_node", "/test_ns");
+  ASSERT_NE(nullptr, node2);
+
+  rcutils_string_array_t names = rcutils_get_zero_initialized_string_array();
+  rcutils_string_array_t namespaces = rcutils_get_zero_initialized_string_array();
+  rcutils_string_array_t enclaves = rcutils_get_zero_initialized_string_array();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_get_node_names_with_enclaves(node, &names, &namespaces, &enclaves));
+  ASSERT_EQ(names.size, enclaves.size);
+  int seen = 0;
+  for (size_t i = 0; i < names.size; ++i) {
+    if (std::string(namespaces.data[i]) != "/test_ns") {
+      continue;
+    }
+    if (std::string(names.data[i]) == "enclave_node") {
+      EXPECT_STREQ("/test_enclave", enclaves.data[i]);
+      ++seen;
+    } else if (std::string(names.data[i]) == "test_node") {
+      EXPECT_STREQ("/", enclaves.data[i]);
+      ++seen;
+    }
+  }
+  EXPECT_EQ(2, seen);
+
+  auto _r1 [[maybe_unused]] = rcutils_string_array_fini(&names);
+  auto _r2 [[maybe_unused]] = rcutils_string_array_fini(&namespaces);
+  auto _r3 [[maybe_unused]] = rcutils_string_array_fini(&enclaves);
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(node2));
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options2));
 }
 
 // registry_cleanup_stale walks every live slot and stats /proc/<pid> for each
