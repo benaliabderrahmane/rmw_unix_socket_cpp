@@ -241,11 +241,6 @@ static void initialize_header(RegistryHeader * header)
 // microseconds. A holder that keeps the lock longer is stuck (a debugger) or
 // hostile, and must not hang every rmw_init in the domain.
 static constexpr int REGISTRY_LOCK_TIMEOUT_MS = 2000;
-// How long an opener waits for a version-0 registry that another process
-// sized before initializing it itself. It was for 0.6.0 creators, which
-// zero-fill before publishing; under layout v6 none sizes it to this size,
-// and this build's creators write only constants before publishing.
-static constexpr int REGISTRY_UNLOCKED_INIT_GRACE_MS = 100;
 
 enum class RegistryLock { Locked, Unavailable, TimedOut };
 
@@ -382,7 +377,6 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
         unlock_close();
         return true;
       };
-    const bool sized_by_other = static_cast<size_t>(st.st_size) == total_size && !created;
     if (st.st_size == 0) {
       // A new object, or one whose creator died before sizing it.
       if (ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
@@ -415,13 +409,7 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
     auto * header = static_cast<RegistryHeader *>(ptr);
-    uint32_t v = header->version.load(std::memory_order_acquire);
-    const auto grace_end = std::chrono::steady_clock::now() +
-      std::chrono::milliseconds(REGISTRY_UNLOCKED_INIT_GRACE_MS);
-    while (v == 0 && sized_by_other && std::chrono::steady_clock::now() < grace_end) {
-      usleep(1000);
-      v = header->version.load(std::memory_order_acquire);
-    }
+    const uint32_t v = header->version.load(std::memory_order_acquire);
     if (v == 0) {
       initialize_header(header);
     } else if (v != REGISTRY_VERSION) {
