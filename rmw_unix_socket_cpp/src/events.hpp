@@ -23,18 +23,19 @@
 
 // QoS status events: what rmw_wait, drain_endpoint() and the listener thread
 // call into. The rmw_event_* entry points are in rmw_event.cpp. Supported:
-// message_lost and both matched events, none of which needs a clock (see
-// DESIGN.md, "QoS status events").
+// message_lost, both matched and both incompatible-QoS events, none of which
+// needs a clock (see DESIGN.md, "QoS status events").
 
 namespace rmw_uds
 {
 
-// True when the event has status changes not taken yet. A matched event first
-// re-reads the registry if its generation moved.
+// True when the event has status changes not taken yet. A graph-driven event
+// (matched, incompatible QoS) first re-reads the registry if its generation
+// moved.
 bool event_has_unread(const rmw_event_t * event);
 
-// True for events driven by registry changes (matched): a wait set holding one
-// needs the doorbell, as a graph guard condition does.
+// True for events driven by registry changes (matched, incompatible QoS): a
+// wait set holding one needs the doorbell, as a graph guard condition does.
 bool event_is_graph_driven(const rmw_event_t * event);
 
 // Record `lost` messages a drain found missing, fire the callback, then signal
@@ -43,7 +44,7 @@ bool event_is_graph_driven(const rmw_event_t * event);
 void record_message_lost(UdsSubscription * sub, size_t lost);
 
 // Listener thread, with listener_mutex held, after a doorbell ring: recompute
-// every matched event in ctx->graph_events and fire the ones that changed.
+// every graph-driven event in ctx->graph_events and fire the ones that changed.
 void notify_graph_events(UdsContext * ctx);
 
 // True while any callback on the subscription needs its socket watched by the
