@@ -131,6 +131,11 @@ rmw_service_t * rmw_create_service(
   srv->implementation_identifier = rmw_uds::identifier;
   srv->data = srv_data;
   srv->service_name = rcutils_strdup(service_name, node->context->options.allocator);
+  if (!srv->service_name) {
+    auto _r [[maybe_unused]] = rmw_destroy_service(const_cast<rmw_node_t *>(node), srv);
+    RMW_SET_ERROR_MSG("failed to copy service name");
+    return nullptr;
+  }
   return srv;
 }
 

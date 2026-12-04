@@ -285,6 +285,8 @@ std::unique_ptr<DurableShmSegment> shm_stage_durable(
     time_component;
   const uint64_t segment_id = 1;
   std::string name = make_segment_name(domain_id, pid, owner_id, segment_id);
+  // Allocated before the segment exists, so a bad_alloc has nothing to undo.
+  auto seg = std::unique_ptr<DurableShmSegment>(new DurableShmSegment());
 
   int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644);
   if (fd < 0 && errno == EEXIST) {
@@ -340,7 +342,6 @@ std::unique_ptr<DurableShmSegment> shm_stage_durable(
   desc_out.owner_pid = pid;
   desc_out.owner_id = owner_id;
 
-  auto seg = std::unique_ptr<DurableShmSegment>(new DurableShmSegment());
   seg->base = static_cast<uint8_t *>(base);
   seg->map_size = total;
   seg->shm_name = std::move(name);
