@@ -484,6 +484,28 @@ TEST_F(RegistryTest, OpenFinishesARegistryWhoseCreatorDied)
   EXPECT_EQ(rmw_uds::REGISTRY_MAX_ENTRIES, header->max_entries);
 }
 
+// Whether process pid has the object st describes open.
+static bool holds_open(pid_t pid, const struct stat & obj)
+{
+  const std::string dir = "/proc/" + std::to_string(pid) + "/fd";
+  DIR * d = opendir(dir.c_str());
+  if (!d) {
+    return false;
+  }
+  bool found = false;
+  while (const dirent * e = readdir(d)) {
+    struct stat st;
+    if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 &&
+      st.st_dev == obj.st_dev && st.st_ino == obj.st_ino)
+    {
+      found = true;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
 // An opener that finds another process initializing (holding the flock on a
 // version-0 object) waits for it rather than initializing the registry again.
 TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
@@ -494,17 +516,30 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   registry_fd = -1;
   int obj = create_unpublished_registry();
   ASSERT_GE(obj, 0);
+  struct stat obj_st;
+  ASSERT_EQ(0, fstat(obj, &obj_st));
+  close(obj);  // the only fd this process then has on it is the one registry_open opens
+  char name[64];
+  std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+  const pid_t parent = getpid();
   int locked[2];
   ASSERT_EQ(0, pipe(locked));
-  const auto start = std::chrono::steady_clock::now();  // before the child's sleep starts
   pid_t child = fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
     close(locked[0]);
-    if (flock(obj, LOCK_EX) != 0) {_exit(1);}
+    int fd = shm_open(name, O_RDWR, 0666);
+    if (fd < 0 || flock(fd, LOCK_EX) != 0) {_exit(1);}
     auto _w [[maybe_unused]] = write(locked[1], "x", 1);
+    // Publish only once the opener holds the object: published earlier, it
+    // would find the registry initialized and never meet the lock.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!holds_open(parent, obj_st)) {
+      if (std::chrono::steady_clock::now() >= deadline) {_exit(4);}
+      usleep(1000);
+    }
     usleep(300 * 1000);  // a slow initializer
-    void * ptr = mmap(nullptr, unpublished_size(), PROT_READ | PROT_WRITE, MAP_SHARED, obj, 0);
+    void * ptr = mmap(nullptr, unpublished_size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (ptr == MAP_FAILED) {_exit(2);}
     auto * h = rmw_uds::registry_header(ptr);
     if (h->version.load() != 0) {_exit(3);}  // the parent initialized it meanwhile
@@ -517,8 +552,8 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   char c;
   auto _r [[maybe_unused]] = read(locked[0], &c, 1);
   close(locked[0]);
-  close(obj);
 
+  const auto start = std::chrono::steady_clock::now();
   registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
   const auto waited = std::chrono::steady_clock::now() - start;
   ASSERT_GE(registry_fd, 0);
@@ -527,7 +562,8 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
     << "initialized instead of waiting";
   int status = 0;
   EXPECT_EQ(child, waitpid(child, &status, 0));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "3: initialized meanwhile";
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+    << "3: initialized meanwhile, 4: the open never held the object";
   EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
   EXPECT_EQ(rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
 }
@@ -667,28 +703,6 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
   EXPECT_EQ(0, WEXITSTATUS(status))
     << "2/4: open failed, 3: joined without committing, 5: no version, 6: created without "
     "committing";
-}
-
-// Whether process pid has the object st describes open.
-static bool holds_open(pid_t pid, const struct stat & obj)
-{
-  const std::string dir = "/proc/" + std::to_string(pid) + "/fd";
-  DIR * d = opendir(dir.c_str());
-  if (!d) {
-    return false;
-  }
-  bool found = false;
-  while (const dirent * e = readdir(d)) {
-    struct stat st;
-    if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 &&
-      st.st_dev == obj.st_dev && st.st_ino == obj.st_ino)
-    {
-      found = true;
-      break;
-    }
-  }
-  closedir(d);
-  return found;
 }
 
 // Two openers waiting on the lock of the same stale (wrong-size) object: the
