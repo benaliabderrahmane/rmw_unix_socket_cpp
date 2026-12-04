@@ -39,6 +39,13 @@ Forthcoming
   that opened it before its creator had sized it took it for a stale one,
   deleted it and created another, so processes started together could end up on
   different registries. A held lock cannot hang ``rmw_init``: it fails after 2 s.
+* **``rmw_get_node_names_with_enclaves`` reports each node's enclave** instead of
+  always ``/``. Names, namespaces and enclaves come from one registry query, so
+  the three arrays describe the same nodes. The registry layout does not change.
+* **Endpoints never destroyed leave the graph at ``rmw_context_fini``**, as DDS
+  deletes them with the participant. They stayed in the registry until the
+  process exited, so later contexts in the same process still saw and matched
+  them.
 
 **Upgrade notes**
 
