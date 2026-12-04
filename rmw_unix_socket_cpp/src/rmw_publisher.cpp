@@ -302,15 +302,25 @@ static rmw_ret_t transient_local_publish(
 
     // Live fan-out: payloads at or above the datagram threshold reuse the
     // durable segment the latch just committed (same bytes, same
-    // descriptor). If the latch did NOT commit, the segment is already
-    // destroyed, so fall back to the inline send, which surfaces EMSGSIZE.
+    // descriptor). If the latch did NOT commit (no latched cache, or the
+    // staging or the slot failed), that segment is already destroyed, so the
+    // sample goes out as a volatile publish sends it: through the
+    // publisher's ring (shm_mutex, taken here under cache_mutex and nowhere
+    // the other way round), inline below the threshold or if shm fails.
     const uint8_t * wire_data = payload.data();
     size_t wire_size = payload.size();
+    rmw_uds::ShmPayloadDescriptor ring_desc;
     if (staged && latched && payload.size() >= rmw_uds::SHM_PAYLOAD_THRESHOLD) {
       hdr.msg_type |= rmw_uds::SHM_PAYLOAD_FLAG;
       hdr.payload_size = static_cast<uint32_t>(sizeof(staged_desc));
       wire_data = reinterpret_cast<const uint8_t *>(&staged_desc);
       wire_size = sizeof(staged_desc);
+    } else {
+      const auto wire = rmw_uds::shm_prepare_send(
+        pub_data->shm_ring, pub_data->shm_mutex, pub_data->context->domain_id,
+        payload.data(), payload.size(), hdr, ring_desc);
+      wire_data = wire.data;
+      wire_size = wire.size;
     }
 
     if (targets) {
@@ -334,11 +344,14 @@ static rmw_ret_t transient_local_publish(
   return RMW_RET_OK;
 }
 
+// Out of memory returns RMW_RET_BAD_ALLOC, except in serialization, which
+// reports RMW_RET_ERROR. Unwinding to the catch releases what the publish
+// allocated (PublishReportsBadAlloc fails each allocation in turn).
 rmw_ret_t rmw_publish(
   const rmw_publisher_t * publisher,
   const void * ros_message,
   rmw_publisher_allocation_t * allocation)
-{
+try {
   (void)allocation;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
@@ -428,13 +441,17 @@ rmw_ret_t rmw_publish(
   }
 
   return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("out of memory publishing");
+  return RMW_RET_BAD_ALLOC;
 }
 
+// Out of memory returns RMW_RET_BAD_ALLOC, as in rmw_publish.
 rmw_ret_t rmw_publish_serialized_message(
   const rmw_publisher_t * publisher,
   const rmw_serialized_message_t * serialized_message,
   rmw_publisher_allocation_t * allocation)
-{
+try {
   (void)allocation;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(serialized_message, RMW_RET_INVALID_ARGUMENT);
@@ -499,6 +516,9 @@ rmw_ret_t rmw_publish_serialized_message(
   }
 
   return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("out of memory publishing");
+  return RMW_RET_BAD_ALLOC;
 }
 
 rmw_ret_t rmw_publisher_count_matched_subscriptions(
