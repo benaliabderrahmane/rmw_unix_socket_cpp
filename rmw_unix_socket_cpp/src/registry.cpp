@@ -193,7 +193,25 @@ static int commit_pages(void * addr, size_t len)
 static int commit_registry(int fd, void * ptr, size_t size)
 {
   const int err = commit_pages(ptr, sizeof(RegistryHeader));
-  return err == EINVAL ? posix_fallocate(fd, 0, static_cast<off_t>(size)) : err;
+  if (err != EINVAL) {
+    return err;
+  }
+  // 1 MiB per call, retried on EINTR: before 5.14, tmpfs fallocate gives up on
+  // any pending signal (rclcpp's SIGINT handler, a profiling timer) and undoes
+  // only that call, so earlier chunks stay committed and retries progress.
+  constexpr size_t chunk = size_t{1} << 20;
+  for (size_t off = 0; off < size; ) {
+    const size_t len = std::min(chunk, size - off);
+    const int e = posix_fallocate(fd, static_cast<off_t>(off), static_cast<off_t>(len));
+    if (e == EINTR) {
+      continue;
+    }
+    if (e != 0) {
+      return e;
+    }
+    off += len;
+  }
+  return 0;
 }
 
 // Initialize a fresh shm region (version 0). Called with the registry's flock
