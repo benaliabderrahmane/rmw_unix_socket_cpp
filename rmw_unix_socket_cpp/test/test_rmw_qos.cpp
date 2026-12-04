@@ -813,6 +813,16 @@ TEST_F(QosTest, QosCompatibilityCheck)
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
   EXPECT_STREQ("best ef", small);
 
+  // A second finding is cut at the end of the buffer and nothing past it is written.
+  char mid[128];
+  std::memset(mid, 'x', sizeof(mid));
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, transient, &compat, mid, 52));
+  EXPECT_STREQ("best effort publisher and reliable subscription; vo", mid);
+  for (size_t i = 52; i < sizeof(mid); ++i) {
+    EXPECT_EQ('x', mid[i]) << i;
+  }
+
   // Volatile pub + Transient local sub = Error
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       volatile_dur, transient, &compat, reason, sizeof(reason)));
