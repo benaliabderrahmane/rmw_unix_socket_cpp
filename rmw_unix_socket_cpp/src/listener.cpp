@@ -361,6 +361,10 @@ rmw_ret_t listener_set_callback(
     std::lock_guard<std::recursive_mutex> lock(*t.callback_mutex);
     *t.callback = nullptr;
     *t.callback_user_data = nullptr;
+    // Its flush credits go too, as a clear's do: kept, they count against the
+    // queue and silence the next callback.
+    std::lock_guard<std::mutex> qlock(*t.queue_mutex);
+    *t.credited = 0;
   }
   return ret;
 }

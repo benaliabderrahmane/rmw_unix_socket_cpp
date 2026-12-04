@@ -15,6 +15,7 @@
 #include "test_base.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -22,15 +23,20 @@
 #include <vector>
 
 #include <dirent.h>
+#include <dlfcn.h>
+#include <sys/epoll.h>
 
 #include "test_msgs/msg/basic_types.hpp"
 #include "test_msgs/msg/unbounded_sequences.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
 #include "rcutils/strdup.h"
+#include "rmw/error_handling.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
+
+#include "types.hpp"
 
 // Records what a listener callback was handed. rmw_event_callback_t is a plain
 // function pointer, so the fixture passes one of these as its user_data.
@@ -404,6 +410,60 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
   ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
   EXPECT_TRUE(await_events(counter, credits + 1));
   EXPECT_FALSE(counter.saw_zero.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// epoll_ctl interposer, as in test_rmw_wait.cpp: fails EPOLL_CTL_ADD with
+// ENOSPC for one fd, so listener_watch fails for that endpoint.
+static std::atomic<int> g_unwatchable_fd{-1};
+extern "C" int epoll_ctl(int epfd, int op, int fd, struct epoll_event * event)
+{
+  using epoll_ctl_fn = int (*)(int, int, int, struct epoll_event *);
+  static const auto real = reinterpret_cast<epoll_ctl_fn>(dlsym(RTLD_NEXT, "epoll_ctl"));
+  if (op == EPOLL_CTL_ADD && fd >= 0 && fd == g_unwatchable_fd.load()) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return real(epfd, op, fd, event);
+}
+
+// A registration whose socket watch fails is rolled back after its backlog
+// flush credited the queued entry. At depth 1 a kept credit fills the queue,
+// so the callback set on retry would never hear of a new message.
+TEST_F(ListenerCallbackTest, AFailedRegistrationGivesBackItsCredits)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::BasicTypes>();
+  qos.depth = 1;
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_failed_watch", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_failed_watch", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+
+  test_msgs::msg::BasicTypes msg;
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  wait_on_subscription(sub);  // queued, no callback yet
+
+  g_unwatchable_fd = static_cast<rmw_uds::UdsSubscription *>(sub->data)->socket_fd;
+  const rmw_ret_t failed =
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter);
+  g_unwatchable_fd = -1;
+  rmw_reset_error();
+  EXPECT_EQ(RMW_RET_ERROR, failed);
+  EXPECT_EQ(1u, counter.events.load());  // the flush ran before the watch failed
+
+  CallbackCounter retry;
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &retry));
+  EXPECT_EQ(0u, retry.events.load());  // the entry was already reported
+
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  EXPECT_TRUE(await_events(retry));
 
   auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
   auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
