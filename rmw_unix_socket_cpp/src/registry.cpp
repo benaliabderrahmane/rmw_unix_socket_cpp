@@ -173,7 +173,8 @@ static size_t compute_registry_size()
 // Committing the pages before touching them turns that into an error. Returns
 // 0 or the errno; EINVAL means this process cannot use MADV_POPULATE_WRITE
 // (a kernel before 5.14, or a seccomp policy), and registry_open then commits
-// the whole registry instead (commit_header).
+// the whole registry instead (commit_header), unless the policy came after the
+// open (committed_whole).
 static int commit_pages(void * addr, size_t len)
 {
   const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -222,6 +223,25 @@ static int commit_header(int fd, void * ptr, bool * whole)
   return *whole ? fallocate_registry(fd, sizeof(RegistryHeader)) : err;
 }
 
+// The mappings this process committed whole when it opened them. Only in
+// those is EINVAL for a slot no error: a seccomp filter installed after
+// registry_open can refuse MADV_POPULATE_WRITE on a mapping opened sparse.
+// Trivially destructible: registry_close may run from another library's static
+// destructor at exit (rmw_context_fini of a context finalized there).
+// ponytail: 64 mappings at once; past that a mapping is not listed and its
+// adds fail on EINVAL as if it were sparse. Grow it if a process needs more.
+static std::atomic<const void *> whole_mappings[64];
+
+static bool committed_whole(const void * ptr)
+{
+  for (const auto & m : whole_mappings) {
+    if (m.load() == ptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // The last step of a successful registry_open: commit the rest of the registry
 // if commit_header said so. Returns fd, or -1 with ptr unmapped and fd closed.
 static int finish_open(
@@ -237,6 +257,12 @@ static int finish_open(
       munmap(ptr, size);
       close(fd);
       return -1;
+    }
+    for (auto & m : whole_mappings) {
+      const void * empty = nullptr;
+      if (m.compare_exchange_strong(empty, ptr)) {
+        break;
+      }
     }
   }
   *out_ptr = ptr;
@@ -468,6 +494,10 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
 void registry_close(int fd, void * ptr, size_t size)
 {
   if (ptr && ptr != MAP_FAILED) {
+    for (auto & m : whole_mappings) {  // before munmap: a mapping made next at ptr is not this one
+      const void * mine = ptr;
+      m.compare_exchange_strong(mine, nullptr);
+    }
     munmap(ptr, size);
   }
   if (fd >= 0) {
@@ -567,10 +597,13 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
 
   for (uint32_t i = 0; i < max; ++i) {
     // Commit before the CAS below, the slot's first access: a full /dev/shm
-    // then fails the add instead of killing the process mid-claim. EINVAL:
-    // this process committed the whole registry when it opened it.
-    const int err = i >= touched ? commit_pages(&slots[i], sizeof(slots[i])) : 0;
-    if (err != 0 && err != EINVAL) {
+    // then fails the add instead of killing the process mid-claim. EINVAL is
+    // no error only in a mapping that registry_open committed whole.
+    int err = i >= touched ? commit_pages(&slots[i], sizeof(slots[i])) : 0;
+    if (err == EINVAL && committed_whole(header)) {
+      err = 0;
+    }
+    if (err != 0) {
       RMW_UDS_LOG_ERROR_THROTTLE(
         1000, "cannot commit a shared memory registry slot: %s (is /dev/shm full?)",
         strerror(err));

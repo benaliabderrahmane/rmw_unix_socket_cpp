@@ -698,6 +698,11 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
     int fd = rmw_uds::registry_open(domain_id, &ptr, &size);  // joins the parent's
     if (fd < 0) {_exit(2);}
     if (!committed(fd, size)) {_exit(3);}
+    rmw_uds::RegistryEntry e;
+    std::memset(&e, 0, sizeof(e));
+    e.type = rmw_uds::ENTRY_NODE;
+    e.pid = getpid();
+    if (rmw_uds::registry_add(rmw_uds::registry_header(ptr), e) < 0) {_exit(7);}
     rmw_uds::registry_close(fd, ptr, size);
     char name[64];
     std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
@@ -715,7 +720,39 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
   }
   EXPECT_EQ(0, WEXITSTATUS(status))
     << "2/4: open failed, 3: joined without committing, 5: no version, 6: created without "
-    "committing";
+    "committing, 7: could not add to the one it joined";
+}
+
+// A seccomp filter installed after registry_open can refuse MADV_POPULATE_WRITE
+// on a registry the open did not commit whole. EINVAL then says nothing about
+// a new slot's page, so the add fails rather than claim a slot whose first
+// access a full /dev/shm would turn into SIGBUS.
+TEST_F(RegistryTest, AddFailsWhenAFilterAfterTheOpenRefusesPopulateWrite)
+{
+  const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+  void * first = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(registry_ptr) & ~(page - 1));
+  if (madvise(first, page, MADV_POPULATE_WRITE) != 0 && errno == EINVAL) {
+    GTEST_SKIP() << "kernel before 5.14: the open committed the whole registry";
+  }
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    if (!refuse_populate_write()) {
+      _exit(77);
+    }
+    rmw_uds::RegistryEntry e;
+    std::memset(&e, 0, sizeof(e));
+    e.type = rmw_uds::ENTRY_NODE;
+    e.pid = getpid();
+    _exit(rmw_uds::registry_add(rmw_uds::registry_header(registry_ptr), e) < 0 ? 0 : 1);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "cannot install a seccomp filter here";
+  }
+  EXPECT_EQ(0, WEXITSTATUS(status)) << "added to a registry it had not committed";
 }
 
 // A process without MADV_POPULATE_WRITE commits only the header before it
