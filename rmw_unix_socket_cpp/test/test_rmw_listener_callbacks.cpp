@@ -367,11 +367,27 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
     ASSERT_TRUE(await_events(counter, i + 1));
   }
   // Wraps to the ring's start and overwrites the four oldest records, still
-  // under a quarter of the ring, so the ring is not regrown.
+  // under a quarter of the ring, so the ring is not regrown. The drain that
+  // queues it drops them and reports them lost: wait for that report, which
+  // checks the drop happened instead of assuming it after a fixed sleep.
+  rmw_event_t lost_event = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_subscription_event_init(&lost_event, sub, RMW_EVENT_MESSAGE_LOST));
   test_msgs::msg::UnboundedSequences large;
   large.uint8_values.resize(250 * 1000);
   ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &large, nullptr));
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  size_t lost = 0;
+  for (int waited = 0; lost == 0 && waited < 5000; waited += 5) {
+    rmw_message_lost_status_t status{};
+    bool event_taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take_event(&lost_event, &status, &event_taken));
+    lost += event_taken ? status.total_count_change : 0;
+    if (lost == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  ASSERT_GT(lost, 0u);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&lost_event));
 
   // The executor: one take per event it was told of.
   const size_t credits = counter.events.load();
