@@ -48,7 +48,7 @@ Forthcoming
   registry is first created, and on a full ``/dev/shm`` it can die with SIGBUS,
   since this version no longer commits the whole registry.
 * A registry 0.6.0 created outlives its processes, and this version joins it as
-  it is, still taking ~38 MB. To free them, stop every process on the domain and
+  it is, still taking ~38 MB. To free it, stop every process on the domain and
   remove ``/dev/shm/ros2_uds_<domain_id>``, or reboot.
 
 0.6.0 (2026-11-18)
