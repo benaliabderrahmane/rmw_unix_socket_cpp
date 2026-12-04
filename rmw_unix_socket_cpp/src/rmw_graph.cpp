@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -608,24 +609,35 @@ static rmw_ret_t get_info_by_service(
     return RMW_RET_INVALID_ARGUMENT;
   }
 
-  auto entries = query_all(get_context(node), entry_type, service_name);
+  std::vector<rmw_uds::RegistryQueryResult> entries;
+  try {
+    entries = query_all(get_context(node), entry_type, service_name);
+  } catch (const std::bad_alloc &) {
+    RMW_SET_ERROR_MSG("out of memory reading the registry");
+    return RMW_RET_BAD_ALLOC;
+  }
+  // Empty result: the zeroed array as given, since an allocator may return null for allocate(0).
+  if (entries.empty()) {return RMW_RET_OK;}
   auto ret = rmw_service_endpoint_info_array_init_with_size(info_array, entries.size(), allocator);
   if (ret != RMW_RET_OK) {return ret;}
 
   for (size_t i = 0; i < entries.size(); ++i) {
     auto & info = info_array->info_array[i];
     const auto & e = entries[i];
-    if (rmw_service_endpoint_info_set_node_name(&info, e.node_name.c_str(), allocator) ||
-      rmw_service_endpoint_info_set_node_namespace(&info, e.node_namespace.c_str(), allocator) ||
-      rmw_service_endpoint_info_set_service_type(&info, e.type_name.c_str(), allocator) ||
-      rmw_service_endpoint_info_set_service_type_hash(&info, &e.type_hash) ||
-      rmw_service_endpoint_info_set_endpoint_type(&info, endpoint_type) ||
-      rmw_service_endpoint_info_set_endpoint_count(&info, 1) ||
-      rmw_service_endpoint_info_set_gids(&info, e.gid, 1, RMW_GID_STORAGE_SIZE, allocator) ||
-      rmw_service_endpoint_info_set_qos_profiles(&info, &e.qos, 1, allocator))
+    // Each setter's code is kept, so an allocation failure returns RMW_RET_BAD_ALLOC.
+    if ((ret = rmw_service_endpoint_info_set_node_name(&info, e.node_name.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_node_namespace(
+        &info, e.node_namespace.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_service_type(&info, e.type_name.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_service_type_hash(&info, &e.type_hash)) ||
+      (ret = rmw_service_endpoint_info_set_endpoint_type(&info, endpoint_type)) ||
+      (ret = rmw_service_endpoint_info_set_endpoint_count(&info, 1)) ||
+      (ret = rmw_service_endpoint_info_set_gids(
+        &info, e.gid, 1, RMW_GID_STORAGE_SIZE, allocator)) ||
+      (ret = rmw_service_endpoint_info_set_qos_profiles(&info, &e.qos, 1, allocator)))
     {
       auto _r [[maybe_unused]] = rmw_service_endpoint_info_array_fini(info_array, allocator);
-      return RMW_RET_ERROR;
+      return ret;
     }
   }
   return RMW_RET_OK;

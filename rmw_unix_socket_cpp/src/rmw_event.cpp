@@ -34,11 +34,10 @@
 #include "rmw/events_statuses/events_statuses.h"
 #include "rmw/rmw.h"
 
-// QoS status events. message_lost and the two matched events are reported;
-// everything else is refused, because deadline and liveliness need a clock
-// nothing here runs, and incompatible QoS and type would claim a delivery
-// failure this transport does not have (it sends to every subscriber on the
-// topic). See DESIGN.md, "QoS status events".
+// QoS status events. message_lost, matched, incompatible QoS, incompatible
+// type and liveliness changed are reported; deadline and liveliness lost are
+// refused, because they need a clock nothing here runs. See DESIGN.md, "QoS
+// status events".
 
 namespace rmw_uds
 {
@@ -135,9 +134,9 @@ std::unique_lock<std::recursive_mutex> lock_callbacks(std::recursive_mutex * cal
 // Re-read the peers if the registry generation moved since the last
 // recompute, and record the difference. The first recompute reports every
 // peer that already exists, as DDS reports the matches an endpoint is created
-// into. With `notify`, a change that starts an untaken batch fires the
-// callback - from whichever path noticed it, so a wait that absorbs a change
-// cannot leave an EventsExecutor unaware of it. Returns true when something
+// into. With `notify`, every change calls the callback - from whichever path
+// noticed it, so a wait that absorbs a change cannot leave an EventsExecutor
+// unaware of it. Returns true when something
 // changed. The caller holds *ref.mutex.
 bool recompute(const MatchedRef & ref, bool notify)
 {
@@ -195,7 +194,9 @@ bool recompute(const MatchedRef & ref, bool notify)
   st.peers = std::move(now);
   st.generation = gen;
   st.computed = true;
-  if (added == 0 && removed == 0) {
+  // DDS reports an incompatible peer when it discovers one, never when one
+  // leaves: a departure changes no count it reports.
+  if (added == 0 && (removed == 0 || ref.want != PeerClass::Matched)) {
     return false;
   }
   st.total_count += added;
@@ -204,12 +205,14 @@ bool recompute(const MatchedRef & ref, bool notify)
     st.last_policy_kind = new_kind;
   }
   st.current_count_change += static_cast<int32_t>(added) - static_cast<int32_t>(removed);
-  // Every change is announced, as the DDS RMWs call back on each match and
-  // unmatch; one take still collects them all (a later take reports zero
-  // changes, which rcl and rclcpp accept). unread only says a take has news.
+  // Every change is announced, as the DDS RMWs call back once per match,
+  // unmatch or newly found incompatible peer, so a recompute that saw several
+  // passes their number; one take still collects them all (a later take
+  // reports zero changes, which rcl and rclcpp accept). unread only says a
+  // take has news.
   ++st.unread;
   if (notify && st.cb.callback) {
-    st.cb.callback(st.cb.user_data, 1);
+    st.cb.callback(st.cb.user_data, ref.want == PeerClass::Matched ? added + removed : added);
   }
   return true;
 }
@@ -614,7 +617,7 @@ rmw_ret_t rmw_event_set_callback(
     RMW_UDS_LOG_WARN_THROTTLE(
       5000,
       "no graph doorbell (registry or /dev/shm full?): matched callbacks hear no graph "
-      "change until a registry slot frees and the doorbell is registered");
+      "change until the listener, which keeps retrying, registers it");
   }
   bool listed = true;
   bool none_listed = false;

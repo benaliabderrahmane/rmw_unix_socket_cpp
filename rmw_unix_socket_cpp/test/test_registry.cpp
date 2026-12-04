@@ -17,13 +17,19 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <vector>
+#include <dirent.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -117,6 +123,46 @@ TEST_F(RegistryTest, AddAndRemoveEntry)
   rmw_uds::registry_remove(header, idx);
   results = rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, "test_node", nullptr);
   EXPECT_EQ(0u, results.size());
+}
+
+// rmw_context_fini drops the endpoints a context never destroyed: only that
+// context's, in this process. GID bytes 8-15 carry the context id.
+TEST_F(RegistryTest, RemoveContextDropsOnlyThatContextsEndpoints)
+{
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  const uint64_t ctx_a = 0x1111222233334444ull;
+  const uint64_t ctx_b = 0x5555666677778888ull;
+  auto add = [&](rmw_uds::RegistryEntryType type, pid_t pid, uint64_t ctx, const char * topic) {
+      rmw_uds::RegistryEntry entry;
+      std::memset(&entry, 0, sizeof(entry));
+      entry.type = type;
+      entry.pid = pid;
+      std::memcpy(entry.gid + 8, &ctx, sizeof(ctx));
+      std::strncpy(entry.topic_name, topic, sizeof(entry.topic_name) - 1);
+      return rmw_uds::registry_add(header, entry);
+    };
+  ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getpid(), ctx_a, "/ctx_pub_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_SUBSCRIPTION, getpid(), ctx_a, "/ctx_sub_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_SERVICE, getpid(), ctx_a, "/ctx_srv_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_CLIENT, getpid(), ctx_a, "/ctx_cli_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getpid(), ctx_b, "/ctx_pub_b"), 0);
+  // Same context id in another (live) process: not ours to remove.
+  ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getppid(), ctx_a, "/ctx_pub_other_pid"), 0);
+  // Node slots carry a zero GID and stay until rmw_destroy_node.
+  ASSERT_GE(add(rmw_uds::ENTRY_NODE, getpid(), ctx_a, "/enclave"), 0);
+
+  rmw_uds::registry_remove_context(header, getpid(), ctx_a);
+
+  auto count = [&](rmw_uds::RegistryEntryType type, const char * topic) {
+      return rmw_uds::registry_query(header, type, topic, nullptr, nullptr).size();
+    };
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_a"));
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_SUBSCRIPTION, "/ctx_sub_a"));
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_SERVICE, "/ctx_srv_a"));
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_CLIENT, "/ctx_cli_a"));
+  EXPECT_EQ(1u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_b"));
+  EXPECT_EQ(1u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_other_pid"));
+  EXPECT_EQ(1u, count(rmw_uds::ENTRY_NODE, "/enclave"));
 }
 
 TEST_F(RegistryTest, GenerationIncrementsOnChange)
@@ -482,6 +528,7 @@ TEST_F(RegistryTest, OpenFinishesARegistryWhoseCreatorDied)
 // version-0 object) waits for it rather than initializing the registry again.
 TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
 {
+  constexpr uint64_t kChildMark = 0x5eed;
   rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
   registry_ptr = nullptr;
   registry_fd = -1;
@@ -500,7 +547,9 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
     void * ptr = mmap(nullptr, unpublished_size(), PROT_READ | PROT_WRITE, MAP_SHARED, obj, 0);
     if (ptr == MAP_FAILED) {_exit(2);}
     auto * h = rmw_uds::registry_header(ptr);
+    if (h->version.load() != 0) {_exit(3);}  // the parent initialized it meanwhile
     h->max_entries = rmw_uds::REGISTRY_MAX_ENTRIES;
+    h->generation.store(kChildMark);  // initialize_header leaves generation 0
     h->version.store(rmw_uds::REGISTRY_VERSION, std::memory_order_release);
     _exit(0);  // releases the lock
   }
@@ -512,10 +561,13 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
 
   registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
   const auto waited = std::chrono::steady_clock::now() - start;
+  ASSERT_GE(registry_fd, 0);
+  // Before waitpid: the open must have returned the child's registry.
+  EXPECT_EQ(kChildMark, rmw_uds::registry_header(registry_ptr)->generation.load())
+    << "initialized instead of waiting";
   int status = 0;
   EXPECT_EQ(child, waitpid(child, &status, 0));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  ASSERT_GE(registry_fd, 0);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "3: initialized meanwhile";
   EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
   EXPECT_EQ(rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
 }
@@ -597,6 +649,88 @@ TEST_F(RegistryTest, RegistryCommitsOnlyThePagesInUse)
   }
 }
 
+// A process that gets EINVAL for MADV_POPULATE_WRITE (a kernel before 5.14, or
+// a seccomp policy that answers it so) cannot commit registry pages as it
+// touches them, so it commits the whole registry when it opens it: the one
+// another process created sparse, and one it creates. Otherwise a slot write
+// on an uncommitted page raises SIGBUS on a full /dev/shm instead of failing.
+TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
+{
+  // Unmapped here, the registry stays sparse for the child to join, and is
+  // freed once the child unlinks it: two fully committed registries would not
+  // fit Docker's default 64 MB /dev/shm.
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 3),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_POPULATE_WRITE, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EINVAL),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])), filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+      prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+    {
+      _exit(77);
+    }
+    auto committed = [](int fd, size_t size) {
+        struct stat st;
+        return fstat(fd, &st) == 0 &&
+               static_cast<uint64_t>(st.st_blocks) * 512 >= static_cast<uint64_t>(size);
+      };
+    void * ptr = nullptr;
+    size_t size = 0;
+    int fd = rmw_uds::registry_open(domain_id, &ptr, &size);  // joins the parent's
+    if (fd < 0) {_exit(2);}
+    if (!committed(fd, size)) {_exit(3);}
+    rmw_uds::registry_close(fd, ptr, size);
+    char name[64];
+    std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+    shm_unlink(name);
+    fd = rmw_uds::registry_open(domain_id, &ptr, &size);  // creates one
+    if (fd < 0) {_exit(4);}
+    if (rmw_uds::registry_header(ptr)->version.load() != rmw_uds::REGISTRY_VERSION) {_exit(5);}
+    _exit(committed(fd, size) ? 0 : 6);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "cannot install a seccomp filter here";
+  }
+  EXPECT_EQ(0, WEXITSTATUS(status))
+    << "2/4: open failed, 3: joined without committing, 5: no version, 6: created without "
+    "committing";
+}
+
+// Whether process pid has the object st describes open.
+static bool holds_open(pid_t pid, const struct stat & obj)
+{
+  const std::string dir = "/proc/" + std::to_string(pid) + "/fd";
+  DIR * d = opendir(dir.c_str());
+  if (!d) {
+    return false;
+  }
+  bool found = false;
+  while (const dirent * e = readdir(d)) {
+    struct stat st;
+    if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 &&
+      st.st_dev == obj.st_dev && st.st_ino == obj.st_ino)
+    {
+      found = true;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
 // Two openers waiting on the lock of the same stale (wrong-size) object: the
 // first reclaims it and creates a fresh registry; the second must join that
 // one, not unlink it and split the domain.
@@ -608,11 +742,11 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
   char name[64];
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
   shm_unlink(name);
-  int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
-  ASSERT_GE(stale, 0);
-  ASSERT_EQ(0, ftruncate(stale, 4096));
-  ASSERT_EQ(0, flock(stale, LOCK_EX));  // both openers queue behind this
 
+  // The children fork before the stale object exists, so they can hold it
+  // only through their own open, and start when go closes.
+  int go[2];
+  ASSERT_EQ(0, pipe(go));
   int inode_pipe[2];
   ASSERT_EQ(0, pipe(inode_pipe));
   std::vector<pid_t> children;
@@ -623,8 +757,10 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
       break;
     }
     if (pid == 0) {
-      close(stale);
+      close(go[1]);
       close(inode_pipe[0]);
+      char c;
+      auto _r [[maybe_unused]] = read(go[0], &c, 1);
       void * ptr = nullptr;
       size_t sz = 0;
       int fd = rmw_uds::registry_open(domain_id, &ptr, &sz);
@@ -635,8 +771,26 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
     }
     children.push_back(pid);
   }
+  close(go[0]);
   close(inode_pipe[1]);
-  usleep(300 * 1000);  // let both reach the lock
+  int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+  struct stat stale_st {};
+  const bool staged = stale >= 0 && ftruncate(stale, 4096) == 0 &&
+    flock(stale, LOCK_EX) == 0 && fstat(stale, &stale_st) == 0;  // openers queue behind
+  close(go[1]);  // start the children, even on failure, so none is left waiting
+  ASSERT_TRUE(staged);
+  ASSERT_EQ(2u, children.size());
+  // Release the lock only once both openers hold the stale object: an opener
+  // that opened the name after the reclaim would join the fresh registry
+  // whatever registry_open does with a stale object it holds.
+  auto both_hold = [&]() {
+      return holds_open(children[0], stale_st) && holds_open(children[1], stale_st);
+    };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!both_hold() && std::chrono::steady_clock::now() < deadline) {
+    usleep(1000);
+  }
+  EXPECT_TRUE(both_hold()) << "an opener never opened the stale object";
   flock(stale, LOCK_UN);
   close(stale);
 

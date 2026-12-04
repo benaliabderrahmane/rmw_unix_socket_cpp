@@ -178,9 +178,9 @@ static size_t compute_registry_size()
 // A registry page takes tmpfs memory on its first access through the mapping,
 // read or write, and an access that finds /dev/shm full raises SIGBUS.
 // Committing the pages before touching them turns that into an error. Returns
-// 0 or the errno; EINVAL means the kernel lacks MADV_POPULATE_WRITE (before
-// 5.14), where the creator zero-fills the whole registry instead, as builds
-// before did (registry_open).
+// 0 or the errno; EINVAL means this process cannot use MADV_POPULATE_WRITE
+// (a kernel before 5.14, or a seccomp policy), and it then committed the whole
+// registry when it opened it (commit_registry).
 static int commit_pages(void * addr, size_t len)
 {
   const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -192,21 +192,45 @@ static int commit_pages(void * addr, size_t len)
   return 0;
 }
 
+// Commit the header before the first access to it. A process that cannot
+// commit pages one by one commits the whole registry instead, as builds before
+// did by zero-filling it, whoever created it: another process may have
+// created it sparse. fallocate reports a full /dev/shm where touching the
+// pages would raise SIGBUS. Returns 0 or the errno.
+static int commit_registry(int fd, void * ptr, size_t size)
+{
+  const int err = commit_pages(ptr, sizeof(RegistryHeader));
+  if (err != EINVAL) {
+    return err;
+  }
+  // 1 MiB per call, retried on EINTR: before Linux 6.11 tmpfs fallocate gives
+  // up on any pending signal (rclcpp's SIGINT handler, a profiling timer), 6.11+
+  // only on a fatal one, and undoes only that call, so earlier chunks stay
+  // committed and retries progress.
+  constexpr size_t chunk = size_t{1} << 20;
+  for (size_t off = 0; off < size; ) {
+    const size_t len = std::min(chunk, size - off);
+    const int e = posix_fallocate(fd, static_cast<off_t>(off), static_cast<off_t>(len));
+    if (e == EINTR) {
+      continue;
+    }
+    if (e != 0) {
+      return e;
+    }
+    off += len;
+  }
+  return 0;
+}
+
 // Initialize a fresh shm region (version 0). Called with the registry's flock
 // held, so only one process at a time.
 static void initialize_header(RegistryHeader * header)
 {
   // A new shm object is already zero-filled (generation and high_water_slot
   // included); zeroing it again would commit the whole registry in tmpfs
-  // instead of only the pages in use.
+  // instead of only the pages in use. Writing only constants keeps this safe
+  // to repeat when a creator died before publishing the version.
   header->max_entries = REGISTRY_MAX_ENTRIES;
-
-  pthread_mutexattr_t attr;
-  pthread_mutexattr_init(&attr);
-  pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
-  pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
-  pthread_mutex_init(&header->init_mutex, &attr);
-  pthread_mutexattr_destroy(&attr);
 
   // Publish version LAST with release ordering: openers use the registry only
   // once they see REGISTRY_VERSION.
@@ -217,17 +241,15 @@ static void initialize_header(RegistryHeader * header)
 // microseconds. A holder that keeps the lock longer is stuck (a debugger) or
 // hostile, and must not hang every rmw_init in the domain.
 static constexpr int REGISTRY_LOCK_TIMEOUT_MS = 2000;
-// How long an opener waits for a version-0 registry that another process
-// sized to be finished by a build that takes no lock (0.6.0 zero-fills it
-// first, which takes tens of milliseconds) before initializing it itself.
-static constexpr int REGISTRY_UNLOCKED_INIT_GRACE_MS = 100;
 
 enum class RegistryLock { Locked, Unavailable, TimedOut };
 
-static RegistryLock lock_registry(int fd, const char * name)
+// deadline is per registry_open, not per call: an open that reclaims a stale
+// object and then waits on its replacement still gives up after
+// REGISTRY_LOCK_TIMEOUT_MS in all.
+static RegistryLock lock_registry(
+  int fd, const char * name, std::chrono::steady_clock::time_point deadline)
 {
-  const auto deadline =
-    std::chrono::steady_clock::now() + std::chrono::milliseconds(REGISTRY_LOCK_TIMEOUT_MS);
   for (;;) {
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
       return RegistryLock::Locked;
@@ -257,6 +279,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
 
   size_t total_size = compute_registry_size();
+  const auto lock_deadline =
+    std::chrono::steady_clock::now() + std::chrono::milliseconds(REGISTRY_LOCK_TIMEOUT_MS);
 
   // An opener that finds the registry sized and initialized maps it without a
   // lock. Otherwise it holds an exclusive flock on the object while it sizes
@@ -292,8 +316,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
         close(fd);
         return -1;
       }
-      const int err = commit_pages(ptr, sizeof(RegistryHeader));
-      if (err != 0 && err != EINVAL) {
+      const int err = commit_registry(fd, ptr, total_size);
+      if (err != 0) {
         RMW_UDS_LOG_ERROR(
           "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
           strerror(err));
@@ -311,7 +335,7 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       munmap(ptr, total_size);
     }
 
-    const RegistryLock lock = lock_registry(fd, name);
+    const RegistryLock lock = lock_registry(fd, name, lock_deadline);
     if (lock == RegistryLock::TimedOut) {
       close(fd);
       return -1;
@@ -353,7 +377,6 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
         unlock_close();
         return true;
       };
-    const bool sized_by_other = static_cast<size_t>(st.st_size) == total_size && !created;
     if (st.st_size == 0) {
       // A new object, or one whose creator died before sizing it.
       if (ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
@@ -376,9 +399,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
 
-    // Commit the header before the first read of it (see commit_pages).
-    int err = commit_pages(ptr, sizeof(RegistryHeader));
-    if (err != 0 && err != EINVAL) {
+    const int err = commit_registry(fd, ptr, total_size);
+    if (err != 0) {
       RMW_UDS_LOG_ERROR(
         "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
         strerror(err));
@@ -387,21 +409,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
     auto * header = static_cast<RegistryHeader *>(ptr);
-    uint32_t v = header->version.load(std::memory_order_acquire);
-    const auto grace_end = std::chrono::steady_clock::now() +
-      std::chrono::milliseconds(REGISTRY_UNLOCKED_INIT_GRACE_MS);
-    while (v == 0 && sized_by_other && std::chrono::steady_clock::now() < grace_end) {
-      usleep(1000);
-      v = header->version.load(std::memory_order_acquire);
-    }
+    const uint32_t v = header->version.load(std::memory_order_acquire);
     if (v == 0) {
-      if (err == EINVAL) {
-        // Kernels without MADV_POPULATE_WRITE: zero-fill the whole registry, as
-        // builds before did, so no later access can fault on a new page. Cast
-        // to void* to suppress -Wclass-memaccess (initialize_header constructs
-        // the header's non-trivial members).
-        std::memset(static_cast<void *>(header), 0, total_size);
-      }
       initialize_header(header);
     } else if (v != REGISTRY_VERSION) {
       // The right size but a different layout-version tag (very rare: same
@@ -525,7 +534,8 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
 
   for (uint32_t i = 0; i < max; ++i) {
     // Commit before the CAS below, the slot's first access: a full /dev/shm
-    // then fails the add instead of killing the process mid-claim.
+    // then fails the add instead of killing the process mid-claim. EINVAL:
+    // this process committed the whole registry when it opened it.
     const int err = i >= touched ? commit_pages(&slots[i], sizeof(slots[i])) : 0;
     if (err != 0 && err != EINVAL) {
       RMW_UDS_LOG_ERROR_THROTTLE(

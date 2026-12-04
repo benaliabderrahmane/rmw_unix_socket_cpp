@@ -38,6 +38,7 @@
 
 #include <sys/un.h>
 
+#include "qos.hpp"
 #include "types.hpp"
 
 class QosTest : public RmwUdsNodeTest
@@ -784,11 +785,43 @@ TEST_F(QosTest, QosCompatibilityCheck)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       reliable, reliable, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, compat);
+  EXPECT_STREQ("", reason);
 
   // Best effort pub + Reliable sub = Error (DDS rules: they do not match)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       best_effort, reliable, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ("best effort publisher and reliable subscription", reason);
+
+  // Every finding is reported; with no buffer the result is the same.
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, transient, &compat, reason, sizeof(reason)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ(
+    "best effort publisher and reliable subscription; "
+    "volatile publisher and transient local subscription", reason);
+  compat = RMW_QOS_COMPATIBILITY_OK;
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, reliable, &compat, nullptr, 0));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+
+  // A short buffer is truncated and still NUL-terminated.
+  char small[8];
+  std::memset(small, 'x', sizeof(small));
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, reliable, &compat, small, sizeof(small)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ("best ef", small);
+
+  // A second finding is cut at the end of the buffer and nothing past it is written.
+  char mid[128];
+  std::memset(mid, 'x', sizeof(mid));
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, transient, &compat, mid, 52));
+  EXPECT_STREQ("best effort publisher and reliable subscription; vo", mid);
+  for (size_t i = 52; i < sizeof(mid); ++i) {
+    EXPECT_EQ('x', mid[i]) << i;
+  }
 
   // Volatile pub + Transient local sub = Error
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
@@ -799,6 +832,27 @@ TEST_F(QosTest, QosCompatibilityCheck)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       transient, transient, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, compat);
+
+  // A BEST_AVAILABLE deadline or lease compares as its nearly infinite value,
+  // as in rmw_dds_common: a publisher created first, with no peer, resolves it
+  // to infinite, and a subscription asking for a finite one never matches.
+  auto durations = [&](rmw_time_t pub_t, rmw_time_t sub_t, bool lease) {
+      auto p = reliable;
+      auto s = reliable;
+      (lease ? p.liveliness_lease_duration : p.deadline) = pub_t;
+      (lease ? s.liveliness_lease_duration : s.deadline) = sub_t;
+      EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(p, s, &compat, nullptr, 0));
+      return compat;
+    };
+  const rmw_time_t best = RMW_QOS_DEADLINE_BEST_AVAILABLE;
+  const rmw_time_t second{1, 0};
+  const rmw_time_t none{0, 0};
+  for (bool lease : {false, true}) {
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, durations(best, second, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, durations(none, best, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, durations(second, best, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, durations(best, best, lease)) << lease;
+  }
 }
 
 // --- Multiple subscribers ---
@@ -1571,4 +1625,36 @@ TEST_F(QosTest, TransientLocalMidBandPayloadLatchedAndLive)
   auto _r0 [[maybe_unused]] = rmw_destroy_subscription(node, late_sub);
   auto _r1 [[maybe_unused]] = rmw_destroy_subscription(node, live_sub);
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// As in rmw_dds_common, a BEST_AVAILABLE subscription with no publisher yet asks
+// for BEST_EFFORT, so a BEST_EFFORT publisher that comes later still matches it.
+TEST(ResolveQos, BestAvailableSubscriptionWithoutPublishersIsBestEffort)
+{
+  rmw_qos_profile_t qos = rmw_qos_profile_default;
+  qos.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE;
+  EXPECT_EQ(
+    RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+    rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Subscription).reliability);
+  EXPECT_EQ(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+    rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Publisher).reliability);
+  EXPECT_EQ(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+    rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Service).reliability);
+}
+
+// Durations compare by their total, so {0, 2e9} is two seconds, more than {1, 0}.
+TEST(ResolveQos, BestAvailableDeadlineComparesUnnormalizedDurations)
+{
+  rmw_qos_profile_t qos = rmw_qos_profile_default;
+  qos.deadline = RMW_QOS_DEADLINE_BEST_AVAILABLE;
+  rmw_qos_profile_t one = rmw_qos_profile_default;
+  rmw_qos_profile_t two = rmw_qos_profile_default;
+  one.deadline = {1, 0};
+  two.deadline = {0, 2000000000};
+  const auto sub = rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Subscription, {one, two});
+  const auto pub = rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Publisher, {one, two});
+  EXPECT_EQ(2000000000, rmw_time_total_nsec(sub.deadline));
+  EXPECT_EQ(1000000000, rmw_time_total_nsec(pub.deadline));
 }

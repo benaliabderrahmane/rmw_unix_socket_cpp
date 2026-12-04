@@ -24,6 +24,7 @@
 #include <dirent.h>
 
 #include "test_msgs/msg/basic_types.hpp"
+#include "test_msgs/msg/unbounded_sequences.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
 #include "rcutils/strdup.h"
@@ -287,6 +288,121 @@ TEST_F(ListenerCallbackTest, BatchCountMatchesWhatCanBeTaken)
   EXPECT_EQ(takeable, events);
   EXPECT_GT(takeable, 0u);
   EXPECT_LE(takeable, qos.depth);
+  EXPECT_FALSE(counter.saw_zero.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// A take pops the oldest entry, which may be one no callback was told of yet.
+// What is left must still be reported once and only once: here B is reported
+// to the first callback, and a callback set after a clear is not told of it
+// again (a cleared callback's credits are dropped, not its reports).
+TEST_F(ListenerCallbackTest, AnEntryTakenBeforeAnyCallbackIsNotReportedTwice)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::BasicTypes>();
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_taken_first", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_taken_first", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+
+  for (int32_t i = 0; i < 2; ++i) {  // A, B
+    test_msgs::msg::BasicTypes msg;
+    msg.int32_value = i;
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  }
+  wait_on_subscription(sub);  // drains both, no callback yet
+  test_msgs::msg::BasicTypes recv;
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+  ASSERT_TRUE(taken);
+  EXPECT_EQ(0, recv.int32_value);
+
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter));
+  EXPECT_EQ(1u, counter.events.load());  // B
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr));
+  CallbackCounter second;
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &second));
+  EXPECT_EQ(0u, second.events.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// A ring record the publisher overwrote is dropped from the queue at drain
+// time, and the take credit it held goes with it. One 250 kB publish laps
+// four queued 64 KiB records at once, so the queue shrinks below the credits
+// already handed out; the executor spends those credits on takes that find
+// nothing. If the dropped records kept their credits, every later message would
+// count against them and its callback would never come.
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  qos.depth = 20;  // more than the 15 ring records, so only lapping drops
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_lapped", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_lapped", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter));
+
+  // 15 records of 64 KiB fill the 1 MiB ring (SHM_RING_MIN_BYTES). Paced: a
+  // container's own netns keeps net.unix.max_dgram_qlen at the kernel default
+  // of 10, so a burst of 15 can overflow the socket and drop descriptors.
+  test_msgs::msg::UnboundedSequences small;
+  small.uint8_values.resize(64 * 1024);
+  for (size_t i = 0; i < 15; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
+    ASSERT_TRUE(await_events(counter, i + 1));
+  }
+  // Wraps to the ring's start and overwrites the four oldest records, still
+  // under a quarter of the ring, so the ring is not regrown. The drain that
+  // queues it drops them and reports them lost: wait for that report, which
+  // checks the drop happened instead of assuming it after a fixed sleep.
+  rmw_event_t lost_event = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_subscription_event_init(&lost_event, sub, RMW_EVENT_MESSAGE_LOST));
+  test_msgs::msg::UnboundedSequences large;
+  large.uint8_values.resize(250 * 1000);
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &large, nullptr));
+  size_t lost = 0;
+  for (int waited = 0; lost == 0 && waited < 5000; waited += 5) {
+    rmw_message_lost_status_t status{};
+    bool event_taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take_event(&lost_event, &status, &event_taken));
+    lost += event_taken ? status.total_count_change : 0;
+    if (lost == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  ASSERT_GT(lost, 0u);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&lost_event));
+
+  // The executor: one take per event it was told of.
+  const size_t credits = counter.events.load();
+  size_t taken_count = 0;
+  for (size_t i = 0; i < credits; ++i) {
+    test_msgs::msg::UnboundedSequences recv;
+    bool taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+    taken_count += taken ? 1 : 0;
+  }
+  // The scenario this pins: some credits found nothing because records lapped.
+  ASSERT_LT(taken_count, credits);
+
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
+  EXPECT_TRUE(await_events(counter, credits + 1));
   EXPECT_FALSE(counter.saw_zero.load());
 
   auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);

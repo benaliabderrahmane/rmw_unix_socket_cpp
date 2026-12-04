@@ -189,8 +189,9 @@ struct RegistryHeader
   std::atomic<uint32_t> version;
   uint32_t max_entries;
   std::atomic<uint64_t> generation;
-  // Robust mutex, initialized at creation and never locked: a flock on the
-  // shm file serializes creation (registry_open).
+  // Reserved: nothing initializes or locks it (builds up to 0.6.0 initialized
+  // it, never locked it). A flock on the shm file serializes creation
+  // (registry_open); the field keeps the header layout unchanged.
   pthread_mutex_t init_mutex;
   // Monotonic upper bound on used slot indices: max(idx)+1 ever stored. Lets
   // query/cleanup scan only [0, high_water_slot) instead of all max_entries.

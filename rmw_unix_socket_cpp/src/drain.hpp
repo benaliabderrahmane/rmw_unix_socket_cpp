@@ -36,12 +36,12 @@ namespace rmw_uds
 // rmw_take_request() cannot grow one without limit.
 //
 // Deliberate: this makes the take path drop-oldest where it used to be
-// unbounded, so a client with >100 outstanding responses can lose the one it
-// is waiting on. rclcpp always waits before it takes, and rmw_wait was
-// already trimming to this bound on every call, so nothing that goes through
-// an executor changes. The only caller affected is one that polls
-// rmw_take_response() and never waits - and for that caller unbounded growth
-// is the worse failure of the two.
+// unbounded, so a client with more outstanding responses than its bound (its
+// depth, or this for KEEP_ALL) can lose the one it is waiting on. rclcpp
+// always waits before it takes, and rmw_wait trims to the same bound on every
+// call, so the take path drops nothing an executor would have kept. The only
+// caller affected is one that polls rmw_take_response() and never waits - and
+// for that caller unbounded growth is the worse failure of the two.
 static constexpr size_t SERVICE_QUEUE_DEPTH = 100;
 
 inline size_t service_queue_depth(const rmw_qos_profile_t & qos)
@@ -103,13 +103,16 @@ struct DrainTarget
 };
 
 // How many new entries to announce to the callback, recording them as told of
-// and credited. Caller holds *t.queue_mutex.
+// and credited. Caller holds *t.queue_mutex. The takes pop the oldest entries
+// without touching unnotified, so it can exceed the queue: then every entry
+// left is one no callback was told of.
 inline size_t report_fresh(const DrainTarget & t)
 {
   const size_t size = t.queue->size();
   const size_t room = size > *t.credited ? size - *t.credited : 0;
-  const size_t fresh = std::min(std::min(*t.unnotified, size), room);
-  *t.unnotified -= fresh;
+  const size_t unnotified = std::min(*t.unnotified, size);
+  const size_t fresh = std::min(unnotified, room);
+  *t.unnotified = unnotified - fresh;
   *t.credited += fresh;
   return fresh;
 }

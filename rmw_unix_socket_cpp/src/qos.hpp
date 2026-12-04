@@ -15,6 +15,8 @@
 #ifndef QOS_HPP_
 #define QOS_HPP_
 
+#include <algorithm>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -29,9 +31,10 @@ namespace rmw_uds
 
 enum class QosSide { Publisher, Subscription, Service };
 
+// By total nanoseconds (saturating), since nsec may exceed a second: {0, 2e9} is two seconds.
 inline bool qos_time_less(const rmw_time_t & a, const rmw_time_t & b)
 {
-  return a.sec < b.sec || (a.sec == b.sec && a.nsec < b.nsec);
+  return rmw_time_total_nsec(a) < rmw_time_total_nsec(b);
 }
 
 inline bool qos_has_best_available(const rmw_qos_profile_t & qos)
@@ -81,7 +84,7 @@ inline rmw_qos_profile_t resolve_qos(
   if (r.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT) {
     r.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
   } else if (r.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE) {
-    r.reliability = sub_with_peers && !all_reliable ?
+    r.reliability = side == QosSide::Subscription && !(sub_with_peers && all_reliable) ?
       RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT : RMW_QOS_POLICY_RELIABILITY_RELIABLE;
   }
   if (r.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT) {
@@ -120,17 +123,25 @@ inline rmw_qos_profile_t resolve_qos(
 // DDS compatibility rules (rmw_dds_common's qos_profile_check_compatible): ERROR when the publisher
 // offers less than the subscription requests, WARNING when a policy that is not resolved yet
 // (system default, unknown, best available) on either side may turn out incompatible.
-// `kind` gets the first incompatible policy; `reason` collects every finding. Unspecified
-// durations mean "none".
+// `kind` gets the first incompatible policy; `reason`, when given, collects every finding,
+// truncated to `reason_size` and always NUL-terminated. Allocates nothing, as
+// rmw_qos_profile_check_compatible promises. Unspecified durations mean "none".
 inline rmw_qos_compatibility_type_t qos_compatibility(
   const rmw_qos_profile_t & pub, const rmw_qos_profile_t & sub,
-  rmw_qos_policy_kind_t * kind = nullptr, std::string * reason = nullptr)
+  rmw_qos_policy_kind_t * kind = nullptr, char * reason = nullptr, size_t reason_size = 0)
 {
   rmw_qos_compatibility_type_t result = RMW_QOS_COMPATIBILITY_OK;
+  size_t used = 0;
+  if (reason && reason_size > 0) {
+    reason[0] = '\0';
+  }
   auto note = [&](const char * why) {
-      if (reason) {
-        *reason += (reason->empty() ? "" : "; ");
-        *reason += why;
+      if (!reason || used + 1 >= reason_size) {
+        return;
+      }
+      const int n = std::snprintf(reason + used, reason_size - used, "%s%s", used ? "; " : "", why);
+      if (n > 0) {
+        used = std::min(used + static_cast<size_t>(n), reason_size - 1);
       }
     };
   auto error = [&](rmw_qos_policy_kind_t k, const char * why) {
@@ -138,11 +149,10 @@ inline rmw_qos_compatibility_type_t qos_compatibility(
       result = RMW_QOS_COMPATIBILITY_ERROR;
       note(why);
     };
-  const rmw_time_t best = RMW_QOS_DEADLINE_BEST_AVAILABLE;
   // A subscription accepts a publisher whose period is no longer than its own.
+  // BEST_AVAILABLE compares as the nearly infinite value it is, as in rmw_dds_common.
   auto shorter = [&](rmw_time_t s, rmw_time_t p) {
       const rmw_time_t infinite = RMW_DURATION_INFINITE;
-      if (rmw_time_equal(s, best) || rmw_time_equal(p, best)) {return false;}
       if (s.sec == 0 && s.nsec == 0) {s = infinite;}
       if (p.sec == 0 && p.nsec == 0) {p = infinite;}
       return qos_time_less(s, p);

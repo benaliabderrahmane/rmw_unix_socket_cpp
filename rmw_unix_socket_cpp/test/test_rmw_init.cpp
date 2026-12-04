@@ -95,6 +95,28 @@ TEST(RmwInitTest, InitShutdownLifecycle)
   EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
 }
 
+TEST(RmwInitTest, EnclaveLongerThanANodeSlotRejected)
+{
+  // A node slot reports its context's enclave from a 256-byte field: 255
+  // characters, rcl's own limit, fit; a longer one would come back truncated.
+  rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+  options.domain_id = 96;
+  options.enclave = rcutils_strdup(("/" + std::string(255, 'a')).c_str(), allocator);
+
+  rmw_context_t context = rmw_get_zero_initialized_context();
+  EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_init(&options, &context));
+  rmw_reset_error();
+
+  allocator.deallocate(options.enclave, allocator.state);
+  options.enclave = rcutils_strdup(("/" + std::string(254, 'a')).c_str(), allocator);
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
 TEST(RmwInitTest, NullArgumentsRejected)
 {
   EXPECT_EQ(RMW_RET_INVALID_ARGUMENT, rmw_init(nullptr, nullptr));
