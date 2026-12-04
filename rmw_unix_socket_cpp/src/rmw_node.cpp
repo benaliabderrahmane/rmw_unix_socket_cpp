@@ -77,6 +77,10 @@ rmw_node_t * rmw_create_node(
   entry.pid = getpid();
   std::strncpy(entry.node_name, name, sizeof(entry.node_name) - 1);
   std::strncpy(entry.node_namespace, namespace_, sizeof(entry.node_namespace) - 1);
+  // Node slots have no topic, so topic_name carries the enclave for
+  // rmw_get_node_names_with_enclaves.
+  std::strncpy(entry.topic_name, context->options.enclave ? context->options.enclave : "/",
+    sizeof(entry.topic_name) - 1);
 
   node_data->registry_index = rmw_uds::registry_add(header, entry);
 

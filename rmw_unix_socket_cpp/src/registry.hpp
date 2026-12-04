@@ -207,6 +207,10 @@ int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry);
 // the slot is already empty.
 void registry_remove(RegistryHeader * header, int32_t index);
 
+// Remove every endpoint slot this process created from the context `context_id`
+// (the GID's bytes 8-15). Only this process can remove or reuse those slots.
+void registry_remove_context(RegistryHeader * header, pid_t pid, uint64_t context_id);
+
 // Sweep the registry, removing slots whose owning PID is no longer alive
 // (per /proc/<pid>). Lock-free; safe to call concurrently with add/remove.
 void registry_cleanup_stale(RegistryHeader * header);
