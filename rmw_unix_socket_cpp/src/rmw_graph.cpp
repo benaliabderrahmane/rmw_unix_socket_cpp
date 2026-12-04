@@ -612,16 +612,19 @@ static rmw_ret_t get_info_by_service(
   for (size_t i = 0; i < entries.size(); ++i) {
     auto & info = info_array->info_array[i];
     const auto & e = entries[i];
-    if (rmw_service_endpoint_info_set_node_name(&info, e.node_name.c_str(), allocator) ||
-      rmw_service_endpoint_info_set_node_namespace(&info, e.node_namespace.c_str(), allocator) ||
-      rmw_service_endpoint_info_set_service_type(&info, e.type_name.c_str(), allocator) ||
-      rmw_service_endpoint_info_set_endpoint_type(&info, endpoint_type) ||
-      rmw_service_endpoint_info_set_endpoint_count(&info, 1) ||
-      rmw_service_endpoint_info_set_gids(&info, e.gid, 1, RMW_GID_STORAGE_SIZE, allocator) ||
-      rmw_service_endpoint_info_set_qos_profiles(&info, &e.qos, 1, allocator))
+    // Each setter's code is kept, so an allocation failure returns RMW_RET_BAD_ALLOC.
+    if ((ret = rmw_service_endpoint_info_set_node_name(&info, e.node_name.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_node_namespace(
+        &info, e.node_namespace.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_service_type(&info, e.type_name.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_endpoint_type(&info, endpoint_type)) ||
+      (ret = rmw_service_endpoint_info_set_endpoint_count(&info, 1)) ||
+      (ret = rmw_service_endpoint_info_set_gids(
+        &info, e.gid, 1, RMW_GID_STORAGE_SIZE, allocator)) ||
+      (ret = rmw_service_endpoint_info_set_qos_profiles(&info, &e.qos, 1, allocator)))
     {
       auto _r [[maybe_unused]] = rmw_service_endpoint_info_array_fini(info_array, allocator);
-      return RMW_RET_ERROR;
+      return ret;
     }
   }
   return RMW_RET_OK;

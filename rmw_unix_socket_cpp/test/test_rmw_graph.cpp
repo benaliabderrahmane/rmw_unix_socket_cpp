@@ -15,6 +15,7 @@
 #include "test_base.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -28,6 +29,7 @@
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/error_handling.h"
 #include "rmw/get_service_endpoint_info.h"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
 #include "test_msgs/srv/basic_types.hpp"
@@ -263,6 +265,36 @@ TEST_F(RmwUdsNodeTest, InfoByServiceReportsHistoryAndDepth)
   }
 
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, cli));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
+}
+
+// Allocates while *state is positive, counting it down, then fails.
+static void * allocate_then_fail(size_t size, void * state)
+{
+  auto * left = static_cast<int *>(state);
+  return (*left)-- > 0 ? std::malloc(size) : nullptr;
+}
+
+// The array is allocated and the first name copy fails: that failure is
+// reported as RMW_RET_BAD_ALLOC, not RMW_RET_ERROR.
+TEST_F(RmwUdsNodeTest, InfoByServiceReportsBadAllocFromSetters)
+{
+  auto * ts = rosidl_typesupport_cpp::get_service_type_support_handle<
+    test_msgs::srv::BasicTypes>();
+  auto * srv = rmw_create_service(node, ts, "/info_by_service_oom", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, srv);
+
+  int left = 1;
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  alloc.allocate = allocate_then_fail;
+  alloc.state = &left;
+  auto info = rmw_get_zero_initialized_service_endpoint_info_array();
+  EXPECT_EQ(
+    RMW_RET_BAD_ALLOC,
+    rmw_get_servers_info_by_service(node, &alloc, "/info_by_service_oom", false, &info));
+  EXPECT_EQ(nullptr, info.info_array);
+  rmw_reset_error();
+
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
 }
 #endif
