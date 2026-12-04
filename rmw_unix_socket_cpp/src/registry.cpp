@@ -171,9 +171,9 @@ static size_t compute_registry_size()
 // A registry page takes tmpfs memory on its first access through the mapping,
 // read or write, and an access that finds /dev/shm full raises SIGBUS.
 // Committing the pages before touching them turns that into an error. Returns
-// 0 or the errno; EINVAL means the kernel lacks MADV_POPULATE_WRITE (before
-// 5.14), where the creator zero-fills the whole registry instead, as builds
-// before did (registry_open).
+// 0 or the errno; EINVAL means this process cannot use MADV_POPULATE_WRITE
+// (a kernel before 5.14, or a seccomp policy), and it then committed the whole
+// registry when it opened it (commit_registry).
 static int commit_pages(void * addr, size_t len)
 {
   const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -183,6 +183,17 @@ static int commit_pages(void * addr, size_t len)
     return errno;
   }
   return 0;
+}
+
+// Commit the header before the first access to it. A process that cannot
+// commit pages one by one commits the whole registry instead, as builds before
+// did by zero-filling it, whoever created it: another process may have
+// created it sparse. fallocate reports a full /dev/shm where touching the
+// pages would raise SIGBUS. Returns 0 or the errno.
+static int commit_registry(int fd, void * ptr, size_t size)
+{
+  const int err = commit_pages(ptr, sizeof(RegistryHeader));
+  return err == EINVAL ? posix_fallocate(fd, 0, static_cast<off_t>(size)) : err;
 }
 
 // Initialize a fresh shm region (version 0). Called with the registry's flock
@@ -283,8 +294,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
         close(fd);
         return -1;
       }
-      const int err = commit_pages(ptr, sizeof(RegistryHeader));
-      if (err != 0 && err != EINVAL) {
+      const int err = commit_registry(fd, ptr, total_size);
+      if (err != 0) {
         RMW_UDS_LOG_ERROR(
           "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
           strerror(err));
@@ -367,9 +378,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
 
-    // Commit the header before the first read of it (see commit_pages).
-    int err = commit_pages(ptr, sizeof(RegistryHeader));
-    if (err != 0 && err != EINVAL) {
+    const int err = commit_registry(fd, ptr, total_size);
+    if (err != 0) {
       RMW_UDS_LOG_ERROR(
         "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
         strerror(err));
@@ -386,13 +396,6 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       v = header->version.load(std::memory_order_acquire);
     }
     if (v == 0) {
-      if (err == EINVAL) {
-        // Kernels without MADV_POPULATE_WRITE: zero-fill the whole registry, as
-        // builds before did, so no later access can fault on a new page. Cast
-        // to void* to suppress -Wclass-memaccess (initialize_header constructs
-        // the header's non-trivial members).
-        std::memset(static_cast<void *>(header), 0, total_size);
-      }
       initialize_header(header);
     } else if (v != REGISTRY_VERSION) {
       // The right size but a different layout-version tag (very rare: same
@@ -516,7 +519,8 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
 
   for (uint32_t i = 0; i < max; ++i) {
     // Commit before the CAS below, the slot's first access: a full /dev/shm
-    // then fails the add instead of killing the process mid-claim.
+    // then fails the add instead of killing the process mid-claim. EINVAL:
+    // this process committed the whole registry when it opened it.
     const int err = i >= touched ? commit_pages(&slots[i], sizeof(slots[i])) : 0;
     if (err != 0 && err != EINVAL) {
       RMW_UDS_LOG_ERROR_THROTTLE(

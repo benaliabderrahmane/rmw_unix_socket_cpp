@@ -12,7 +12,7 @@ Forthcoming
   The build.ros2.org devel jobs died with SIGBUS on the second domain, and a
   container no longer needs ``--shm-size=1g`` for the registry. A full
   ``/dev/shm`` now makes ``rmw_init`` or the entity creation fail instead of
-  killing the process. Older kernels zero-fill the registry as before, and a
+  killing the process. Older kernels commit the whole registry as before, and a
   process that locks its memory with ``mlockall`` still commits all of it.
 * **Processes starting a domain together no longer split it.** An exclusive
   ``flock`` decides who sizes and initializes a new registry. Before, a process

@@ -17,13 +17,18 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -595,6 +600,60 @@ TEST_F(RegistryTest, RegistryCommitsOnlyThePagesInUse)
   for (int32_t idx : indices) {
     rmw_uds::registry_remove(header, idx);
   }
+}
+
+// A process that gets EINVAL for MADV_POPULATE_WRITE (a kernel before 5.14, or
+// a seccomp policy that answers it so) cannot commit registry pages as it
+// touches them, so it commits the whole registry when it opens it: the one
+// another process created sparse, and one it creates. Otherwise a slot write
+// on an uncommitted page raises SIGBUS on a full /dev/shm instead of failing.
+TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
+{
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 3),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_POPULATE_WRITE, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EINVAL),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])), filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+      prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+    {
+      _exit(77);
+    }
+    auto committed = [](int fd, size_t size) {
+        struct stat st;
+        return fstat(fd, &st) == 0 &&
+               static_cast<uint64_t>(st.st_blocks) * 512 >= static_cast<uint64_t>(size);
+      };
+    void * ptr = nullptr;
+    size_t size = 0;
+    int fd = rmw_uds::registry_open(domain_id, &ptr, &size);  // joins the parent's
+    if (fd < 0) {_exit(2);}
+    if (!committed(fd, size)) {_exit(3);}
+    rmw_uds::registry_close(fd, ptr, size);
+    char name[64];
+    std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+    shm_unlink(name);
+    fd = rmw_uds::registry_open(domain_id, &ptr, &size);  // creates one
+    if (fd < 0) {_exit(4);}
+    if (rmw_uds::registry_header(ptr)->version.load() != rmw_uds::REGISTRY_VERSION) {_exit(5);}
+    _exit(committed(fd, size) ? 0 : 6);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "cannot install a seccomp filter here";
+  }
+  EXPECT_EQ(0, WEXITSTATUS(status))
+    << "2/4: open failed, 3: joined without committing, 5: no version, 6: created without "
+    "committing";
 }
 
 // Two openers waiting on the lock of the same stale (wrong-size) object: the
