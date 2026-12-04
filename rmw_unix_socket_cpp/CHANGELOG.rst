@@ -5,6 +5,15 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Changed**
+
+* **Init and shutdown follow the rmw contract.** ``rmw_init``
+  refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
+  context that was not shut down, and the init options calls refuse an invalid
+  allocator, a foreign source and a second fini, in rmw_fastrtps's order. rcl
+  already does all of this, so ROS applications are unaffected; code that calls
+  the RMW directly must set an enclave and shut down before finalizing.
+
 **Fixed**
 
 * **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
@@ -12,14 +21,20 @@ Forthcoming
   definition no longer matched the header and the Rolling build farm failed
   with "conflicting declaration of C function". The parameter now follows the
   installed rmw version; jazzy and lyrical are unchanged.
+* **Bad arguments get the documented error codes instead of a crash.** A zeroed
+  allocator or output arrays that are not zero-initialized in the graph queries,
+  and a node from another RMW passed to ``rmw_destroy_*``, crashed the process.
+  Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
+  ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
+  code. test_rmw_implementation, rcl and rcl_action check all of these.
 * **Each node's enclave is reported.** ``rmw_get_node_names_with_enclaves``
   returned ``/`` for every node. Names, namespaces and enclaves come from one
   registry query, so the three arrays describe the same nodes. The registry
   layout does not change.
 * **Endpoints never destroyed leave the graph with their context.**
-  ``rmw_context_fini`` removes them, as DDS deletes them with the participant. They stayed in the registry until the
-  process exited, so later contexts in the same process still saw and matched
-  them.
+  ``rmw_context_fini`` removes them, as DDS deletes them with the participant.
+  They stayed in the registry until the process exited, so later contexts in the
+  same process still saw and matched them.
 
 0.6.0 (2026-11-18)
 ------------------

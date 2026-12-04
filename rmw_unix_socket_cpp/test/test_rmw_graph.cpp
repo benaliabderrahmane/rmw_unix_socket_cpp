@@ -53,8 +53,8 @@ TEST_F(RmwUdsNodeTest, GetNodeNames)
   auto _r2 [[maybe_unused]] = rcutils_string_array_fini(&namespaces);
 }
 
-// Each node reports its own context's enclave, and a context without one
-// reports "/".
+// Each node reports its own context's enclave: "/test_enclave" for the second
+// context, "/" for the fixture's.
 TEST_F(RmwUdsNodeTest, GetNodeNamesWithEnclavesReportsEachNodesEnclave)
 {
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
@@ -108,6 +108,8 @@ TEST_F(RmwUdsNodeTest, ContextFiniDropsItsUndestroyedEndpoints)
   rmw_init_options_t options2 = rmw_get_zero_initialized_init_options();
   ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options2, allocator));
   options2.domain_id = domain_id;
+  options2.enclave = rcutils_strdup("/", allocator);
+  ASSERT_NE(nullptr, options2.enclave);
   rmw_context_t context2 = rmw_get_zero_initialized_context();
   ASSERT_EQ(RMW_RET_OK, rmw_init(&options2, &context2));
   auto * ctx2 = reinterpret_cast<rmw_uds::UdsContext *>(context2.impl);
@@ -298,6 +300,8 @@ TEST_F(RmwUdsNodeTest, CompareGidsEqual)
   rmw_gid_t gid1, gid2;
   std::memset(&gid1, 0, sizeof(gid1));
   std::memset(&gid2, 0, sizeof(gid2));
+  gid1.implementation_identifier = rmw_get_implementation_identifier();
+  gid2.implementation_identifier = rmw_get_implementation_identifier();
   gid1.data[0] = 1;
   gid2.data[0] = 1;
 

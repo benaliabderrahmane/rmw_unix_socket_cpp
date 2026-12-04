@@ -15,6 +15,7 @@
 #include "identifier.hpp"
 #include "registry.hpp"
 #include "types.hpp"
+#include "validate.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -32,6 +33,7 @@
 #include "rmw/get_topic_names_and_types.h"
 #include "rmw/names_and_types.h"
 #include "rmw/rmw.h"
+#include "rmw/sanity_checks.h"
 #include "rmw/topic_endpoint_info_array.h"
 #include "rmw/topic_endpoint_info.h"
 
@@ -198,6 +200,11 @@ rmw_ret_t rmw_get_node_names(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  if (rmw_check_zero_rmw_string_array(node_names) != RMW_RET_OK ||
+    rmw_check_zero_rmw_string_array(node_namespaces) != RMW_RET_OK)
+  {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
   return get_node_names_impl(node, node_names, node_namespaces, nullptr);
 }
 
@@ -214,6 +221,12 @@ rmw_ret_t rmw_get_node_names_with_enclaves(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  if (rmw_check_zero_rmw_string_array(node_names) != RMW_RET_OK ||
+    rmw_check_zero_rmw_string_array(node_namespaces) != RMW_RET_OK ||
+    rmw_check_zero_rmw_string_array(enclaves) != RMW_RET_OK)
+  {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
   return get_node_names_impl(node, node_names, node_namespaces, enclaves);
 }
 
@@ -228,6 +241,9 @@ rmw_ret_t rmw_count_publishers(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+
+  auto name_ret = rmw_uds::check_topic_name(topic_name);
+  if (name_ret != RMW_RET_OK) {return name_ret;}
 
   auto * ctx = get_context(node);
   auto pubs = query_all(ctx, rmw_uds::ENTRY_PUBLISHER, topic_name);
@@ -247,6 +263,9 @@ rmw_ret_t rmw_count_subscribers(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
+  auto name_ret = rmw_uds::check_topic_name(topic_name);
+  if (name_ret != RMW_RET_OK) {return name_ret;}
+
   auto * ctx = get_context(node);
   auto subs = query_all(ctx, rmw_uds::ENTRY_SUBSCRIPTION, topic_name);
   *count = subs.size();
@@ -265,6 +284,9 @@ rmw_ret_t rmw_count_clients(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
+  auto name_ret = rmw_uds::check_topic_name(service_name);
+  if (name_ret != RMW_RET_OK) {return name_ret;}
+
   auto * ctx = get_context(node);
   auto clients = query_all(ctx, rmw_uds::ENTRY_CLIENT, service_name);
   *count = clients.size();
@@ -282,6 +304,9 @@ rmw_ret_t rmw_count_services(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+
+  auto name_ret = rmw_uds::check_topic_name(service_name);
+  if (name_ret != RMW_RET_OK) {return name_ret;}
 
   auto * ctx = get_context(node);
   auto services = query_all(ctx, rmw_uds::ENTRY_SERVICE, service_name);
@@ -302,6 +327,11 @@ rmw_ret_t rmw_get_topic_names_and_types(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
+  if (rmw_names_and_types_check_zero(topic_names_and_types) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
 
   auto * ctx = get_context(node);
   auto pubs = query_all(ctx, rmw_uds::ENTRY_PUBLISHER);
@@ -329,6 +359,11 @@ rmw_ret_t rmw_get_service_names_and_types(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
+  if (rmw_names_and_types_check_zero(service_names_and_types) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
 
   auto * ctx = get_context(node);
   auto services = query_all(ctx, rmw_uds::ENTRY_SERVICE);
@@ -362,8 +397,21 @@ static rmw_ret_t get_names_types_by_node(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
+  if (!rmw_uds::node_name_ok(node_name, node_namespace)) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  if (rmw_names_and_types_check_zero(names_and_types) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
 
   auto * ctx = get_context(node);
+  if (query_all(ctx, rmw_uds::ENTRY_NODE, nullptr, node_name, node_namespace).empty()) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "cannot find node '%s' in namespace '%s'", node_name, node_namespace);
+    return RMW_RET_NODE_NAME_NON_EXISTENT;
+  }
   auto results = query_all(ctx, entry_type, nullptr, node_name, node_namespace);
 
   std::map<std::string, std::set<std::string>> topic_types;
@@ -441,6 +489,11 @@ rmw_ret_t rmw_get_publishers_info_by_topic(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
+  if (rmw_topic_endpoint_info_array_check_zero(publishers_info) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
 
   auto * ctx = get_context(node);
   auto pubs = query_all(ctx, rmw_uds::ENTRY_PUBLISHER, topic_name);
@@ -487,6 +540,11 @@ rmw_ret_t rmw_get_subscriptions_info_by_topic(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
+  if (rmw_topic_endpoint_info_array_check_zero(subscriptions_info) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
 
   auto * ctx = get_context(node);
   auto subs = query_all(ctx, rmw_uds::ENTRY_SUBSCRIPTION, topic_name);
@@ -527,6 +585,12 @@ rmw_ret_t rmw_compare_gids_equal(
   RMW_CHECK_ARGUMENT_FOR_NULL(gid1, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(gid2, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(result, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    gid1, gid1->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    gid2, gid2->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   *result = (std::memcmp(gid1->data, gid2->data, RMW_GID_STORAGE_SIZE) == 0);
   return RMW_RET_OK;
 }
