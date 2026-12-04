@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <new>
 #include <set>
 #include <string>
@@ -26,7 +27,9 @@
 #include <chrono>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -313,6 +316,97 @@ TEST_F(QosTest, TransientLocalLargeMessageNotLatchedWhenShmUnavailable)
   auto _r0 [[maybe_unused]] = rmw_destroy_subscription(node, late_sub);
   auto _r1 [[maybe_unused]] = rmw_destroy_subscription(node, live_sub);
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// Creates a publisher whose latched cache cannot be made: the soft fd limit is the
+// lowest free fd during the create, so tl_ring_create's shm_open fails with EMFILE.
+// An endpoint of the same type must exist already: loading the type support opens files.
+static rmw_publisher_t * create_publisher_without_latched_cache(
+  const rmw_node_t * node, const rosidl_message_type_support_t * ts, const char * topic,
+  const rmw_qos_profile_t & qos)
+{
+  rlimit saved;
+  const int lowest = open("/dev/null", O_RDONLY);
+  if (lowest < 0 || getrlimit(RLIMIT_NOFILE, &saved) != 0) {
+    return nullptr;
+  }
+  close(lowest);
+  rlimit tight = saved;
+  tight.rlim_cur = static_cast<rlim_t>(lowest);
+  const auto opts = rmw_get_default_publisher_options();
+  rmw_publisher_t * pub = nullptr;
+  if (setrlimit(RLIMIT_NOFILE, &tight) == 0) {
+    pub = rmw_create_publisher(node, ts, topic, &qos, &opts);
+    setrlimit(RLIMIT_NOFILE, &saved);
+  }
+  return pub;
+}
+
+TEST_F(QosTest, TransientLocalLargeSampleWithoutLatchedCache)
+{
+  // A TRANSIENT_LOCAL publisher with no latched cache (explicit, or BEST_AVAILABLE,
+  // which a publisher resolves to TRANSIENT_LOCAL) sends a sample above the send
+  // buffer as a volatile publish does, through its shm ring, not inline (EMSGSIZE).
+  auto * ctx_impl = reinterpret_cast<rmw_uds::UdsContext *>(context.impl);
+  int small_buf = 2048;
+  ASSERT_EQ(
+    0,
+    setsockopt(
+      ctx_impl->send_socket_fd, SOL_SOCKET, SO_SNDBUF,
+      &small_buf, sizeof(small_buf)));
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto live = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  auto sub_opts = rmw_get_default_subscription_options();
+
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(100 * 1024);
+  for (size_t i = 0; i < msg.uint8_values.size(); ++i) {
+    msg.uint8_values[i] = static_cast<uint8_t>((i * 7 + 1) & 0xFF);
+  }
+  std::vector<uint8_t> bytes(128 * 1024);
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+  }
+  rmw_serialized_message_t serialized = rmw_get_zero_initialized_serialized_message();
+  serialized.buffer = bytes.data();
+  serialized.buffer_length = bytes.size();
+  serialized.buffer_capacity = bytes.size();
+  serialized.allocator = rcutils_get_default_allocator();
+
+  for (const auto & qos : {
+      make_qos(RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL),
+      rmw_qos_profile_best_available})
+  {
+    auto * sub = rmw_create_subscription(node, seq_ts, "/tl_no_cache", &live, &sub_opts);
+    ASSERT_NE(nullptr, sub);
+    auto * pub = create_publisher_without_latched_cache(node, seq_ts, "/tl_no_cache", qos);
+    ASSERT_NE(nullptr, pub);
+    auto * pub_data = static_cast<rmw_uds::UdsPublisher *>(pub->data);
+    EXPECT_EQ(RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, pub_data->qos.durability);
+    EXPECT_EQ(nullptr, pub_data->tl_ring.base) << "the latched cache was created";
+
+    EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    test_msgs::msg::UnboundedSequences recv;
+    bool taken = false;
+    EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+    EXPECT_TRUE(taken);
+    EXPECT_EQ(msg.uint8_values, recv.uint8_values);
+
+    EXPECT_EQ(RMW_RET_OK, rmw_publish_serialized_message(pub, &serialized, nullptr));
+    rmw_serialized_message_t received = rmw_get_zero_initialized_serialized_message();
+    ASSERT_EQ(RMW_RET_OK, rmw_serialized_message_init(&received, 0, &serialized.allocator));
+    taken = false;
+    EXPECT_EQ(RMW_RET_OK, rmw_take_serialized_message(sub, &received, &taken, nullptr));
+    EXPECT_TRUE(taken);
+    EXPECT_EQ(
+      bytes, std::vector<uint8_t>(received.buffer, received.buffer + received.buffer_length));
+    EXPECT_EQ(RMW_RET_OK, rmw_serialized_message_fini(&received));
+
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  }
 }
 
 TEST_F(QosTest, VolatileLargeMessageInlineFallbackWhenShmUnavailable)
@@ -1707,12 +1801,38 @@ void * operator new(std::size_t size, const std::nothrow_t &) noexcept
 [[gnu::noinline]] void operator delete(void * p, std::size_t) noexcept {std::free(p);}
 [[gnu::noinline]] void operator delete(void * p, const std::nothrow_t &) noexcept {std::free(p);}
 
+// Objects in /dev/shm whose name starts with `prefix`.
+static size_t shm_objects(const std::string & prefix)
+{
+  size_t n = 0;
+  if (DIR * dir = opendir("/dev/shm")) {
+    while (auto * e = readdir(dir)) {
+      n += std::strncmp(e->d_name, prefix.c_str(), prefix.size()) == 0;
+    }
+    closedir(dir);
+  }
+  return n;
+}
+
+// This process's mappings of ros2_uds shm objects.
+static size_t uds_mappings()
+{
+  std::ifstream maps("/proc/self/maps");
+  size_t n = 0;
+  for (std::string line; std::getline(maps, line); ) {
+    n += line.find("/ros2_uds_") != std::string::npos;
+  }
+  return n;
+}
+
 // Running out of memory anywhere in a create returns nullptr with an error set, as any
 // other failure does: no exception crosses the C API, and nothing is left behind (the
 // sanitizer job checks the heap, the counts below the latched caches in /dev/shm and
 // the segments mapped). Covers a BEST_AVAILABLE publisher (registry read, latched cache),
 // a BEST_AVAILABLE subscription (registry read, history pull from a latched publisher,
-// a large sample included), a service and a client.
+// a large sample included), a service and a client. Only the publisher may still be
+// created after a failed allocation, and only without its latched cache. The context
+// allocator's copy of each endpoint's name fails the create too.
 TEST_F(QosTest, CreateReportsBadAlloc)
 {
   auto latched = make_qos(
@@ -1745,29 +1865,12 @@ TEST_F(QosTest, CreateReportsBadAlloc)
 
   const std::string tl_prefix = "ros2_uds_tl_" +
     std::to_string(node->context->actual_domain_id) + "_" + std::to_string(getpid()) + "_";
-  auto tl_segments = [&tl_prefix] {
-      size_t n = 0;
-      if (DIR * dir = opendir("/dev/shm")) {
-        while (auto * e = readdir(dir)) {
-          n += std::strncmp(e->d_name, tl_prefix.c_str(), tl_prefix.size()) == 0;
-        }
-        closedir(dir);
-      }
-      return n;
-    };
-  auto mappings = [] {
-      std::ifstream maps("/proc/self/maps");
-      size_t n = 0;
-      for (std::string line; std::getline(maps, line); ) {
-        n += line.find("/ros2_uds_") != std::string::npos;
-      }
-      return n;
-    };
-  const size_t tl_before = tl_segments();
-  const size_t mapped_before = mappings();
+  const size_t tl_before = shm_objects(tl_prefix);
+  const size_t mapped_before = uds_mappings();
 
-  // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer.
-  auto sweep = [](auto create, auto destroy) {
+  // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer. A
+  // create that succeeds although allocation n failed must be one `degraded` accepts.
+  auto sweep = [](auto create, auto destroy, auto degraded) {
       for (int n = 1; n < 1000; ++n) {
         decltype(create()) endpoint = nullptr;
         fail_allocation_at = n;
@@ -1780,6 +1883,8 @@ TEST_F(QosTest, CreateReportsBadAlloc)
         const bool failed_one = fail_allocation_at == 0;
         fail_allocation_at = 0;
         if (endpoint) {
+          EXPECT_TRUE(!failed_one || degraded(endpoint))
+            << "allocation " << n << " failed and the create succeeded";
           destroy(endpoint);
           if (!failed_one) {return;}
         } else {
@@ -1789,22 +1894,156 @@ TEST_F(QosTest, CreateReportsBadAlloc)
       }
       ADD_FAILURE() << "no create succeeded";
     };
-  sweep(
-    [&] {return rmw_create_publisher(node, seq_ts, "/ba_alloc", &qos, &pub_opts);},
-    [&](rmw_publisher_t * p) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));});
-  EXPECT_EQ(tl_before, tl_segments());
-  EXPECT_EQ(mapped_before, mappings());
-  sweep(
-    [&] {return rmw_create_subscription(node, seq_ts, "/ba_alloc", &qos, &sub_opts);},
-    [&](rmw_subscription_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));});
-  EXPECT_EQ(mapped_before, mappings());
-  sweep(
-    [&] {return rmw_create_service(node, srv_ts, "/ba_alloc_srv", &srv_qos);},
-    [&](rmw_service_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, s));});
-  sweep(
-    [&] {return rmw_create_client(node, srv_ts, "/ba_alloc_srv", &srv_qos);},
-    [&](rmw_client_t * c) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, c));});
+  const auto never = [](auto) {return false;};
+  // tl_ring_create's own allocations (its name, its slot table) only disable the cache.
+  const auto without_cache = [](rmw_publisher_t * p) {
+      return static_cast<rmw_uds::UdsPublisher *>(p->data)->tl_ring.base == nullptr;
+    };
+  auto destroy_pub = [&](rmw_publisher_t * p) {
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));
+    };
+  auto destroy_sub = [&](rmw_subscription_t * s) {
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));
+    };
+  auto destroy_srv = [&](rmw_service_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, s));};
+  auto destroy_cli = [&](rmw_client_t * c) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, c));};
+  auto create_pub = [&] {return rmw_create_publisher(node, seq_ts, "/ba_alloc", &qos, &pub_opts);};
+  auto create_sub = [&] {
+      return rmw_create_subscription(node, seq_ts, "/ba_alloc", &qos, &sub_opts);
+    };
+  auto create_srv = [&] {return rmw_create_service(node, srv_ts, "/ba_alloc_srv", &srv_qos);};
+  auto create_cli = [&] {return rmw_create_client(node, srv_ts, "/ba_alloc_srv", &srv_qos);};
+  sweep(create_pub, destroy_pub, without_cache);
+  EXPECT_EQ(tl_before, shm_objects(tl_prefix));
+  EXPECT_EQ(mapped_before, uds_mappings());
+  sweep(create_sub, destroy_sub, never);
+  EXPECT_EQ(mapped_before, uds_mappings());
+  sweep(create_srv, destroy_srv, never);
+  sweep(create_cli, destroy_cli, never);
+
+  // The copy of the name through the context allocator, which operator new does not
+  // reach, fails each create, which then removes its registry slot and socket file.
+  const std::string sock_dir = "/tmp/ros2_uds/" +
+    std::to_string(node->context->actual_domain_id);
+  const std::string sock_tag = "_" + std::to_string(getpid()) + "_";
+  auto sockets = [&] {
+      size_t n = 0;
+      if (DIR * dir = opendir(sock_dir.c_str())) {
+        while (auto * e = readdir(dir)) {
+          n += std::strstr(e->d_name, sock_tag.c_str()) != nullptr;
+        }
+        closedir(dir);
+      }
+      return n;
+    };
+  auto entries = [&] {
+      size_t pubs = 0, subs = 0, srvs = 0, clis = 0;
+      EXPECT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/ba_alloc", &pubs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_subscribers(node, "/ba_alloc", &subs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_services(node, "/ba_alloc_srv", &srvs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_clients(node, "/ba_alloc_srv", &clis));
+      return pubs + subs + srvs + clis;
+    };
+  const size_t sockets_before = sockets();
+  const size_t entries_before = entries();
+  auto copy_fails = [&](auto create, auto destroy) {
+      const rcutils_allocator_t saved = context.options.allocator;
+      context.options.allocator.allocate = [](size_t, void *) -> void * {return nullptr;};
+      const auto endpoint = create();
+      context.options.allocator = saved;
+      EXPECT_EQ(nullptr, endpoint);
+      if (endpoint) {
+        destroy(endpoint);
+      }
+      EXPECT_TRUE(rmw_error_is_set());
+      rmw_reset_error();
+    };
+  copy_fails(create_pub, destroy_pub);
+  copy_fails(create_sub, destroy_sub);
+  copy_fails(create_srv, destroy_srv);
+  copy_fails(create_cli, destroy_cli);
+  EXPECT_EQ(sockets_before, sockets());
+  EXPECT_EQ(entries_before, entries());
+  EXPECT_EQ(tl_before, shm_objects(tl_prefix));
+  EXPECT_EQ(mapped_before, uds_mappings());
 
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, peer_sub));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, peer_pub));
+}
+
+// Running out of memory in a publish returns RMW_RET_BAD_ALLOC with the error set, or
+// RMW_RET_ERROR when rmw_publish's serialization runs out, and leaves no shm segment
+// behind. Covers volatile, latched and latch-less TRANSIENT_LOCAL publishers, through
+// rmw_publish and rmw_publish_serialized_message, with a payload large enough for shm.
+// Each allocation fails on a new publisher, whose ring and subscriber list do not exist
+// yet, so later allocations are reached too.
+TEST_F(QosTest, PublishReportsBadAlloc)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto volatile_qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  const auto latched = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, seq_ts, "/pub_alloc", &volatile_qos, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(100 * 1024);
+  std::vector<uint8_t> bytes(100 * 1024, 0x5a);
+  rmw_serialized_message_t serialized = rmw_get_zero_initialized_serialized_message();
+  serialized.buffer = bytes.data();
+  serialized.buffer_length = bytes.size();
+  serialized.buffer_capacity = bytes.size();
+  serialized.allocator = rcutils_get_default_allocator();
+
+  const std::string tag = std::to_string(node->context->actual_domain_id) + "_" +
+    std::to_string(getpid()) + "_";
+  auto segments = [&tag] {
+      return shm_objects("ros2_uds_data_" + tag) + shm_objects("ros2_uds_tl_" + tag);
+    };
+  const size_t segments_before = segments();
+  const size_t mapped_before = uds_mappings();
+
+  const std::function<rmw_publisher_t *()> creates[] = {
+    [&] {return rmw_create_publisher(node, seq_ts, "/pub_alloc", &volatile_qos, &pub_opts);},
+    [&] {return rmw_create_publisher(node, seq_ts, "/pub_alloc", &latched, &pub_opts);},
+    [&] {return create_publisher_without_latched_cache(node, seq_ts, "/pub_alloc", latched);},
+  };
+  for (const auto & create : creates) {
+    for (const bool raw : {false, true}) {
+      for (int n = 1; n < 1000; ++n) {
+        auto * pub = create();
+        ASSERT_NE(nullptr, pub);
+        rmw_ret_t ret = RMW_RET_OK;
+        bool threw = false;
+        fail_allocation_at = n;
+        try {
+          ret = raw ? rmw_publish_serialized_message(pub, &serialized, nullptr) :
+            rmw_publish(pub, &msg, nullptr);
+        } catch (const std::bad_alloc &) {
+          threw = true;
+        }
+        const bool failed_one = fail_allocation_at == 0;
+        fail_allocation_at = 0;
+        EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+        EXPECT_FALSE(threw) << "allocation " << n << " threw out of the publish";
+        if (!failed_one) {
+          EXPECT_EQ(RMW_RET_OK, ret);
+          break;
+        }
+        const bool serializing = !raw && ret == RMW_RET_ERROR &&
+          std::strstr(rmw_get_error_string().str, "failed to serialize message");
+        EXPECT_TRUE(threw || ret == RMW_RET_BAD_ALLOC || serializing)
+          << "allocation " << n << " returned " << ret;
+        EXPECT_TRUE(threw || rmw_error_is_set()) << "allocation " << n;
+        rmw_reset_error();
+      }
+    }
+  }
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(segments_before, segments());
+  EXPECT_EQ(mapped_before, uds_mappings());
 }
