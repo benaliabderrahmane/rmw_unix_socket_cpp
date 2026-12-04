@@ -658,6 +658,8 @@ Both `rmw_create_publisher` and `rmw_create_subscription` pass the requested pro
 - `reliability` SYSTEM_DEFAULT or BEST_AVAILABLE becomes RELIABLE.
 - `durability` SYSTEM_DEFAULT or BEST_AVAILABLE becomes VOLATILE.
 
+A profile with an UNKNOWN policy is refused at creation, as are empty and invalid names.
+
 The resolved profile is stored on the endpoint and copied into its registry slot, so other processes can read each endpoint's QoS during discovery. `rmw_publisher_get_actual_qos` and `rmw_subscription_get_actual_qos` return this resolved profile.
 
 ### History and depth: enforced

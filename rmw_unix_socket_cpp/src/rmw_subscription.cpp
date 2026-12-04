@@ -21,6 +21,7 @@
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
+#include "validate.hpp"
 
 #include <array>
 #include <atomic>
@@ -126,6 +127,10 @@ rmw_subscription_t * rmw_create_subscription(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return nullptr);
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription_options, nullptr);
+  if (!rmw_uds::endpoint_name_ok(topic_name, *qos_policies) || !rmw_uds::qos_known(*qos_policies)) {
+    return nullptr;
+  }
 
   auto * node_data = static_cast<rmw_uds::UdsNode *>(node->data);
   auto * ctx = node_data->context;
@@ -324,6 +329,9 @@ rmw_ret_t rmw_destroy_subscription(
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     subscription, subscription->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
@@ -495,6 +503,14 @@ rmw_ret_t rmw_take_sequence(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     subscription, subscription->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  if (count == 0) {
+    RMW_SET_ERROR_MSG("count cannot be zero");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  if (count > message_sequence->capacity || count > message_info_sequence->capacity) {
+    RMW_SET_ERROR_MSG("count exceeds the capacity of the message or message info sequence");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
 
   *taken = 0;
 
