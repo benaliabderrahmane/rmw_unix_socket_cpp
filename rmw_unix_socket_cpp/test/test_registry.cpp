@@ -21,6 +21,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -708,6 +709,28 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
     "committing";
 }
 
+// Whether process pid has the object st describes open.
+static bool holds_open(pid_t pid, const struct stat & obj)
+{
+  const std::string dir = "/proc/" + std::to_string(pid) + "/fd";
+  DIR * d = opendir(dir.c_str());
+  if (!d) {
+    return false;
+  }
+  bool found = false;
+  while (const dirent * e = readdir(d)) {
+    struct stat st;
+    if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 &&
+      st.st_dev == obj.st_dev && st.st_ino == obj.st_ino)
+    {
+      found = true;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
 // Two openers waiting on the lock of the same stale (wrong-size) object: the
 // first reclaims it and creates a fresh registry; the second must join that
 // one, not unlink it and split the domain.
@@ -719,11 +742,11 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
   char name[64];
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
   shm_unlink(name);
-  int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
-  ASSERT_GE(stale, 0);
-  ASSERT_EQ(0, ftruncate(stale, 4096));
-  ASSERT_EQ(0, flock(stale, LOCK_EX));  // both openers queue behind this
 
+  // The children fork before the stale object exists, so they can hold it
+  // only through their own open, and start when go closes.
+  int go[2];
+  ASSERT_EQ(0, pipe(go));
   int inode_pipe[2];
   ASSERT_EQ(0, pipe(inode_pipe));
   std::vector<pid_t> children;
@@ -734,8 +757,10 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
       break;
     }
     if (pid == 0) {
-      close(stale);
+      close(go[1]);
       close(inode_pipe[0]);
+      char c;
+      auto _r [[maybe_unused]] = read(go[0], &c, 1);
       void * ptr = nullptr;
       size_t sz = 0;
       int fd = rmw_uds::registry_open(domain_id, &ptr, &sz);
@@ -746,8 +771,26 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
     }
     children.push_back(pid);
   }
+  close(go[0]);
   close(inode_pipe[1]);
-  usleep(300 * 1000);  // let both reach the lock
+  int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+  struct stat stale_st {};
+  const bool staged = stale >= 0 && ftruncate(stale, 4096) == 0 &&
+    flock(stale, LOCK_EX) == 0 && fstat(stale, &stale_st) == 0;  // openers queue behind
+  close(go[1]);  // start the children, even on failure, so none is left waiting
+  ASSERT_TRUE(staged);
+  ASSERT_EQ(2u, children.size());
+  // Release the lock only once both openers hold the stale object: an opener
+  // that opened the name after the reclaim would join the fresh registry
+  // whatever registry_open does with a stale object it holds.
+  auto both_hold = [&]() {
+      return holds_open(children[0], stale_st) && holds_open(children[1], stale_st);
+    };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!both_hold() && std::chrono::steady_clock::now() < deadline) {
+    usleep(1000);
+  }
+  EXPECT_TRUE(both_hold()) << "an opener never opened the stale object";
   flock(stale, LOCK_UN);
   close(stale);
 

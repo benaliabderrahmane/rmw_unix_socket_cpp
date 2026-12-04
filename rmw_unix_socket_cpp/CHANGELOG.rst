@@ -51,7 +51,8 @@ Forthcoming
   ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
   code. test_rmw_implementation, rcl and rcl_action check all of these.
 * **The registry fits Docker's default 64 MB /dev/shm.** On Linux 5.14 and later
-  it no longer zero-fills its ~38 MB at open, so it takes only the pages in use.
+  a registry this version creates is no longer zero-filled, so it takes only the
+  pages in use instead of ~38 MB.
   The build.ros2.org devel jobs died with SIGBUS on the second domain, and a
   container no longer needs ``--shm-size=1g`` for the registry. A full
   ``/dev/shm`` now makes ``rmw_init`` or the entity creation fail instead of
@@ -83,6 +84,9 @@ Forthcoming
   with this version can erase this version's registrations when the domain's
   registry is first created, and on a full ``/dev/shm`` it can die with SIGBUS,
   since this version no longer commits the whole registry.
+* A registry 0.6.0 created outlives its processes, and this version joins it as
+  it is, still taking ~38 MB. To free it, stop every process on the domain and
+  remove ``/dev/shm/ros2_uds_<domain_id>``, or reboot.
 
 **Upgrade notes**
 
