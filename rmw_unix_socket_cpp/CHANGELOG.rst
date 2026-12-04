@@ -30,7 +30,8 @@ Forthcoming
 * **Each node's enclave is reported.** ``rmw_get_node_names_with_enclaves``
   returned ``/`` for every node. Names, namespaces and enclaves come from one
   registry query, so the three arrays describe the same nodes. The registry
-  layout does not change.
+  layout does not change. ``rmw_init`` refuses an enclave longer than 255
+  characters, rcl's own limit, which a node would have reported truncated.
 * **Endpoints never destroyed leave the graph with their context.**
   ``rmw_context_fini`` removes them, as DDS deletes them with the participant.
   They stayed in the registry until the process exited, so later contexts in the

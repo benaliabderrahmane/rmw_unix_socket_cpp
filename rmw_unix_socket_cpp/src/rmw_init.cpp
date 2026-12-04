@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include <chrono>
+#include <cstring>
 
 #include "identifier.hpp"
 #include "listener.hpp"
@@ -145,6 +146,11 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   RMW_CHECK_FOR_NULL_WITH_MSG(
     options->enclave, "expected non-null enclave", return RMW_RET_INVALID_ARGUMENT);
+  // Node slots report the enclave from a fixed field; rcl's own limit fits it.
+  if (std::strlen(options->enclave) >= sizeof(rmw_uds::RegistryEntry::topic_name)) {
+    RMW_SET_ERROR_MSG("enclave longer than a node slot holds");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
   if (context->impl != nullptr || context->implementation_identifier != nullptr) {
     RMW_SET_ERROR_MSG("expected a zero-initialized context");
     return RMW_RET_INVALID_ARGUMENT;
