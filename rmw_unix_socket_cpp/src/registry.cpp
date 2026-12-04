@@ -196,9 +196,9 @@ static int commit_registry(int fd, void * ptr, size_t size)
   if (err != EINVAL) {
     return err;
   }
-  // 1 MiB per call, retried on EINTR: before 5.14, tmpfs fallocate gives up on
-  // any pending signal (rclcpp's SIGINT handler, a profiling timer) and undoes
-  // only that call, so earlier chunks stay committed and retries progress.
+  // 1 MiB per call, retried on EINTR: tmpfs fallocate gives up on any pending
+  // signal (rclcpp's SIGINT handler, a profiling timer) and undoes only that
+  // call, so earlier chunks stay committed and retries progress.
   constexpr size_t chunk = size_t{1} << 20;
   for (size_t off = 0; off < size; ) {
     const size_t len = std::min(chunk, size - off);
