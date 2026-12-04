@@ -38,6 +38,7 @@
 
 #include <sys/un.h>
 
+#include "qos.hpp"
 #include "types.hpp"
 
 class QosTest : public RmwUdsNodeTest
@@ -1571,4 +1572,36 @@ TEST_F(QosTest, TransientLocalMidBandPayloadLatchedAndLive)
   auto _r0 [[maybe_unused]] = rmw_destroy_subscription(node, late_sub);
   auto _r1 [[maybe_unused]] = rmw_destroy_subscription(node, live_sub);
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// As in rmw_dds_common, a BEST_AVAILABLE subscription with no publisher yet asks
+// for BEST_EFFORT, so a BEST_EFFORT publisher that comes later still matches it.
+TEST(ResolveQos, BestAvailableSubscriptionWithoutPublishersIsBestEffort)
+{
+  rmw_qos_profile_t qos = rmw_qos_profile_default;
+  qos.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE;
+  EXPECT_EQ(
+    RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+    rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Subscription).reliability);
+  EXPECT_EQ(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+    rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Publisher).reliability);
+  EXPECT_EQ(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+    rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Service).reliability);
+}
+
+// Durations compare by their total, so {0, 2e9} is two seconds, more than {1, 0}.
+TEST(ResolveQos, BestAvailableDeadlineComparesUnnormalizedDurations)
+{
+  rmw_qos_profile_t qos = rmw_qos_profile_default;
+  qos.deadline = RMW_QOS_DEADLINE_BEST_AVAILABLE;
+  rmw_qos_profile_t one = rmw_qos_profile_default;
+  rmw_qos_profile_t two = rmw_qos_profile_default;
+  one.deadline = {1, 0};
+  two.deadline = {0, 2000000000};
+  const auto sub = rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Subscription, {one, two});
+  const auto pub = rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Publisher, {one, two});
+  EXPECT_EQ(2000000000, rmw_time_total_nsec(sub.deadline));
+  EXPECT_EQ(1000000000, rmw_time_total_nsec(pub.deadline));
 }

@@ -20,6 +20,7 @@
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
+#include "validate.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -50,7 +51,6 @@ rmw_publisher_t * rmw_create_publisher(
   const rmw_qos_profile_t * qos_profile,
   const rmw_publisher_options_t * publisher_options)
 {
-  (void)publisher_options;
   RMW_CHECK_ARGUMENT_FOR_NULL(node, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(type_support, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(topic_name, nullptr);
@@ -58,6 +58,10 @@ rmw_publisher_t * rmw_create_publisher(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return nullptr);
+  RMW_CHECK_ARGUMENT_FOR_NULL(publisher_options, nullptr);
+  if (!rmw_uds::endpoint_name_ok(topic_name, *qos_profile) || !rmw_uds::qos_known(*qos_profile)) {
+    return nullptr;
+  }
 
   auto * node_data = static_cast<rmw_uds::UdsNode *>(node->data);
   auto * ctx = node_data->context;
@@ -159,6 +163,9 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     publisher, publisher->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
@@ -560,8 +567,13 @@ rmw_ret_t rmw_publisher_wait_for_all_acked(
   const rmw_publisher_t * publisher,
   rmw_time_t wait_timeout)
 {
-  (void)publisher;
+  // A send either reaches the receiver's socket or fails, so nothing is ever
+  // left unacknowledged to wait for.
   (void)wait_timeout;
+  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    publisher, publisher->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   return RMW_RET_OK;
 }
 
