@@ -466,7 +466,12 @@ static ShmReaderCache::Mapping * map_segment(
   // copy, never the live header, which the segment's owner keeps writable.
   mapping.ring_bytes = static_cast<size_t>(header->ring_bytes);
   mapping.shm_name = std::move(name);  // kept for the liveness-probe sweep
-  return &cache.mappings.emplace(key, std::move(mapping)).first->second;
+  try {
+    return &cache.mappings.emplace(key, std::move(mapping)).first->second;
+  } catch (...) {
+    munmap(base, static_cast<size_t>(st.st_size));  // not in the cache, so nothing else would
+    throw;
+  }
 }
 
 // The record a descriptor names, mapped, bounds-checked and still carrying
@@ -985,6 +990,8 @@ bool tl_ring_pull(
   if (base == MAP_FAILED) {
     return false;
   }
+  // Unmapped on every return, and when a copy below runs out of memory.
+  struct Unmap {void * p; size_t n; ~Unmap() {munmap(p, n);}} unmap{base, map_size};
 
   // Validate the immutable header before trusting any geometry, mirroring
   // map_segment: magic, version, creator GID against the slot the name came
@@ -999,7 +1006,6 @@ bool tl_ring_pull(
     static_cast<size_t>(header->slots) <=
     (map_size - SHM_RECORD_ALIGN) / stride;
   if (!ok) {
-    munmap(base, map_size);
     return false;  // stale incarnation or malformed — skip silently
   }
   const uint32_t slots = header->slots;
@@ -1075,7 +1081,6 @@ bool tl_ring_pull(
       }
     }
   }
-  munmap(base, map_size);
 
   // Oldest-first in sequence order; keep only the newest max_records so the
   // subscriber's depth trim never fires (and never warns) on the backlog.

@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <new>
 #include <set>
 #include <string>
@@ -1635,24 +1636,31 @@ void * operator new(std::size_t size, const std::nothrow_t &) noexcept
 
 // Running out of memory anywhere in a create returns nullptr with an error set, as any
 // other failure does: no exception crosses the C API, and nothing is left behind (the
-// sanitizer job checks the heap, the count below the latched caches in /dev/shm).
-// Covers a BEST_AVAILABLE publisher (registry read, latched cache), a BEST_AVAILABLE
-// subscription (registry read, history pull from a latched publisher), a service and
-// a client.
+// sanitizer job checks the heap, the counts below the latched caches in /dev/shm and
+// the segments mapped). Covers a BEST_AVAILABLE publisher (registry read, latched cache),
+// a BEST_AVAILABLE subscription (registry read, history pull from a latched publisher,
+// a large sample included), a service and a client.
 TEST_F(QosTest, CreateReportsBadAlloc)
 {
   auto latched = make_qos(
     RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
   auto pub_opts = rmw_get_default_publisher_options();
   auto sub_opts = rmw_get_default_subscription_options();
-  auto * peer_pub = rmw_create_publisher(node, ts, "/ba_alloc", &latched, &pub_opts);
-  auto * peer_sub = rmw_create_subscription(node, ts, "/ba_alloc", &latched, &sub_opts);
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  auto * peer_pub = rmw_create_publisher(node, seq_ts, "/ba_alloc", &latched, &pub_opts);
   ASSERT_NE(nullptr, peer_pub);
-  ASSERT_NE(nullptr, peer_sub);
-  test_msgs::msg::BasicTypes msg;
-  for (int i = 0; i < 3; ++i) {
+  // Two samples held in the cache's slots, and one too large for a slot, held in a
+  // durable segment of its own.
+  test_msgs::msg::UnboundedSequences msg;
+  for (size_t size : {3, 3, 100 * 1024}) {
+    msg.uint8_values.resize(size);
     ASSERT_EQ(RMW_RET_OK, rmw_publish(peer_pub, &msg, nullptr));
   }
+  // Volatile and created after, so it maps nothing of the samples above.
+  auto live = make_qos(RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  auto * peer_sub = rmw_create_subscription(node, seq_ts, "/ba_alloc", &live, &sub_opts);
+  ASSERT_NE(nullptr, peer_sub);
   const auto qos = rmw_qos_profile_best_available;
   // Resolved here: rosidl_typesupport_cpp's lookup of a service's type support calls
   // std::terminate when it runs out of memory, which no RMW can catch.
@@ -1674,7 +1682,16 @@ TEST_F(QosTest, CreateReportsBadAlloc)
       }
       return n;
     };
+  auto mappings = [] {
+      std::ifstream maps("/proc/self/maps");
+      size_t n = 0;
+      for (std::string line; std::getline(maps, line); ) {
+        n += line.find("/ros2_uds_") != std::string::npos;
+      }
+      return n;
+    };
   const size_t tl_before = tl_segments();
+  const size_t mapped_before = mappings();
 
   // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer.
   auto sweep = [](auto create, auto destroy) {
@@ -1700,12 +1717,14 @@ TEST_F(QosTest, CreateReportsBadAlloc)
       ADD_FAILURE() << "no create succeeded";
     };
   sweep(
-    [&] {return rmw_create_publisher(node, ts, "/ba_alloc", &qos, &pub_opts);},
+    [&] {return rmw_create_publisher(node, seq_ts, "/ba_alloc", &qos, &pub_opts);},
     [&](rmw_publisher_t * p) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));});
   EXPECT_EQ(tl_before, tl_segments());
+  EXPECT_EQ(mapped_before, mappings());
   sweep(
-    [&] {return rmw_create_subscription(node, ts, "/ba_alloc", &qos, &sub_opts);},
+    [&] {return rmw_create_subscription(node, seq_ts, "/ba_alloc", &qos, &sub_opts);},
     [&](rmw_subscription_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));});
+  EXPECT_EQ(mapped_before, mappings());
   sweep(
     [&] {return rmw_create_service(node, srv_ts, "/ba_alloc_srv", &srv_qos);},
     [&](rmw_service_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, s));});
