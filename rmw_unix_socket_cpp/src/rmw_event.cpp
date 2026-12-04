@@ -50,7 +50,9 @@ bool is_matched_type(rmw_event_type_t type)
 }
 
 // What a peer on the topic is to this endpoint: matched (same type, compatible
-// QoS), or not matched for one reason. The type is checked first, as DDS does.
+// QoS), or not matched for one reason. The type is checked first, as Fast DDS
+// does (Cyclone DDS checks the QoS first), so a peer of another type never
+// counts as QoS-incompatible.
 enum class PeerClass { Matched, IncompatibleQos, IncompatibleType };
 
 bool is_qos_incompatible_type(rmw_event_type_t type)
