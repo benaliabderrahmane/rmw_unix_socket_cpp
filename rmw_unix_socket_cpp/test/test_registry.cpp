@@ -557,14 +557,13 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   const auto start = std::chrono::steady_clock::now();
   registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
   const auto waited = std::chrono::steady_clock::now() - start;
-  ASSERT_GE(registry_fd, 0);
-  // Before waitpid: the open must have returned the child's registry.
-  EXPECT_EQ(kChildMark, rmw_uds::registry_header(registry_ptr)->generation.load())
-    << "initialized instead of waiting";
-  int status = 0;
+  int status = 0;  // reaped before the ASSERT below can return
   EXPECT_EQ(child, waitpid(child, &status, 0));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
     << "3: initialized meanwhile, 4: the open never held the object";
+  ASSERT_GE(registry_fd, 0);
+  EXPECT_EQ(kChildMark, rmw_uds::registry_header(registry_ptr)->generation.load())
+    << "initialized instead of waiting";
   EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
   EXPECT_EQ(rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
 }
