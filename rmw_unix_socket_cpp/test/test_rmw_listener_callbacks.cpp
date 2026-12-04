@@ -293,7 +293,7 @@ TEST_F(ListenerCallbackTest, BatchCountMatchesWhatCanBeTaken)
 }
 
 // A ring record the publisher overwrote is dropped from the queue at drain
-// time, and the take credit it held goes with it. One 250 KiB publish laps
+// time, and the take credit it held goes with it. One 250 kB publish laps
 // four queued 64 KiB records at once, so the queue shrinks below the credits
 // already handed out; the executor spends those credits on takes that find
 // nothing. If the dropped records kept their credits, every later message would
@@ -313,13 +313,15 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
     RMW_RET_OK,
     rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter));
 
-  // 15 records of 64 KiB fill the 1 MiB ring (SHM_RING_MIN_BYTES).
+  // 15 records of 64 KiB fill the 1 MiB ring (SHM_RING_MIN_BYTES). Paced: a
+  // container's own netns keeps net.unix.max_dgram_qlen at the kernel default
+  // of 10, so a burst of 15 can overflow the socket and drop descriptors.
   test_msgs::msg::UnboundedSequences small;
   small.uint8_values.resize(64 * 1024);
-  for (int i = 0; i < 15; ++i) {
+  for (size_t i = 0; i < 15; ++i) {
     ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
+    ASSERT_TRUE(await_events(counter, i + 1));
   }
-  ASSERT_TRUE(await_events(counter, 15));
   // Wraps to the ring's start and overwrites the four oldest records, still
   // under a quarter of the ring, so the ring is not regrown.
   test_msgs::msg::UnboundedSequences large;
