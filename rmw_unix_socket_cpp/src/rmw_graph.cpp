@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -547,7 +548,13 @@ static rmw_ret_t get_info_by_service(
     return RMW_RET_INVALID_ARGUMENT;
   }
 
-  auto entries = query_all(get_context(node), entry_type, service_name);
+  std::vector<rmw_uds::RegistryQueryResult> entries;
+  try {
+    entries = query_all(get_context(node), entry_type, service_name);
+  } catch (const std::bad_alloc &) {
+    RMW_SET_ERROR_MSG("out of memory reading the registry");
+    return RMW_RET_BAD_ALLOC;
+  }
   auto ret = rmw_service_endpoint_info_array_init_with_size(info_array, entries.size(), allocator);
   if (ret != RMW_RET_OK) {return ret;}
 

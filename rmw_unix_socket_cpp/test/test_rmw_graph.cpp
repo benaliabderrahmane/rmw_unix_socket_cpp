@@ -27,6 +27,11 @@
 #include "rmw/names_and_types.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/get_service_endpoint_info.h"
+#include "rosidl_typesupport_cpp/service_type_support.hpp"
+#include "test_msgs/srv/basic_types.hpp"
+#endif
 
 TEST_F(RmwUdsNodeTest, GetNodeNames)
 {
@@ -226,3 +231,36 @@ TEST_F(RmwUdsNodeTest, CompareGidsEqual)
   EXPECT_EQ(RMW_RET_OK, rmw_compare_gids_equal(&gid1, &gid2, &result));
   EXPECT_FALSE(result);
 }
+
+#if __has_include("rmw/get_service_endpoint_info.h")
+// Services and clients report the history and depth they were created with,
+// as publishers and subscriptions do.
+TEST_F(RmwUdsNodeTest, InfoByServiceReportsHistoryAndDepth)
+{
+  auto * ts = rosidl_typesupport_cpp::get_service_type_support_handle<
+    test_msgs::srv::BasicTypes>();
+  rmw_qos_profile_t qos = rmw_qos_profile_services_default;
+  qos.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
+  qos.depth = 7;
+  auto * srv = rmw_create_service(node, ts, "/info_by_service", &qos);
+  auto * cli = rmw_create_client(node, ts, "/info_by_service", &qos);
+  ASSERT_NE(nullptr, srv);
+  ASSERT_NE(nullptr, cli);
+
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  for (bool servers : {true, false}) {
+    auto info = rmw_get_zero_initialized_service_endpoint_info_array();
+    ASSERT_EQ(
+      RMW_RET_OK, servers ?
+      rmw_get_servers_info_by_service(node, &alloc, "/info_by_service", false, &info) :
+      rmw_get_clients_info_by_service(node, &alloc, "/info_by_service", false, &info));
+    ASSERT_EQ(1u, info.size);
+    EXPECT_EQ(RMW_QOS_POLICY_HISTORY_KEEP_LAST, info.info_array[0].qos_profiles[0].history);
+    EXPECT_EQ(7u, info.info_array[0].qos_profiles[0].depth);
+    EXPECT_EQ(RMW_RET_OK, rmw_service_endpoint_info_array_fini(&info, &alloc));
+  }
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, cli));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
+}
+#endif
