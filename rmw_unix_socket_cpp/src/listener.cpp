@@ -313,12 +313,18 @@ rmw_ret_t listener_set_callback(
     const bool taking_over = !*t.callback;
     *t.callback = callback;
     *t.callback_user_data = user_data;
+    if (!callback) {
+      // Nobody will take for a cleared callback's credits.
+      std::lock_guard<std::mutex> qlock(*t.queue_mutex);
+      *t.credited = 0;
+    }
 
     if (callback && taking_over) {
       size_t backlog = 0;
       {
         std::lock_guard<std::mutex> qlock(*t.queue_mutex);
-        backlog = t.queue->size();
+        // What an earlier callback already reported is not new to this one.
+        backlog = report_fresh(t);
       }
       // Fired with queue_mutex released. A callback is user code: holding the
       // queue lock across it means a callback that calls rmw_take on its own

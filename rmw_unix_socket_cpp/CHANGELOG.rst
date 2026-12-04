@@ -46,6 +46,12 @@ Forthcoming
   deletes them with the participant. They stayed in the registry until the
   process exited, so later contexts in the same process still saw and matched
   them.
+* **KEEP_LAST services and clients keep their QoS depth** instead of 100
+  entries. KEEP_ALL keeps the 100-entry bound.
+* **New-message, request and response callbacks hear only of new entries.** They
+  were also told of entries an earlier callback had heard of, and of more entries
+  than the queue held after an overflow. A cleared callback's credits are
+  dropped. This matches Fast DDS and what rclcpp's tests expect.
 
 **Upgrade notes**
 
