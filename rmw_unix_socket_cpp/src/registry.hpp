@@ -226,7 +226,9 @@ int registry_open(
 void registry_close(int fd, void * ptr, size_t size);
 
 // Add an entry. Lock-free. Returns slot index or -1 if no slot is free (after
-// attempting to reclaim stale slots) or /dev/shm is too full to commit one.
+// attempting to reclaim stale slots) or its pages cannot be committed: a full
+// /dev/shm, or MADV_POPULATE_WRITE refused in a mapping the open did not commit
+// whole.
 int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry);
 
 // Remove an entry by index. Lock-free. No-op if index is out of range or
