@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -524,6 +525,28 @@ TEST_F(RegistryTest, OpenFinishesARegistryWhoseCreatorDied)
   EXPECT_EQ(rmw_uds::REGISTRY_MAX_ENTRIES, header->max_entries);
 }
 
+// Whether process pid has the object st describes open.
+static bool holds_open(pid_t pid, const struct stat & obj)
+{
+  const std::string dir = "/proc/" + std::to_string(pid) + "/fd";
+  DIR * d = opendir(dir.c_str());
+  if (!d) {
+    return false;
+  }
+  bool found = false;
+  while (const dirent * e = readdir(d)) {
+    struct stat st;
+    if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 &&
+      st.st_dev == obj.st_dev && st.st_ino == obj.st_ino)
+    {
+      found = true;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
 // An opener that finds another process initializing (holding the flock on a
 // version-0 object) waits for it rather than initializing the registry again.
 TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
@@ -534,17 +557,30 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   registry_fd = -1;
   int obj = create_unpublished_registry();
   ASSERT_GE(obj, 0);
+  struct stat obj_st;
+  ASSERT_EQ(0, fstat(obj, &obj_st));
+  close(obj);  // the only fd this process then has on it is the one registry_open opens
+  char name[64];
+  std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+  const pid_t parent = getpid();
   int locked[2];
   ASSERT_EQ(0, pipe(locked));
-  const auto start = std::chrono::steady_clock::now();  // before the child's sleep starts
   pid_t child = fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
     close(locked[0]);
-    if (flock(obj, LOCK_EX) != 0) {_exit(1);}
+    int fd = shm_open(name, O_RDWR, 0666);
+    if (fd < 0 || flock(fd, LOCK_EX) != 0) {_exit(1);}
     auto _w [[maybe_unused]] = write(locked[1], "x", 1);
+    // Publish only once the opener holds the object: published earlier, it
+    // would find the registry initialized and never meet the lock.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!holds_open(parent, obj_st)) {
+      if (std::chrono::steady_clock::now() >= deadline) {_exit(4);}
+      usleep(1000);
+    }
     usleep(300 * 1000);  // a slow initializer
-    void * ptr = mmap(nullptr, unpublished_size(), PROT_READ | PROT_WRITE, MAP_SHARED, obj, 0);
+    void * ptr = mmap(nullptr, unpublished_size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (ptr == MAP_FAILED) {_exit(2);}
     auto * h = rmw_uds::registry_header(ptr);
     if (h->version.load() != 0) {_exit(3);}  // the parent initialized it meanwhile
@@ -557,8 +593,8 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   char c;
   auto _r [[maybe_unused]] = read(locked[0], &c, 1);
   close(locked[0]);
-  close(obj);
 
+  const auto start = std::chrono::steady_clock::now();
   registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
   const auto waited = std::chrono::steady_clock::now() - start;
   ASSERT_GE(registry_fd, 0);
@@ -567,7 +603,8 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
     << "initialized instead of waiting";
   int status = 0;
   EXPECT_EQ(child, waitpid(child, &status, 0));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "3: initialized meanwhile";
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+    << "3: initialized meanwhile, 4: the open never held the object";
   EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
   EXPECT_EQ(rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
 }
@@ -709,28 +746,6 @@ TEST_F(RegistryTest, OpenWithoutPopulateWriteCommitsTheWholeRegistry)
     "committing";
 }
 
-// Whether process pid has the object st describes open.
-static bool holds_open(pid_t pid, const struct stat & obj)
-{
-  const std::string dir = "/proc/" + std::to_string(pid) + "/fd";
-  DIR * d = opendir(dir.c_str());
-  if (!d) {
-    return false;
-  }
-  bool found = false;
-  while (const dirent * e = readdir(d)) {
-    struct stat st;
-    if (stat((dir + "/" + e->d_name).c_str(), &st) == 0 &&
-      st.st_dev == obj.st_dev && st.st_ino == obj.st_ino)
-    {
-      found = true;
-      break;
-    }
-  }
-  closedir(d);
-  return found;
-}
-
 // Two openers waiting on the lock of the same stale (wrong-size) object: the
 // first reclaims it and creates a fresh registry; the second must join that
 // one, not unlink it and split the domain.
@@ -743,13 +758,46 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
   shm_unlink(name);
 
+  // A failed fork or ASSERT returns early: unlock the stale object, close the
+  // pipes, and kill and reap the children all the same.
+  struct Owned
+  {
+    int go[2] = {-1, -1};
+    int inode_pipe[2] = {-1, -1};
+    int stale = -1;
+    std::vector<pid_t> children;  // -1 once reaped: never kill a recycled pid
+    ~Owned()
+    {
+      if (stale >= 0) {
+        flock(stale, LOCK_UN);
+        close(stale);
+      }
+      for (int fd : {go[0], go[1], inode_pipe[0], inode_pipe[1]}) {
+        if (fd >= 0) {
+          close(fd);
+        }
+      }
+      for (pid_t pid : children) {
+        if (pid > 0) {
+          kill(pid, SIGKILL);
+          waitpid(pid, nullptr, 0);
+        }
+      }
+    }
+  } own;
+  int (&go)[2] = own.go;
+  int (&inode_pipe)[2] = own.inode_pipe;
+  int & stale = own.stale;
+  std::vector<pid_t> & children = own.children;
+  auto close_owned = [](int & fd) {
+      close(fd);
+      fd = -1;
+    };
+
   // The children fork before the stale object exists, so they can hold it
   // only through their own open, and start when go closes.
-  int go[2];
   ASSERT_EQ(0, pipe(go));
-  int inode_pipe[2];
   ASSERT_EQ(0, pipe(inode_pipe));
-  std::vector<pid_t> children;
   for (int i = 0; i < 2; ++i) {
     pid_t pid = fork();
     if (pid < 0) {
@@ -771,13 +819,13 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
     }
     children.push_back(pid);
   }
-  close(go[0]);
-  close(inode_pipe[1]);
-  int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+  close_owned(go[0]);
+  close_owned(inode_pipe[1]);
+  stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
   struct stat stale_st {};
   const bool staged = stale >= 0 && ftruncate(stale, 4096) == 0 &&
     flock(stale, LOCK_EX) == 0 && fstat(stale, &stale_st) == 0;  // openers queue behind
-  close(go[1]);  // start the children, even on failure, so none is left waiting
+  close_owned(go[1]);  // start the children, even on failure, so none is left waiting
   ASSERT_TRUE(staged);
   ASSERT_EQ(2u, children.size());
   // Release the lock only once both openers hold the stale object: an opener
@@ -792,18 +840,19 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
   }
   EXPECT_TRUE(both_hold()) << "an opener never opened the stale object";
   flock(stale, LOCK_UN);
-  close(stale);
+  close_owned(stale);
 
   std::vector<ino_t> inodes;
   ino_t ino;
   while (read(inode_pipe[0], &ino, sizeof(ino)) == static_cast<ssize_t>(sizeof(ino))) {
     inodes.push_back(ino);
   }
-  close(inode_pipe[0]);
-  for (pid_t pid : children) {
+  close_owned(inode_pipe[0]);
+  for (pid_t & pid : children) {
     int status = 0;
     EXPECT_EQ(pid, waitpid(pid, &status, 0));
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    pid = -1;
   }
   ASSERT_EQ(2u, inodes.size());
   EXPECT_EQ(inodes[0], inodes[1]) << "the openers ended up on different registries";
