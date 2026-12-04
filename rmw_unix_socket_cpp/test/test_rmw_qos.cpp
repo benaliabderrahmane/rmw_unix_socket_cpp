@@ -832,6 +832,27 @@ TEST_F(QosTest, QosCompatibilityCheck)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       transient, transient, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, compat);
+
+  // A BEST_AVAILABLE deadline or lease compares as its nearly infinite value,
+  // as in rmw_dds_common: a publisher created first, with no peer, resolves it
+  // to infinite, and a subscription asking for a finite one never matches.
+  auto durations = [&](rmw_time_t pub_t, rmw_time_t sub_t, bool lease) {
+      auto p = reliable;
+      auto s = reliable;
+      (lease ? p.liveliness_lease_duration : p.deadline) = pub_t;
+      (lease ? s.liveliness_lease_duration : s.deadline) = sub_t;
+      EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(p, s, &compat, nullptr, 0));
+      return compat;
+    };
+  const rmw_time_t best = RMW_QOS_DEADLINE_BEST_AVAILABLE;
+  const rmw_time_t second{1, 0};
+  const rmw_time_t none{0, 0};
+  for (bool lease : {false, true}) {
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, durations(best, second, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, durations(none, best, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, durations(second, best, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, durations(best, best, lease)) << lease;
+  }
 }
 
 // --- Multiple subscribers ---

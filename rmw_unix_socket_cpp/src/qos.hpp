@@ -149,11 +149,10 @@ inline rmw_qos_compatibility_type_t qos_compatibility(
       result = RMW_QOS_COMPATIBILITY_ERROR;
       note(why);
     };
-  const rmw_time_t best = RMW_QOS_DEADLINE_BEST_AVAILABLE;
   // A subscription accepts a publisher whose period is no longer than its own.
+  // BEST_AVAILABLE compares as the nearly infinite value it is, as in rmw_dds_common.
   auto shorter = [&](rmw_time_t s, rmw_time_t p) {
       const rmw_time_t infinite = RMW_DURATION_INFINITE;
-      if (rmw_time_equal(s, best) || rmw_time_equal(p, best)) {return false;}
       if (s.sec == 0 && s.nsec == 0) {s = infinite;}
       if (p.sec == 0 && p.nsec == 0) {p = infinite;}
       return qos_time_less(s, p);
