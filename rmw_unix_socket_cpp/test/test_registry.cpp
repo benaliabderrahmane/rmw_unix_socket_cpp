@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -717,13 +718,46 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
   shm_unlink(name);
 
+  // A failed fork or ASSERT returns early: unlock the stale object, close the
+  // pipes, and kill and reap the children all the same.
+  struct Owned
+  {
+    int go[2] = {-1, -1};
+    int inode_pipe[2] = {-1, -1};
+    int stale = -1;
+    std::vector<pid_t> children;  // -1 once reaped: never kill a recycled pid
+    ~Owned()
+    {
+      if (stale >= 0) {
+        flock(stale, LOCK_UN);
+        close(stale);
+      }
+      for (int fd : {go[0], go[1], inode_pipe[0], inode_pipe[1]}) {
+        if (fd >= 0) {
+          close(fd);
+        }
+      }
+      for (pid_t pid : children) {
+        if (pid > 0) {
+          kill(pid, SIGKILL);
+          waitpid(pid, nullptr, 0);
+        }
+      }
+    }
+  } own;
+  int (&go)[2] = own.go;
+  int (&inode_pipe)[2] = own.inode_pipe;
+  int & stale = own.stale;
+  std::vector<pid_t> & children = own.children;
+  auto close_owned = [](int & fd) {
+      close(fd);
+      fd = -1;
+    };
+
   // The children fork before the stale object exists, so they can hold it
   // only through their own open, and start when go closes.
-  int go[2];
   ASSERT_EQ(0, pipe(go));
-  int inode_pipe[2];
   ASSERT_EQ(0, pipe(inode_pipe));
-  std::vector<pid_t> children;
   for (int i = 0; i < 2; ++i) {
     pid_t pid = fork();
     if (pid < 0) {
@@ -745,13 +779,13 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
     }
     children.push_back(pid);
   }
-  close(go[0]);
-  close(inode_pipe[1]);
-  int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+  close_owned(go[0]);
+  close_owned(inode_pipe[1]);
+  stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
   struct stat stale_st {};
   const bool staged = stale >= 0 && ftruncate(stale, 4096) == 0 &&
     flock(stale, LOCK_EX) == 0 && fstat(stale, &stale_st) == 0;  // openers queue behind
-  close(go[1]);  // start the children, even on failure, so none is left waiting
+  close_owned(go[1]);  // start the children, even on failure, so none is left waiting
   ASSERT_TRUE(staged);
   ASSERT_EQ(2u, children.size());
   // Release the lock only once both openers hold the stale object: an opener
@@ -766,18 +800,19 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
   }
   EXPECT_TRUE(both_hold()) << "an opener never opened the stale object";
   flock(stale, LOCK_UN);
-  close(stale);
+  close_owned(stale);
 
   std::vector<ino_t> inodes;
   ino_t ino;
   while (read(inode_pipe[0], &ino, sizeof(ino)) == static_cast<ssize_t>(sizeof(ino))) {
     inodes.push_back(ino);
   }
-  close(inode_pipe[0]);
-  for (pid_t pid : children) {
+  close_owned(inode_pipe[0]);
+  for (pid_t & pid : children) {
     int status = 0;
     EXPECT_EQ(pid, waitpid(pid, &status, 0));
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    pid = -1;
   }
   ASSERT_EQ(2u, inodes.size());
   EXPECT_EQ(inodes[0], inodes[1]) << "the openers ended up on different registries";
