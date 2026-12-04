@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <new>
 
 #include "rcutils/strdup.h"
 #include "rmw/allocators.h"
@@ -71,19 +72,22 @@ rmw_publisher_t * rmw_create_publisher(
     return nullptr;
   }
 
-  auto * pub_data = new (std::nothrow) rmw_uds::UdsPublisher();
-  if (!pub_data) {
+  // Out of memory in here (the BEST_AVAILABLE registry read included) fails the create.
+  rmw_uds::UdsPublisher * pub_data = nullptr;
+  try {
+    pub_data = new rmw_uds::UdsPublisher();
+    pub_data->gid.generate(ctx->context_id);
+    pub_data->topic_name = topic_name;
+    pub_data->type_name = rmw_uds::make_ros_type_name(
+      callbacks->message_namespace_, callbacks->message_name_);
+    pub_data->qos = rmw_uds::resolve_qos(
+      *qos_profile, rmw_uds::QosSide::Publisher,
+      rmw_uds::peer_qos(ctx->registry_ptr, *qos_profile, rmw_uds::ENTRY_SUBSCRIPTION, topic_name));
+  } catch (const std::bad_alloc &) {
+    delete pub_data;
     RMW_SET_ERROR_MSG("failed to allocate publisher data");
     return nullptr;
   }
-
-  pub_data->gid.generate(ctx->context_id);
-  pub_data->topic_name = topic_name;
-  pub_data->type_name = rmw_uds::make_ros_type_name(
-    callbacks->message_namespace_, callbacks->message_name_);
-  pub_data->qos = rmw_uds::resolve_qos(
-    *qos_profile, rmw_uds::QosSide::Publisher,
-    rmw_uds::peer_qos(ctx->registry_ptr, *qos_profile, rmw_uds::ENTRY_SUBSCRIPTION, topic_name));
   pub_data->type_support = type_support;
   pub_data->callbacks = callbacks;
   pub_data->context = ctx;

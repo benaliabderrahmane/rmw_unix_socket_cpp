@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -32,6 +33,7 @@
 #include "test_msgs/msg/unbounded_sequences.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
+#include "rmw/error_handling.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
@@ -1602,4 +1604,115 @@ TEST(ResolveQos, BestAvailableDeadlineComparesUnnormalizedDurations)
   const auto pub = rmw_uds::resolve_qos(qos, rmw_uds::QosSide::Publisher, {one, two});
   EXPECT_EQ(2000000000, rmw_time_total_nsec(sub.deadline));
   EXPECT_EQ(1000000000, rmw_time_total_nsec(pub.deadline));
+}
+
+// Replaces the allocation functions so a test can fail the Nth operator new of its own
+// thread. All of them use malloc and free, so a sanitizer sees matching pairs.
+static thread_local int fail_allocation_at = 0;  // 0: off
+
+void * operator new(std::size_t size)
+{
+  if (fail_allocation_at > 0 && --fail_allocation_at == 0) {
+    throw std::bad_alloc();
+  }
+  if (void * p = std::malloc(size ? size : 1)) {
+    return p;
+  }
+  throw std::bad_alloc();
+}
+void * operator new(std::size_t size, const std::nothrow_t &) noexcept
+{
+  try {
+    return operator new(size);
+  } catch (const std::bad_alloc &) {
+    return nullptr;
+  }
+}
+// Not inlined, or GCC sees free() on a pointer from operator new (-Wmismatched-new-delete).
+[[gnu::noinline]] void operator delete(void * p) noexcept {std::free(p);}
+[[gnu::noinline]] void operator delete(void * p, std::size_t) noexcept {std::free(p);}
+[[gnu::noinline]] void operator delete(void * p, const std::nothrow_t &) noexcept {std::free(p);}
+
+// Running out of memory anywhere in a create returns nullptr with an error set, as any
+// other failure does: no exception crosses the C API, and nothing is left behind (the
+// sanitizer job checks the heap, the count below the latched caches in /dev/shm).
+// Covers a BEST_AVAILABLE publisher (registry read, latched cache), a BEST_AVAILABLE
+// subscription (registry read, history pull from a latched publisher), a service and
+// a client.
+TEST_F(QosTest, CreateReportsBadAlloc)
+{
+  auto latched = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * peer_pub = rmw_create_publisher(node, ts, "/ba_alloc", &latched, &pub_opts);
+  auto * peer_sub = rmw_create_subscription(node, ts, "/ba_alloc", &latched, &sub_opts);
+  ASSERT_NE(nullptr, peer_pub);
+  ASSERT_NE(nullptr, peer_sub);
+  test_msgs::msg::BasicTypes msg;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(peer_pub, &msg, nullptr));
+  }
+  const auto qos = rmw_qos_profile_best_available;
+  // Resolved here: rosidl_typesupport_cpp's lookup of a service's type support calls
+  // std::terminate when it runs out of memory, which no RMW can catch.
+  const auto srv_ts = get_service_typesupport_handle(
+    rosidl_typesupport_cpp::get_service_type_support_handle<test_msgs::srv::BasicTypes>(),
+    "rosidl_typesupport_fastrtps_cpp");
+  ASSERT_NE(nullptr, srv_ts);
+  const auto srv_qos = rmw_qos_profile_services_default;
+
+  const std::string tl_prefix = "ros2_uds_tl_" +
+    std::to_string(node->context->actual_domain_id) + "_" + std::to_string(getpid()) + "_";
+  auto tl_segments = [&tl_prefix] {
+      size_t n = 0;
+      if (DIR * dir = opendir("/dev/shm")) {
+        while (auto * e = readdir(dir)) {
+          n += std::strncmp(e->d_name, tl_prefix.c_str(), tl_prefix.size()) == 0;
+        }
+        closedir(dir);
+      }
+      return n;
+    };
+  const size_t tl_before = tl_segments();
+
+  // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer.
+  auto sweep = [](auto create, auto destroy) {
+      for (int n = 1; n < 1000; ++n) {
+        decltype(create()) endpoint = nullptr;
+        fail_allocation_at = n;
+        try {
+          endpoint = create();
+        } catch (const std::bad_alloc &) {
+          ADD_FAILURE() << "allocation " << n << " threw out of the create";
+          continue;
+        }
+        const bool failed_one = fail_allocation_at == 0;
+        fail_allocation_at = 0;
+        if (endpoint) {
+          destroy(endpoint);
+          if (!failed_one) {return;}
+        } else {
+          EXPECT_TRUE(rmw_error_is_set()) << "allocation " << n;
+          rmw_reset_error();
+        }
+      }
+      ADD_FAILURE() << "no create succeeded";
+    };
+  sweep(
+    [&] {return rmw_create_publisher(node, ts, "/ba_alloc", &qos, &pub_opts);},
+    [&](rmw_publisher_t * p) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));});
+  EXPECT_EQ(tl_before, tl_segments());
+  sweep(
+    [&] {return rmw_create_subscription(node, ts, "/ba_alloc", &qos, &sub_opts);},
+    [&](rmw_subscription_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));});
+  sweep(
+    [&] {return rmw_create_service(node, srv_ts, "/ba_alloc_srv", &srv_qos);},
+    [&](rmw_service_t * s) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, s));});
+  sweep(
+    [&] {return rmw_create_client(node, srv_ts, "/ba_alloc_srv", &srv_qos);},
+    [&](rmw_client_t * c) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, c));});
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, peer_sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, peer_pub));
 }

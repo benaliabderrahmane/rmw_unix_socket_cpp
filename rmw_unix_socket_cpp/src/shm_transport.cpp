@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -795,6 +796,18 @@ bool tl_ring_create(
   std::snprintf(name, sizeof(name), "/ros2_uds_tl_%zu_%d_%u_%x",
     domain_id, pid, owner_counter, time_component);
 
+  // Allocated before the segment exists, so running out of memory has nothing to undo.
+  std::string shm_name;
+  std::vector<std::unique_ptr<DurableShmSegment>> durable_segs;
+  try {
+    shm_name = name;
+    durable_segs.resize(slots);
+  } catch (const std::bad_alloc &) {
+    RMW_UDS_LOG_WARN_THROTTLE(
+      5000, "out of memory for '%s' — latched replay disabled for this publisher", name);
+    return false;
+  }
+
   int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0644);
   if (fd < 0 && errno == EEXIST) {
     shm_unlink(name);
@@ -855,9 +868,8 @@ bool tl_ring_create(
   ring.slots = static_cast<uint32_t>(slots);
   ring.slot_bytes = static_cast<uint32_t>(stride);
   ring.next_index = 1;
-  ring.shm_name = name;
-  ring.durable_segs.clear();
-  ring.durable_segs.resize(slots);
+  ring.shm_name = std::move(shm_name);
+  ring.durable_segs = std::move(durable_segs);
   return true;
 }
 
