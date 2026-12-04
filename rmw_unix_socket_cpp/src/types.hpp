@@ -219,8 +219,9 @@ struct ArmedEntry
 // QoS status events (rmw_event.cpp; DESIGN.md, "QoS status events"). Each
 // state is guarded by its endpoint's event_mutex. *_change is what accumulated
 // since the last rmw_take_event, and `unread` counts the status changes
-// recorded since then: it makes a waited-on event ready, and an event callback
-// fires when it goes from 0 to 1 - one take credit per untaken batch.
+// recorded since then: it makes a waited-on event ready, and a message_lost
+// callback fires when it goes from 0 to 1 - one take credit per untaken batch.
+// A graph-driven event's callback is told of every change (see recompute).
 struct UdsEventCallback
 {
   rmw_event_callback_t callback = nullptr;

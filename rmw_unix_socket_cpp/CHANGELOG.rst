@@ -26,8 +26,9 @@ Forthcoming
   same type with a compatible QoS profile exchange data, count as matched or get
   latched history: a best-effort publisher and a reliable subscription no longer
   exchange data. ``rmw_qos_profile_check_compatible`` follows rmw_dds_common.
-* **Graph event callbacks fire on every match and unmatch**, as the DDS RMWs do,
-  instead of once per untaken batch. One take still collects every change.
+* **Graph event callbacks are told of every match and unmatch**, as the DDS RMWs
+  do, instead of once per untaken batch: a callback hears the number of changes
+  one registry read found. One take still collects every change.
 
 **Fixed**
 
