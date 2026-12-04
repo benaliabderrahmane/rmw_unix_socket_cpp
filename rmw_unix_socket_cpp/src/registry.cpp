@@ -425,17 +425,36 @@ int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry)
   return try_add_once(header, entry);
 }
 
-// Best-effort tear-down of a slot we already claimed (state RESERVED). Zero out
-// the payload so the next reuse starts from a clean state, handing the path back
-// for the caller to unlink once the slot is released. Wrapped in a seqlock so any
-// reader still in the middle of a snapshot retries. The caller stores EMPTY only
-// afterwards: freeing the slot first would let a concurrent add claim it and have
-// its fresh entry wiped here.
+// Claim a published slot for removal: CAS its seq from `seq`, the even value the
+// caller read the entry at, to odd. The ownership check and the claim are one
+// step. A claim by state alone was not: a slot removed and re-added with the
+// same type since the read shows the same state, but a later seq, since every
+// remove claims here and every add bumps seq in write_slot_payload. The winner
+// parks the slot RESERVED, so a reader between the teardown's last seq bump and
+// the EMPTY store skips the zeroed payload instead of seeing a nameless entry,
+// and runs teardown_slot.
+static bool claim_slot(RegistryEntrySlot * slot, uint32_t seq)
+{
+  if ((seq & 1u) != 0 ||
+    !slot->seq.compare_exchange_strong(
+      seq, seq + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+  {
+    return false;
+  }
+  slot->state.store(static_cast<uint8_t>(ENTRY_RESERVED), std::memory_order_relaxed);
+  return true;
+}
+
+// Best-effort tear-down of a slot we already claimed with claim_slot (seq odd,
+// state RESERVED). Zero out the payload so the next reuse starts from a clean
+// state, handing the path back for the caller to unlink once the slot is
+// released. The odd seq makes any reader still in the middle of a snapshot
+// retry. The caller stores EMPTY only afterwards: freeing the slot first would
+// let a concurrent add claim it and have its fresh entry wiped here.
 static void teardown_slot(
   RegistryEntrySlot * slot,
   char (& path_copy)[sizeof(RegistryEntrySlot::socket_path)])
 {
-  slot->seq.fetch_add(1, std::memory_order_acq_rel);
   std::atomic_thread_fence(std::memory_order_release);  // as in write_slot_payload
 
   // Plain read: this thread owns the slot (RESERVED), so no writer can race it.
@@ -469,16 +488,15 @@ void registry_remove(RegistryHeader * header, int32_t index)
   }
   auto * slot = &registry_slots(header)[index];
 
-  uint8_t st = slot->state.load(std::memory_order_acquire);
+  const uint32_t seq = slot->seq.load(std::memory_order_acquire);
+  const uint8_t st = slot->state.load(std::memory_order_acquire);
   if (st == ENTRY_EMPTY || st == ENTRY_RESERVED) {
     return;  // already free, or another thread is mid-add/mid-teardown
   }
-  // CAS state -> RESERVED. Winner owns the teardown; the slot stays unclaimable
-  // until the payload is zeroed.
-  if (!slot->state.compare_exchange_strong(
-      st, static_cast<uint8_t>(ENTRY_RESERVED),
-      std::memory_order_acq_rel, std::memory_order_relaxed))
-  {
+  // Winner owns the teardown; the slot stays unclaimable until the payload is
+  // zeroed. Claiming by seq, as the stale sweep does, keeps one claim protocol:
+  // a claim by state here could win a slot whose seq a sweep is about to CAS.
+  if (!claim_slot(slot, seq)) {
     return;  // someone else removed it
   }
   char path[sizeof(RegistryEntrySlot::socket_path)];
@@ -641,22 +659,12 @@ void registry_cleanup_stale(RegistryHeader * header)
       continue;
     }
     // ABA guard: a remove + live re-add of the same type leaves the state
-    // value unchanged but advances seq. Confirm the slot has not been touched
-    // since the snapshot, otherwise we would tear down a live entry. The
-    // acquire load is ordered before the acq_rel CAS by the control dependency.
-    if (slots[i].seq.load(std::memory_order_acquire) != snap_seq) {
-      continue;  // slot was rewritten since snapshot — not the entry we vetted
+    // value unchanged but advances seq. Claiming by the snapshot's seq, not by
+    // its state, fails on such a slot instead of tearing down the live entry.
+    if (!claim_slot(&slots[i], snap_seq)) {
+      continue;  // raced with another remover, or the slot was rewritten
     }
-    // Try to claim the slot for removal. The CAS-expected value is the state
-    // we observed in the snapshot. RESERVED (not EMPTY) keeps adders out until
-    // teardown_slot has zeroed it; see teardown_slot.
-    uint8_t expected = snap.state.load(std::memory_order_relaxed);
-    if (!slots[i].state.compare_exchange_strong(
-        expected, static_cast<uint8_t>(ENTRY_RESERVED),
-        std::memory_order_acq_rel, std::memory_order_relaxed))
-    {
-      continue;  // raced with another remover / writer
-    }
+    const uint8_t expected = snap.state.load(std::memory_order_relaxed);
 
     char path[sizeof(RegistryEntrySlot::socket_path)];
     teardown_slot(&slots[i], path);

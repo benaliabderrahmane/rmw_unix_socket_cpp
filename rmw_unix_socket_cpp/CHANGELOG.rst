@@ -5,6 +5,14 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Added**
+
+* **The clients and servers of a service** (#87).
+  ``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``
+  answer from the registry on Lyrical and later, instead of the
+  ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
+  is one socket rather than a DDS reader/writer pair.
+
 **Changed**
 
 * **Init and shutdown follow the rmw contract.** ``rmw_init``
@@ -16,6 +24,16 @@ Forthcoming
 
 **Fixed**
 
+* **A stale-slot sweep no longer wipes a live endpoint.** Two sweeps of one
+  dead entry could interleave so that one reaped the slot, a live process
+  re-added an endpoint of the same type there, and the other, having checked
+  the slot's ``seq`` and then claimed it by its type, tore down the live entry
+  and unlinked its socket, leaving that endpoint silently deaf. Every remover
+  now claims a slot by a compare-and-swap of its ``seq``. **Upgrade note:** the
+  registry layout version is unchanged, but 0.6.0 and earlier claim by a
+  compare-and-swap of the slot's type, and a process claiming one way can
+  own a slot a process claiming the other way owns too. Upgrade every process
+  using a domain together.
 * **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
   ``rmw_send_response`` take a ``const void *`` response, so our ``void *``
   definition no longer matched the header and the Rolling build farm failed
