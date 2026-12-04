@@ -27,9 +27,10 @@ namespace rmw_uds
 
 enum class QosSide { Publisher, Subscription, Service };
 
+// By total nanoseconds (saturating), since nsec may exceed a second: {0, 2e9} is two seconds.
 inline bool qos_time_less(const rmw_time_t & a, const rmw_time_t & b)
 {
-  return a.sec < b.sec || (a.sec == b.sec && a.nsec < b.nsec);
+  return rmw_time_total_nsec(a) < rmw_time_total_nsec(b);
 }
 
 inline bool qos_has_best_available(const rmw_qos_profile_t & qos)
@@ -79,7 +80,7 @@ inline rmw_qos_profile_t resolve_qos(
   if (r.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT) {
     r.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
   } else if (r.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE) {
-    r.reliability = sub_with_peers && !all_reliable ?
+    r.reliability = side == QosSide::Subscription && !(sub_with_peers && all_reliable) ?
       RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT : RMW_QOS_POLICY_RELIABILITY_RELIABLE;
   }
   if (r.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT) {

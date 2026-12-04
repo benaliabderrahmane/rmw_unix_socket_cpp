@@ -666,7 +666,7 @@ Every create call (publisher, subscription, service, client) passes the requeste
 - `history` SYSTEM_DEFAULT becomes KEEP_LAST, and a `depth` of 0 becomes 10.
 - `reliability` SYSTEM_DEFAULT becomes RELIABLE, `durability` SYSTEM_DEFAULT becomes VOLATILE, and `liveliness` SYSTEM_DEFAULT or UNKNOWN becomes AUTOMATIC.
 - An unspecified deadline, lifespan or lease duration becomes infinite.
-- BEST_AVAILABLE follows rmw_dds_common. A publisher offers the most: RELIABLE, TRANSIENT_LOCAL, the shortest deadline and lease of the existing subscriptions, and MANUAL_BY_TOPIC liveliness if any of them asks for it. A subscription asks no more than every existing publisher offers: RELIABLE or TRANSIENT_LOCAL only if all of them are, the longest deadline and lease. A service or client becomes RELIABLE and VOLATILE.
+- BEST_AVAILABLE follows rmw_dds_common. A publisher offers the most: RELIABLE, TRANSIENT_LOCAL, the shortest deadline and lease of the existing subscriptions, and MANUAL_BY_TOPIC liveliness if any of them asks for it. A subscription asks no more than every existing publisher offers: RELIABLE or TRANSIENT_LOCAL only if there is a publisher and all of them are, the longest deadline and lease. A service or client becomes RELIABLE and VOLATILE.
 
 
 The resolved profile is stored on the endpoint and copied into its registry slot, so other processes can read each endpoint's QoS during discovery. `rmw_publisher_get_actual_qos` and `rmw_subscription_get_actual_qos` return this resolved profile.
