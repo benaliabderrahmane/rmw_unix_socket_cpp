@@ -7,8 +7,9 @@ Forthcoming
 
 **Added**
 
-* **``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``**
-  (#87) answer from the registry on Lyrical and later, instead of the
+* **The clients and servers of a service** (#87).
+  ``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``
+  answer from the registry on Lyrical and later, instead of the
   ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
   is one socket rather than a DDS reader/writer pair.
 
