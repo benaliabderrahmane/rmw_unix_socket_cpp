@@ -106,6 +106,7 @@ Tests the complete publish/subscribe data path.
 |------|-------------------|----------------|
 | `CreateDestroyPublisher` | Publisher has correct topic, identifier, `can_loan_messages=false` | Publisher metadata used by graph introspection and QoS negotiation. |
 | `CreateDestroySubscription` | Subscription has correct topic, identifier | Subscription creates a bound socket and registry entry. Failure here = no messages received. |
+| `ATypeNameLongerThanARegistrySlotIsRefused` | A 255-character type name creates and matches; 256 is refused for a publisher and a subscription | Peers match by the registry's 256-byte type name: one cut there never matched its own type. |
 | `PublishAndTake` | Publish BasicTypes → take → verify all fields match | The fundamental data path: serialize → sendmsg → recvmsg → deserialize. If this fails, nothing works. |
 | `TakeWithInfo` | Take with message_info, verify timestamps and sequence numbers | Message metadata (source_timestamp, reception_sequence_number, publisher_gid) is used by QoS monitoring, rosbag2, and application logic. |
 | `TakeEmptyReturnsFalse` | Take on empty subscription sets `taken=false` | Executor relies on this to know when to stop taking. A wrong return would cause infinite loops. |

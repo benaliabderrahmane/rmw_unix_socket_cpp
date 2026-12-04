@@ -314,7 +314,7 @@ A slot is the `RegistryEntrySlot` struct mapped into shared memory (`registry.hp
 - `gid[16]` — the RMW GID, the 16-byte unique identity of this endpoint.
 - `node_name[256]` and `node_namespace[256]` — which node owns this endpoint, used to answer graph queries.
 - `topic_name[256]` — the topic for publishers and subscriptions, or the service name for services and clients.
-- `type_name[256]` — the ROS type string in `pkg/msg/Name` form, used to match endpoints by type.
+- `type_name[256]` — the ROS type string in `pkg/msg/Name` form, used to match endpoints by type. A publisher or subscription whose type name does not fit (more than 255 characters) is refused at creation: stored cut, it would never match its own type.
 - `socket_path[108]` — the filesystem path of this endpoint's bound `AF_UNIX` socket. The 108-byte size matches the kernel's `sockaddr_un.sun_path` limit, so the path can be copied straight into a socket address without a length check.
 - The resolved QoS profile: `qos_reliability`, `qos_durability`, `qos_history`, `qos_liveliness` and `qos_depth` as compact integers, and `qos_deadline`, `qos_lifespan` and `qos_lease_duration` as 16-byte durations, plus the type hash (`type_hash_version`, `type_hash[32]`), so graph queries report every endpoint's full profile and type hash.
 

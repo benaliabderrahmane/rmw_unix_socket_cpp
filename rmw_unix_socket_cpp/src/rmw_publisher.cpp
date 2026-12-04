@@ -82,6 +82,12 @@ rmw_publisher_t * rmw_create_publisher(
   pub_data->topic_name = topic_name;
   pub_data->type_name = rmw_uds::make_ros_type_name(
     callbacks->message_namespace_, callbacks->message_name_);
+  // Peers match by the type name in a registry slot: one cut there would never match its own type.
+  if (pub_data->type_name.size() >= sizeof(rmw_uds::RegistryEntry::type_name)) {
+    delete pub_data;
+    RMW_SET_ERROR_MSG("type name longer than a registry slot holds");
+    return nullptr;
+  }
   pub_data->qos = rmw_uds::resolve_qos(
     *qos_profile, rmw_uds::QosSide::Publisher,
     rmw_uds::peer_qos(ctx->registry_ptr, *qos_profile, rmw_uds::ENTRY_SUBSCRIPTION, topic_name));

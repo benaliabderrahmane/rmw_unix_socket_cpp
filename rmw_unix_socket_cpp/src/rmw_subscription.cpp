@@ -131,6 +131,12 @@ rmw_subscription_t * rmw_create_subscription(
   sub_data->topic_name = topic_name;
   sub_data->type_name = rmw_uds::make_ros_type_name(
     callbacks->message_namespace_, callbacks->message_name_);
+  // Peers match by the type name in a registry slot: one cut there would never match its own type.
+  if (sub_data->type_name.size() >= sizeof(rmw_uds::RegistryEntry::type_name)) {
+    delete sub_data;
+    RMW_SET_ERROR_MSG("type name longer than a registry slot holds");
+    return nullptr;
+  }
   sub_data->qos = rmw_uds::resolve_qos(
     *qos_policies, rmw_uds::QosSide::Subscription,
     rmw_uds::peer_qos(ctx->registry_ptr, *qos_policies, rmw_uds::ENTRY_PUBLISHER, topic_name));
