@@ -191,15 +191,9 @@ static void initialize_header(RegistryHeader * header)
 {
   // A new shm object is already zero-filled (generation and high_water_slot
   // included); zeroing it again would commit the whole registry in tmpfs
-  // instead of only the pages in use.
+  // instead of only the pages in use. Writing only constants keeps this safe
+  // to repeat when a creator died before publishing the version.
   header->max_entries = REGISTRY_MAX_ENTRIES;
-
-  pthread_mutexattr_t attr;
-  pthread_mutexattr_init(&attr);
-  pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
-  pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
-  pthread_mutex_init(&header->init_mutex, &attr);
-  pthread_mutexattr_destroy(&attr);
 
   // Publish version LAST with release ordering: openers use the registry only
   // once they see REGISTRY_VERSION.

@@ -246,7 +246,7 @@ The shm object is **not** unlinked on a clean context shutdown. `rmw_context_fin
 
 Because multiple processes may start at the same instant, the creation and initialization handshake is what makes concurrent startup safe; it is described in full under Creation and the init handshake below.
 
-The header itself is small: the layout `version`, the `max_entries` count, a 64-bit `generation` counter that is bumped on every add, remove, and reclaim, a single robust `pthread_mutex_t`, the `high_water_slot` bound on used slots, and the 4 KiB `doorbell_bits` bitmap (one bit per slot). That mutex is initialized but never locked; a `flock` on the file serializes the one-time creation. None of the hot paths (add, remove, query, cleanup) ever take it; they are lock-free and rely on per-slot atomics instead, which is why concurrent discovery activity from many processes does not serialize on a shared lock.
+The header itself is small: the layout `version`, the `max_entries` count, a 64-bit `generation` counter that is bumped on every add, remove, and reclaim, a reserved `pthread_mutex_t`, the `high_water_slot` bound on used slots, and the 4 KiB `doorbell_bits` bitmap (one bit per slot). Nothing initializes or locks that mutex; a `flock` on the file serializes the one-time creation. None of the hot paths (add, remove, query, cleanup) take a lock; they are lock-free and rely on per-slot atomics instead, which is why concurrent discovery activity from many processes does not serialize on a shared lock.
 
 ### Registry layout
 
@@ -262,7 +262,7 @@ The registry is one POSIX shared-memory object per ROS domain, mapped `MAP_SHARE
   │   version    = 5          (layout tag + init handshake)        │
   │   max_entries = 32768                                          │
   │   generation  = N         (bumped on every add/remove/reclaim) │
-  │   init_mutex              (initialized, never locked)          │
+  │   init_mutex              (reserved, never used)               │
   │   high_water_slot         (bound on used slot indices)         │
   │   doorbell_bits[512]      (4 KiB, 1 bit per slot = doorbell)   │
   ├──────────────────────────────────────────────────────────────┤
@@ -292,7 +292,7 @@ The registry is one POSIX shared-memory object per ROS domain, mapped `MAP_SHARE
   └──────────────────────────────────────────────────────────────┘
 ```
 
-The header is `RegistryHeader`. It holds an atomic `version` tag (currently `5`), the slot count `max_entries`, an atomic `generation` counter bumped on every add, remove, and reclaim, a single `init_mutex`, the `high_water_slot` bound on used slot indices, and `doorbell_bits`, a 4 KiB bitmap with one bit per slot that marks the slots holding a doorbell (see The doorbell under Wait set). The first three are integers at fixed offsets (0, 4, 8) guarded by `static_assert`. The `init_mutex` follows at offset 16. Its total size is deliberately not pinned by a `static_assert`, because `sizeof(pthread_mutex_t)` varies by C library and CPU architecture (56 bytes on glibc/x86_64). That mutex is initialized when the shm object is created and never locked: a `flock` on the file serializes creation. None of the hot paths (add, remove, query, cleanup) ever touch it.
+The header is `RegistryHeader`. It holds an atomic `version` tag (currently `5`), the slot count `max_entries`, an atomic `generation` counter bumped on every add, remove, and reclaim, a single `init_mutex`, the `high_water_slot` bound on used slot indices, and `doorbell_bits`, a 4 KiB bitmap with one bit per slot that marks the slots holding a doorbell (see The doorbell under Wait set). The first three are integers at fixed offsets (0, 4, 8) guarded by `static_assert`. The `init_mutex` follows at offset 16. Its total size is deliberately not pinned by a `static_assert`, because `sizeof(pthread_mutex_t)` varies by C library and CPU architecture (56 bytes on glibc/x86_64). Nothing initializes or locks that mutex: a `flock` on the file serializes creation (see The reserved init_mutex). None of the hot paths (add, remove, query, cleanup) ever touch it.
 
 After the header comes the slot array. There are `REGISTRY_MAX_ENTRIES = 32768` slots, each a `RegistryEntrySlot` of exactly `1168` bytes (pinned by `static_assert`, so a layout change forces a `REGISTRY_VERSION` bump). That is roughly 38 MB of slot array. The array starts at `sizeof(RegistryHeader)` bytes past the base pointer, so a slot index maps directly to an address with no indirection. A slot carries the entity type, owning PID, GID, node name and namespace, topic or service name, type string, the Unix socket path used to reach the endpoint, and the QoS fields. Each slot also begins with a per-slot seqlock (`seq`) and an atomic `state`, which is what lets the array be scanned without a lock.
 
@@ -334,7 +334,7 @@ An opener that finds the object at full size with the current version maps it an
 
 The wait is bounded. Initialization takes microseconds, so an opener that cannot get the lock within 2 s gives up and `rmw_init` fails with an error naming the file, rather than letting a stuck or hostile holder hang every process that starts in the domain. Where locking is refused outright (an AppArmor profile without the lock permission, a kernel without file locking), the opener logs a warning and continues unlocked, as builds before the lock did, except that it never reclaims a stale object by name: without the lock that could delete the fresh registry another opener just created, so it fails and names the file instead.
 
-Every opener commits the header's pages right after mapping it (see A full /dev/shm fails cleanly). The creator then initializes the header in a fixed order. It writes `max_entries` and constructs the process-shared robust `init_mutex`; everything else, `generation` and `high_water_slot` included, is already zero in a new object. The version field is written last:
+Every opener commits the header's pages right after mapping it (see A full /dev/shm fails cleanly). The creator then initializes the header in a fixed order. It writes `max_entries`; everything else, `generation`, `high_water_slot` and the unused `init_mutex` included, is already zero in a new object. Writing only constants makes this safe to repeat: an opener that finishes the work of a creator that died before publishing the version writes the same values again. The version field is written last:
 
 ```
 header->version.store(REGISTRY_VERSION, std::memory_order_release);
@@ -344,7 +344,7 @@ header->version.store(REGISTRY_VERSION, std::memory_order_release);
 
 The version is published last, with release ordering, so it doubles as a one-time "initialization complete" flag. Every opener reads it with acquire ordering before using the registry: 0 means nobody has initialized it yet, and `REGISTRY_VERSION` means it is ready.
 
-The release/acquire pair is what makes this safe. Because the opener reads `REGISTRY_VERSION` with acquire ordering, every write the creator performed before the release store (`max_entries`, the mutex construction) is guaranteed visible to it. So seeing the right version is not just a flag check, it certifies that the entire header is constructed.
+The release/acquire pair is what makes this safe. Because the opener reads `REGISTRY_VERSION` with acquire ordering, every write the creator performed before the release store (`max_entries`) is guaranteed visible to it. So seeing the right version is not just a flag check, it certifies that the entire header is constructed.
 
 This is why `version` sits at offset 0 of the header and why bumping `REGISTRY_VERSION` is the required action whenever the layout changes: it is both the layout tag and the synchronization point.
 
@@ -473,7 +473,7 @@ The fixed table is the thing to watch as a system grows. Because every entity (n
 
 ## Locking
 
-Almost nothing in this RMW takes a lock. The discovery registry, which every process reads and writes, is coordinated with lock-free atomics: a compare-and-swap (CAS) to claim a slot, and a per-slot seqlock to publish and read its payload. Its one lock is a `flock` on the shared-memory file, held only while a new registry is created and initialized, with at most 2 s of waiting (see Creation and the init handshake); joining a running domain takes none. The single `pthread_mutex_t` in the system, `init_mutex` in the registry header, is initialized but never locked.
+Almost nothing in this RMW takes a lock. The discovery registry, which every process reads and writes, is coordinated with lock-free atomics: a compare-and-swap (CAS) to claim a slot, and a per-slot seqlock to publish and read its payload. Its one lock is a `flock` on the shared-memory file, held only while a new registry is created and initialized, with at most 2 s of waiting (see Creation and the init handshake); joining a running domain takes none. The registry header's `init_mutex` is reserved space that nothing initializes or locks.
 
 ### Why the hot paths are lock-free
 
@@ -491,14 +491,9 @@ Three mechanisms replace the lock:
 
 The cost of being lock-free is that readers can observe a torn or stale view and must cope with it rather than exclude it: snapshots are validated by the seqlock re-read, the stale-slot reclaim re-checks the captured `seq` before tearing a slot down (an ABA guard against a remove-and-re-add in the window), and a cached socket path may briefly outlive the subscriber it points to. That last case produces routine send failures during shutdown, which the transport demotes to debug level (see Send failure handling). These are accepted as the price of never holding a cross-process lock on a path that runs per message.
 
-### Why the one lock is a robust mutex
+### The reserved init_mutex
 
-The header carries one process-shared mutex, `init_mutex`. Nothing locks it today: the `flock` serializes creation (see Creation and the init handshake), and the one opener that initializes the header also initializes this mutex. It is created with two non-default attributes, so that a path which does lock it can recover from a dead holder:
-
-- `PTHREAD_PROCESS_SHARED`, because it lives in the mapped region and must be meaningful to every process, not just the one that created it. A default mutex is only valid within the process that initialized it.
-- `PTHREAD_MUTEX_ROBUST`, because the holder is a separate process that can die at any instant. A robust mutex lets the kernel hand the next acquirer an `EOWNERDEAD` return instead of an unrecoverable deadlock. That process can then call `pthread_mutex_consistent()` to take ownership and repair whatever the dead holder left half-done. Without the robust attribute, a process killed while holding the mutex during initialization would wedge every later process that tried to lock it, and the registry could never be opened again until the shm file was manually removed.
-
-The creation handshake itself relies on the `flock` and the `version` signal rather than the mutex; that handshake, including what happens when the creator dies mid-init, is described in full under Creation and the init handshake. The robust mutex backs it up so that any path which does acquire the mutex can detect and recover from a holder that died mid-init, rather than inherit a corrupt or permanently locked region. It is a recovery guarantee for a rare one-time event, not a serialization point on any path that runs while the system is up.
+The header keeps a `pthread_mutex_t`, `init_mutex`, at offset 16. Nothing initializes or locks it. Creation is serialized by the `flock` and signalled by the `version` field, and the kernel drops a dead creator's `flock`, so the next opener finishes its work (see Creation and the init handshake). Builds up to 0.6.0 initialized it as a process-shared robust mutex but never locked it either. Initializing it again, as an opener finishing a dead creator's work would have to, is undefined behavior for a mutex that is already initialized, so this build leaves it alone. The field stays so the header layout, and `REGISTRY_VERSION`, do not change.
 
 ## Serialization
 
