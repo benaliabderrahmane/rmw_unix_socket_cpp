@@ -74,20 +74,23 @@ TEST_F(RmwUdsNodeTest, GetNodeNamesWithEnclavesReportsEachNodesEnclave)
   ASSERT_EQ(
     RMW_RET_OK, rmw_get_node_names_with_enclaves(node, &names, &namespaces, &enclaves));
   ASSERT_EQ(names.size, enclaves.size);
-  int seen = 0;
+  // Counted per node: one node reported twice must not stand in for another.
+  int enclave_node_seen = 0;
+  int test_node_seen = 0;
   for (size_t i = 0; i < names.size; ++i) {
     if (std::string(namespaces.data[i]) != "/test_ns") {
       continue;
     }
     if (std::string(names.data[i]) == "enclave_node") {
       EXPECT_STREQ("/test_enclave", enclaves.data[i]);
-      ++seen;
+      ++enclave_node_seen;
     } else if (std::string(names.data[i]) == "test_node") {
       EXPECT_STREQ("/", enclaves.data[i]);
-      ++seen;
+      ++test_node_seen;
     }
   }
-  EXPECT_EQ(2, seen);
+  EXPECT_EQ(1, enclave_node_seen);
+  EXPECT_EQ(1, test_node_seen);
 
   auto _r1 [[maybe_unused]] = rcutils_string_array_fini(&names);
   auto _r2 [[maybe_unused]] = rcutils_string_array_fini(&namespaces);
