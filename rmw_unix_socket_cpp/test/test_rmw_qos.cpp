@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <new>
 #include <set>
 #include <string>
@@ -363,15 +364,16 @@ TEST_F(QosTest, TransientLocalLargeSampleWithoutLatchedCache)
   for (size_t i = 0; i < msg.uint8_values.size(); ++i) {
     msg.uint8_values[i] = static_cast<uint8_t>((i * 7 + 1) & 0xFF);
   }
-  std::vector<uint8_t> bytes(128 * 1024);
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    bytes[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+  test_msgs::msg::UnboundedSequences raw_msg;
+  raw_msg.uint8_values.resize(128 * 1024);
+  for (size_t i = 0; i < raw_msg.uint8_values.size(); ++i) {
+    raw_msg.uint8_values[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
   }
+  const rcutils_allocator_t allocator = rcutils_get_default_allocator();
   rmw_serialized_message_t serialized = rmw_get_zero_initialized_serialized_message();
-  serialized.buffer = bytes.data();
-  serialized.buffer_length = bytes.size();
-  serialized.buffer_capacity = bytes.size();
-  serialized.allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_serialized_message_init(&serialized, 0, &allocator));
+  ASSERT_EQ(RMW_RET_OK, rmw_serialize(&raw_msg, seq_ts, &serialized));
+  const std::vector<uint8_t> bytes(serialized.buffer, serialized.buffer + serialized.buffer_length);
 
   for (const auto & qos : {
       make_qos(RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL),
@@ -405,6 +407,7 @@ TEST_F(QosTest, TransientLocalLargeSampleWithoutLatchedCache)
     EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
     EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
   }
+  EXPECT_EQ(RMW_RET_OK, rmw_serialized_message_fini(&serialized));
 }
 
 TEST_F(QosTest, TransientLocalUnlatchedSampleWithoutSubscriberSkipsRing)
@@ -1818,10 +1821,45 @@ TEST_F(QosTest, CreateReportsBadAlloc)
   ASSERT_NE(nullptr, srv_ts);
   const auto srv_qos = rmw_qos_profile_services_default;
 
+  // Without a failure, the subscription the sweep creates gets all three samples back.
+  auto * replayed = rmw_create_subscription(node, seq_ts, "/ba_alloc", &qos, &sub_opts);
+  ASSERT_NE(nullptr, replayed);
+  for (size_t size : {3, 3, 100 * 1024}) {
+    test_msgs::msg::UnboundedSequences recv;
+    bool taken = false;
+    EXPECT_EQ(RMW_RET_OK, rmw_take(replayed, &recv, &taken, nullptr));
+    EXPECT_TRUE(taken) << "the " << size << "-byte sample was not replayed";
+    EXPECT_EQ(size, recv.uint8_values.size());
+  }
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, replayed));
+
   const std::string tl_prefix = "ros2_uds_tl_" +
     std::to_string(node->context->actual_domain_id) + "_" + std::to_string(getpid()) + "_";
   const size_t tl_before = shm_objects(tl_prefix);
   const size_t mapped_before = uds_mappings();
+  const std::string sock_dir = "/tmp/ros2_uds/" +
+    std::to_string(node->context->actual_domain_id);
+  const std::string sock_tag = "_" + std::to_string(getpid()) + "_";
+  auto sockets = [&] {
+      size_t n = 0;
+      if (DIR * dir = opendir(sock_dir.c_str())) {
+        while (auto * e = readdir(dir)) {
+          n += std::strstr(e->d_name, sock_tag.c_str()) != nullptr;
+        }
+        closedir(dir);
+      }
+      return n;
+    };
+  auto entries = [&] {
+      size_t pubs = 0, subs = 0, srvs = 0, clis = 0;
+      EXPECT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/ba_alloc", &pubs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_subscribers(node, "/ba_alloc", &subs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_services(node, "/ba_alloc_srv", &srvs));
+      EXPECT_EQ(RMW_RET_OK, rmw_count_clients(node, "/ba_alloc_srv", &clis));
+      return pubs + subs + srvs + clis;
+    };
+  const size_t sockets_before = sockets();
+  const size_t entries_before = entries();
 
   // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer. A
   // create that succeeds although allocation n failed must be one `degraded` accepts.
@@ -1875,32 +1913,11 @@ TEST_F(QosTest, CreateReportsBadAlloc)
   EXPECT_EQ(mapped_before, uds_mappings());
   sweep(create_srv, destroy_srv, never);
   sweep(create_cli, destroy_cli, never);
+  EXPECT_EQ(sockets_before, sockets()) << "after the allocation sweep";
+  EXPECT_EQ(entries_before, entries()) << "after the allocation sweep";
 
   // The copy of the name through the context allocator, which operator new does not
   // reach, fails each create, which then removes its registry slot and socket file.
-  const std::string sock_dir = "/tmp/ros2_uds/" +
-    std::to_string(node->context->actual_domain_id);
-  const std::string sock_tag = "_" + std::to_string(getpid()) + "_";
-  auto sockets = [&] {
-      size_t n = 0;
-      if (DIR * dir = opendir(sock_dir.c_str())) {
-        while (auto * e = readdir(dir)) {
-          n += std::strstr(e->d_name, sock_tag.c_str()) != nullptr;
-        }
-        closedir(dir);
-      }
-      return n;
-    };
-  auto entries = [&] {
-      size_t pubs = 0, subs = 0, srvs = 0, clis = 0;
-      EXPECT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/ba_alloc", &pubs));
-      EXPECT_EQ(RMW_RET_OK, rmw_count_subscribers(node, "/ba_alloc", &subs));
-      EXPECT_EQ(RMW_RET_OK, rmw_count_services(node, "/ba_alloc_srv", &srvs));
-      EXPECT_EQ(RMW_RET_OK, rmw_count_clients(node, "/ba_alloc_srv", &clis));
-      return pubs + subs + srvs + clis;
-    };
-  const size_t sockets_before = sockets();
-  const size_t entries_before = entries();
   auto copy_fails = [&](auto create, auto destroy) {
       const rcutils_allocator_t saved = context.options.allocator;
       context.options.allocator.allocate = [](size_t, void *) -> void * {return nullptr;};
@@ -1917,8 +1934,8 @@ TEST_F(QosTest, CreateReportsBadAlloc)
   copy_fails(create_sub, destroy_sub);
   copy_fails(create_srv, destroy_srv);
   copy_fails(create_cli, destroy_cli);
-  EXPECT_EQ(sockets_before, sockets());
-  EXPECT_EQ(entries_before, entries());
+  EXPECT_EQ(sockets_before, sockets()) << "after the name-copy failures";
+  EXPECT_EQ(entries_before, entries()) << "after the name-copy failures";
   EXPECT_EQ(tl_before, shm_objects(tl_prefix));
   EXPECT_EQ(mapped_before, uds_mappings());
 
@@ -1947,12 +1964,10 @@ TEST_F(QosTest, PublishReportsBadAlloc)
 
   test_msgs::msg::UnboundedSequences msg;
   msg.uint8_values.resize(100 * 1024);
-  std::vector<uint8_t> bytes(100 * 1024, 0x5a);
+  const rcutils_allocator_t allocator = rcutils_get_default_allocator();
   rmw_serialized_message_t serialized = rmw_get_zero_initialized_serialized_message();
-  serialized.buffer = bytes.data();
-  serialized.buffer_length = bytes.size();
-  serialized.buffer_capacity = bytes.size();
-  serialized.allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_serialized_message_init(&serialized, 0, &allocator));
+  ASSERT_EQ(RMW_RET_OK, rmw_serialize(&msg, seq_ts, &serialized));
 
   const std::string tag = std::to_string(node->context->actual_domain_id) + "_" +
     std::to_string(getpid()) + "_";
@@ -1967,11 +1982,14 @@ TEST_F(QosTest, PublishReportsBadAlloc)
     [&] {return rmw_create_publisher(node, seq_ts, "/pub_alloc", &latched, &pub_opts);},
     [&] {return create_publisher_without_latched_cache(node, seq_ts, "/pub_alloc", latched);},
   };
-  for (const auto & create : creates) {
+  const bool cached[] = {false, true, false};  // whether each create makes a latched cache
+  for (size_t row = 0; row < std::size(creates); ++row) {
     for (const bool raw : {false, true}) {
       for (int n = 1; n < 1000; ++n) {
-        auto * pub = create();
+        auto * pub = creates[row]();
         ASSERT_NE(nullptr, pub);
+        const auto * pub_data = static_cast<rmw_uds::UdsPublisher *>(pub->data);
+        ASSERT_EQ(cached[row], pub_data->tl_ring.base != nullptr) << "create " << row;
         rmw_ret_t ret = RMW_RET_OK;
         bool threw = false;
         fail_allocation_at = n;
@@ -2001,4 +2019,5 @@ TEST_F(QosTest, PublishReportsBadAlloc)
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
   EXPECT_EQ(segments_before, segments());
   EXPECT_EQ(mapped_before, uds_mappings());
+  EXPECT_EQ(RMW_RET_OK, rmw_serialized_message_fini(&serialized));
 }
