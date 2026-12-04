@@ -12,11 +12,12 @@ Forthcoming
   definition no longer matched the header and the Rolling build farm failed
   with "conflicting declaration of C function". The parameter now follows the
   installed rmw version; jazzy and lyrical are unchanged.
-* **``rmw_get_node_names_with_enclaves`` reports each node's enclave** instead of
-  always ``/``. Names, namespaces and enclaves come from one registry query, so
-  the three arrays describe the same nodes. The registry layout does not change.
-* **Endpoints never destroyed leave the graph at ``rmw_context_fini``**, as DDS
-  deletes them with the participant. They stayed in the registry until the
+* **Each node's enclave is reported.** ``rmw_get_node_names_with_enclaves``
+  returned ``/`` for every node. Names, namespaces and enclaves come from one
+  registry query, so the three arrays describe the same nodes. The registry
+  layout does not change.
+* **Endpoints never destroyed leave the graph with their context.**
+  ``rmw_context_fini`` removes them, as DDS deletes them with the participant. They stayed in the registry until the
   process exited, so later contexts in the same process still saw and matched
   them.
 
