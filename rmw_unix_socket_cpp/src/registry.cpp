@@ -211,10 +211,12 @@ static constexpr int REGISTRY_UNLOCKED_INIT_GRACE_MS = 100;
 
 enum class RegistryLock { Locked, Unavailable, TimedOut };
 
-static RegistryLock lock_registry(int fd, const char * name)
+// deadline is per registry_open, not per call: an open that reclaims a stale
+// object and then waits on its replacement still gives up after
+// REGISTRY_LOCK_TIMEOUT_MS in all.
+static RegistryLock lock_registry(
+  int fd, const char * name, std::chrono::steady_clock::time_point deadline)
 {
-  const auto deadline =
-    std::chrono::steady_clock::now() + std::chrono::milliseconds(REGISTRY_LOCK_TIMEOUT_MS);
   for (;;) {
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
       return RegistryLock::Locked;
@@ -244,6 +246,8 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
 
   size_t total_size = compute_registry_size();
+  const auto lock_deadline =
+    std::chrono::steady_clock::now() + std::chrono::milliseconds(REGISTRY_LOCK_TIMEOUT_MS);
 
   // An opener that finds the registry sized and initialized maps it without a
   // lock. Otherwise it holds an exclusive flock on the object while it sizes
@@ -298,7 +302,7 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       munmap(ptr, total_size);
     }
 
-    const RegistryLock lock = lock_registry(fd, name);
+    const RegistryLock lock = lock_registry(fd, name, lock_deadline);
     if (lock == RegistryLock::TimedOut) {
       close(fd);
       return -1;
