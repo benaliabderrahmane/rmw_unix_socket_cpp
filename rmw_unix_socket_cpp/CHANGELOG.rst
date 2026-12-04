@@ -7,8 +7,9 @@ Forthcoming
 
 **Added**
 
-* **``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``**
-  (#87) answer from the registry on Lyrical and later, instead of the
+* **The clients and servers of a service** (#87).
+  ``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``
+  answer from the registry on Lyrical and later, instead of the
   ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
   is one socket rather than a DDS reader/writer pair.
 * **The graph reports the full QoS profile and the type hash.** Deadline,
@@ -29,6 +30,12 @@ Forthcoming
 * **Graph event callbacks are told of every match and unmatch**, as the DDS RMWs
   do, instead of once per untaken batch: a callback hears the number of changes
   one registry read found. One take still collects every change.
+* **Init and shutdown follow the rmw contract.** ``rmw_init``
+  refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
+  context that was not shut down, and the init options calls refuse an invalid
+  allocator, a foreign source and a second fini, in rmw_fastrtps's order. rcl
+  already does all of this, so ROS applications are unaffected; code that calls
+  the RMW directly must set an enclave and shut down before finalizing.
 
 **Fixed**
 
@@ -37,6 +44,12 @@ Forthcoming
   definition no longer matched the header and the Rolling build farm failed
   with "conflicting declaration of C function". The parameter now follows the
   installed rmw version; jazzy and lyrical are unchanged.
+* **Bad arguments get the documented error codes instead of a crash.** A zeroed
+  allocator or output arrays that are not zero-initialized in the graph queries,
+  and a node from another RMW passed to ``rmw_destroy_*``, crashed the process.
+  Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
+  ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
+  code. test_rmw_implementation, rcl and rcl_action check all of these.
 
 **Upgrade notes**
 

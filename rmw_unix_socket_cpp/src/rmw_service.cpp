@@ -21,6 +21,7 @@
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
+#include "validate.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -53,6 +54,9 @@ rmw_service_t * rmw_create_service(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return nullptr);
+  if (!rmw_uds::endpoint_name_ok(service_name, *qos_profile) || !rmw_uds::qos_known(*qos_profile)) {
+    return nullptr;
+  }
 
   auto * node_data = static_cast<rmw_uds::UdsNode *>(node->data);
   auto * ctx = node_data->context;
@@ -130,6 +134,9 @@ rmw_ret_t rmw_destroy_service(rmw_node_t * node, rmw_service_t * service)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(service, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     service, service->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
