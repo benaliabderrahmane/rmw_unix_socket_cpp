@@ -18,6 +18,8 @@
 #include <cstring>
 #include <string>
 
+#include <unistd.h>
+
 #include "../src/registry.hpp"
 #include "../src/types.hpp"
 
@@ -94,6 +96,41 @@ TEST_F(RmwUdsNodeTest, GetNodeNamesWithEnclavesReportsEachNodesEnclave)
   EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context2));
   EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context2));
   EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options2));
+}
+
+// rmw_context_fini drops the endpoints its context never destroyed. The
+// publisher is a seeded registry slot carrying the context's id in GID bytes
+// 8-15, as rmw_create_publisher writes it: a real publisher left undestroyed
+// would leak its heap state under ASAN.
+TEST_F(RmwUdsNodeTest, ContextFiniDropsItsUndestroyedEndpoints)
+{
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_init_options_t options2 = rmw_get_zero_initialized_init_options();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options2, allocator));
+  options2.domain_id = domain_id;
+  rmw_context_t context2 = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options2, &context2));
+  auto * ctx2 = reinterpret_cast<rmw_uds::UdsContext *>(context2.impl);
+
+  const char * topic = "/context_fini_drops_endpoints";
+  rmw_uds::RegistryEntry entry;
+  std::memset(&entry, 0, sizeof(entry));
+  entry.type = rmw_uds::ENTRY_PUBLISHER;
+  entry.pid = getpid();
+  std::memcpy(entry.gid + 8, &ctx2->context_id, sizeof(ctx2->context_id));
+  std::strncpy(entry.topic_name, topic, sizeof(entry.topic_name) - 1);
+  ASSERT_GE(rmw_uds::registry_add(rmw_uds::registry_header(ctx2->registry_ptr), entry), 0);
+
+  size_t count = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, topic, &count));
+  EXPECT_EQ(1u, count);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options2));
+
+  ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, topic, &count));
+  EXPECT_EQ(0u, count);
 }
 
 // registry_cleanup_stale walks every live slot and stats /proc/<pid> for each
