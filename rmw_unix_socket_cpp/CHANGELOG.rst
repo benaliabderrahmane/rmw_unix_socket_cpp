@@ -52,7 +52,7 @@ Forthcoming
   code. test_rmw_implementation, rcl and rcl_action check all of these.
 * **The registry fits Docker's default 64 MB /dev/shm.** On Linux 5.14 and later
   a registry this version creates is no longer zero-filled, so it takes only the
-  pages in use instead of ~38 MB.
+  pages in use instead of ~41 MB.
   The build.ros2.org devel jobs died with SIGBUS on the second domain, and a
   container no longer needs ``--shm-size=1g`` for the registry. A full
   ``/dev/shm`` now makes ``rmw_init`` or the entity creation fail instead of
@@ -65,9 +65,9 @@ Forthcoming
   different registries. A held lock cannot hang ``rmw_init``: it fails after 2 s.
 * **Each node's enclave is reported.** ``rmw_get_node_names_with_enclaves``
   returned ``/`` for every node. Names, namespaces and enclaves come from one
-  registry query, so the three arrays describe the same nodes. The registry
-  layout does not change. ``rmw_init`` refuses an enclave longer than 255
-  characters, rcl's own limit, which a node would have reported truncated.
+  registry query, so the three arrays describe the same nodes. ``rmw_init``
+  refuses an enclave longer than 255 characters, rcl's own limit, which a
+  node would have reported truncated.
 * **Endpoints never destroyed leave the graph with their context.**
   ``rmw_context_fini`` removes them, as DDS deletes them with the participant.
   They stayed in the registry until the process exited, so later contexts in the
@@ -81,19 +81,13 @@ Forthcoming
 
 **Upgrade notes**
 
-* Upgrade every process on a host together. A 0.6.0 process sharing a domain
-  with this version can erase this version's registrations when the domain's
-  registry is first created, and on a full ``/dev/shm`` it can die with SIGBUS,
-  since this version no longer commits the whole registry.
-* A registry 0.6.0 created outlives its processes, and this version joins it as
-  it is, still taking ~38 MB. To free it, stop every process on the domain and
-  remove ``/dev/shm/ros2_uds_<domain_id>``, or reboot.
-
-**Upgrade notes**
-
 * **Registry layout v6.** Slots grow from 1168 to 1256 bytes (the registry from
   about 38 to 41 MB). As with every layout change, each build replaces a registry
-  created by the other: upgrade every process on a host together.
+  created by the other: upgrade every process on a host together. Where the
+  registry cannot be locked (an AppArmor profile without lock permission, a
+  kernel without file locking), this version cannot replace a registry 0.6.0
+  left behind and ``rmw_init`` fails naming it: stop every process on the
+  domain and remove ``/dev/shm/ros2_uds_<domain_id>``, or reboot.
 
 0.6.0 (2026-11-18)
 ------------------

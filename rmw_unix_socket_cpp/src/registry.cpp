@@ -242,8 +242,9 @@ static void initialize_header(RegistryHeader * header)
 // hostile, and must not hang every rmw_init in the domain.
 static constexpr int REGISTRY_LOCK_TIMEOUT_MS = 2000;
 // How long an opener waits for a version-0 registry that another process
-// sized to be finished by a build that takes no lock (0.6.0 zero-fills it
-// first, which takes tens of milliseconds) before initializing it itself.
+// sized before initializing it itself. It was for 0.6.0 creators, which
+// zero-fill before publishing; under layout v6 none sizes it to this size,
+// and this build's creators write only constants before publishing.
 static constexpr int REGISTRY_UNLOCKED_INIT_GRACE_MS = 100;
 
 enum class RegistryLock { Locked, Unavailable, TimedOut };
