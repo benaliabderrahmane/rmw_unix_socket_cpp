@@ -23,6 +23,7 @@
 #include "types.hpp"
 #include "validate.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -92,6 +93,7 @@ static bool take_front(
     rmw_uds::recycle_payload(sub->spare_payloads, msg.payload);  // a lost one's scratch
     msg = std::move(sub->message_queue.front());
     sub->message_queue.pop_front();
+    sub->credited -= sub->credited > 0 ? 1 : 0;
     if (!(msg.header.msg_type & rmw_uds::SHM_PAYLOAD_FLAG)) {
       read_ok = read(msg.payload.data(), msg.payload.size());
       return true;
@@ -305,9 +307,11 @@ rmw_subscription_t * rmw_create_subscription(
           }
           msg.received_timestamp_ns = now_ns;
           sub_data->message_queue.push_back(std::move(msg));
+          ++sub_data->unnotified;
           while (sub_data->message_queue.size() > sub_data->queue_depth) {
             sub_data->message_queue.pop_front();
           }
+          sub_data->unnotified = std::min(sub_data->unnotified, sub_data->message_queue.size());
         }
         // Watermark AFTER a validated pull only — a publisher whose cache was
         // not pulled must never have its datagrams dropped.
