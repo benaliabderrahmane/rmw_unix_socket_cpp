@@ -15,6 +15,8 @@
 #ifndef QOS_HPP_
 #define QOS_HPP_
 
+#include <algorithm>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -121,17 +123,25 @@ inline rmw_qos_profile_t resolve_qos(
 // DDS compatibility rules (rmw_dds_common's qos_profile_check_compatible): ERROR when the publisher
 // offers less than the subscription requests, WARNING when a policy that is not resolved yet
 // (system default, unknown, best available) on either side may turn out incompatible.
-// `kind` gets the first incompatible policy; `reason` collects every finding. Unspecified
-// durations mean "none".
+// `kind` gets the first incompatible policy; `reason`, when given, collects every finding,
+// truncated to `reason_size` and always NUL-terminated. Allocates nothing, as
+// rmw_qos_profile_check_compatible promises. Unspecified durations mean "none".
 inline rmw_qos_compatibility_type_t qos_compatibility(
   const rmw_qos_profile_t & pub, const rmw_qos_profile_t & sub,
-  rmw_qos_policy_kind_t * kind = nullptr, std::string * reason = nullptr)
+  rmw_qos_policy_kind_t * kind = nullptr, char * reason = nullptr, size_t reason_size = 0)
 {
   rmw_qos_compatibility_type_t result = RMW_QOS_COMPATIBILITY_OK;
+  size_t used = 0;
+  if (reason && reason_size > 0) {
+    reason[0] = '\0';
+  }
   auto note = [&](const char * why) {
-      if (reason) {
-        *reason += (reason->empty() ? "" : "; ");
-        *reason += why;
+      if (!reason || used + 1 >= reason_size) {
+        return;
+      }
+      const int n = std::snprintf(reason + used, reason_size - used, "%s%s", used ? "; " : "", why);
+      if (n > 0) {
+        used = std::min(used + static_cast<size_t>(n), reason_size - 1);
       }
     };
   auto error = [&](rmw_qos_policy_kind_t k, const char * why) {

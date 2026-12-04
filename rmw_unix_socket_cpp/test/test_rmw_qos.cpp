@@ -785,11 +785,33 @@ TEST_F(QosTest, QosCompatibilityCheck)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       reliable, reliable, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, compat);
+  EXPECT_STREQ("", reason);
 
   // Best effort pub + Reliable sub = Error (DDS rules: they do not match)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       best_effort, reliable, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ("best effort publisher and reliable subscription", reason);
+
+  // Every finding is reported; with no buffer the result is the same.
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, transient, &compat, reason, sizeof(reason)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ(
+    "best effort publisher and reliable subscription; "
+    "volatile publisher and transient local subscription", reason);
+  compat = RMW_QOS_COMPATIBILITY_OK;
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, reliable, &compat, nullptr, 0));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+
+  // A short buffer is truncated and still NUL-terminated.
+  char small[8];
+  std::memset(small, 'x', sizeof(small));
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, reliable, &compat, small, sizeof(small)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ("best ef", small);
 
   // Volatile pub + Transient local sub = Error
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(

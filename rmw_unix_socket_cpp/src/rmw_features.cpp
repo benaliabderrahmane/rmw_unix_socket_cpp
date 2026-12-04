@@ -15,9 +15,6 @@
 #include "identifier.hpp"
 #include "qos.hpp"
 
-#include <cstdio>
-#include <string>
-
 #include "rmw/error_handling.h"
 #include "rmw/features.h"
 #include "rmw/qos_profiles.h"
@@ -66,12 +63,8 @@ rmw_ret_t rmw_qos_profile_check_compatible(
     RMW_SET_ERROR_MSG("reason parameter is null, but reason_size parameter is not zero");
     return RMW_RET_INVALID_ARGUMENT;
   }
-  std::string why;
   *compatibility = rmw_uds::qos_compatibility(
-    publisher_profile, subscription_profile, nullptr, &why);
-  if (reason && reason_size > 0) {
-    std::snprintf(reason, reason_size, "%s", why.c_str());
-  }
+    publisher_profile, subscription_profile, nullptr, reason, reason_size);
   return RMW_RET_OK;
 }
 
