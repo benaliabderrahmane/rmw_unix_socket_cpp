@@ -69,11 +69,13 @@ static bool take_front(
   rmw_uds::UdsSubscription * sub, rmw_uds::ReceivedMessage & msg, LostAtTake & lost,
   const std::function<bool(const uint8_t *, size_t)> & read, bool & read_ok)
 {
+  // One take spends one credit, whatever it finds: the executor takes once per
+  // credit, so credited stays what it still holds.
+  sub->credited -= sub->credited > 0 ? 1 : 0;
   while (!sub->message_queue.empty()) {
     rmw_uds::recycle_payload(sub->spare_payloads, msg.payload);  // a lost one's scratch
     msg = std::move(sub->message_queue.front());
     sub->message_queue.pop_front();
-    sub->credited -= sub->credited > 0 ? 1 : 0;
     if (!(msg.header.msg_type & rmw_uds::SHM_PAYLOAD_FLAG)) {
       read_ok = read(msg.payload.data(), msg.payload.size());
       return true;

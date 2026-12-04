@@ -343,11 +343,13 @@ TEST_F(ListenerCallbackTest, AnEntryTakenBeforeAnyCallbackIsNotReportedTwice)
 }
 
 // A ring record the publisher overwrote is dropped from the queue at drain
-// time, and the take credit it held goes with it. One 250 kB publish laps
+// time, but the executor still holds its take credit. One 250 kB publish laps
 // four queued 64 KiB records at once, so the queue shrinks below the credits
-// already handed out; the executor spends those credits on takes that find
-// nothing. If the dropped records kept their credits, every later message would
-// count against them and its callback would never come.
+// already handed out. New messages ride on those credits, and the executor
+// spends the rest on takes that find nothing. If a take that found nothing kept
+// its credit, every later message would count against it and its callback
+// would never come; if the drop voided the credits, new messages would get
+// credits of their own and the executor would take more often than it can find.
 TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
 {
   auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
@@ -373,15 +375,24 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
     ASSERT_TRUE(await_events(counter, i + 1));
   }
   // Wraps to the ring's start and overwrites the four oldest records, still
-  // under a quarter of the ring, so the ring is not regrown. The drain that
-  // queues it drops them and reports them lost: wait for that report, which
+  // under a quarter of the ring, so the ring is not regrown. A small message
+  // sent behind it, in the datagram and not the ring, refills the queue in the
+  // same drain: the listener waits on listener_mutex until both are sent. The
+  // drain drops the four and reports them lost: wait for that report, which
   // checks the drop happened instead of assuming it after a fixed sleep.
   rmw_event_t lost_event = rmw_get_zero_initialized_event();
   ASSERT_EQ(
     RMW_RET_OK, rmw_subscription_event_init(&lost_event, sub, RMW_EVENT_MESSAGE_LOST));
   test_msgs::msg::UnboundedSequences large;
   large.uint8_values.resize(250 * 1000);
-  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &large, nullptr));
+  test_msgs::msg::UnboundedSequences tiny;
+  tiny.uint8_values.resize(8);
+  auto * ctx = static_cast<rmw_uds::UdsSubscription *>(sub->data)->context;
+  {
+    std::lock_guard<std::mutex> hold(ctx->listener_mutex);
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &large, nullptr));
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &tiny, nullptr));
+  }
   size_t lost = 0;
   for (int waited = 0; lost == 0 && waited < 5000; waited += 5) {
     rmw_message_lost_status_t status{};
@@ -394,9 +405,15 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
   }
   ASSERT_GT(lost, 0u);
   EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&lost_event));
+  // The drain fires the callback after it records the loss, still under
+  // listener_mutex: taking it waits the callback out.
+  { std::lock_guard<std::mutex> settled(ctx->listener_mutex); }
 
-  // The executor: one take per event it was told of.
+  // The 15 credits already handed out cover the two new messages: the four
+  // dropped records' credits are still the executor's to spend.
   const size_t credits = counter.events.load();
+  EXPECT_EQ(15u, credits);
+  // The executor: one take per event it was told of.
   size_t taken_count = 0;
   for (size_t i = 0; i < credits; ++i) {
     test_msgs::msg::UnboundedSequences recv;
@@ -406,6 +423,7 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
   }
   // The scenario this pins: some credits found nothing because records lapped.
   ASSERT_LT(taken_count, credits);
+  EXPECT_EQ(13u, taken_count);  // 11 intact records, the large one, the small one
 
   ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
   EXPECT_TRUE(await_events(counter, credits + 1));
