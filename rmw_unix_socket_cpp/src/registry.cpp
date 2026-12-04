@@ -464,9 +464,10 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
         return -1;
       }
       continue;
-    } else if (sized_by_other) {
-      // A stale layout version is reclaimed before the header is committed,
-      // which a full /dev/shm can refuse (read_version).
+    } else if (!created) {
+      // Sized by another process. A stale layout version is reclaimed before
+      // the header is committed, which a full /dev/shm can refuse
+      // (read_version).
       const uint32_t v = read_version(fd);
       if (v != 0 && v != REGISTRY_VERSION) {
         if (!reclaim()) {
