@@ -97,6 +97,13 @@ EOF
                 '.*cyclonedds.*' 'iceoryx.*' '.*zenoh.*' \
             > job.sh
 
+          # job.sh's containers get their own network namespace, where
+          # net.unix.max_dgram_qlen is the kernel default of 10, not the 512 of
+          # a normal host; test_multithreaded sends 32 requests before its
+          # service spins. Give the test container the host value.
+          sed -i '/ci_build_and_test/s/^docker run --rm /&--sysctl net.unix.max_dgram_qlen=512 /' job.sh
+          grep -q max_dgram_qlen job.sh
+
           # Test failures do not fail this step; junit marks the build unstable.
           sh job.sh -y
         '''
