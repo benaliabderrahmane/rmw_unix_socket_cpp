@@ -128,7 +128,7 @@ void close_socket(int fd, const std::string & path);
 // Safe to call at startup to clean up after ungraceful shutdowns.
 void cleanup_orphan_socket_files(size_t domain_id);
 
-// One-shot per-process: warn if net.core.{w,r}mem_max < SO_{SND,RCV}BUF.
+// One-shot per-process: log at debug level if net.core.{w,r}mem_max < SO_{SND,RCV}BUF.
 void warn_if_sysctl_buffers_undersized();
 
 }  // namespace rmw_uds
