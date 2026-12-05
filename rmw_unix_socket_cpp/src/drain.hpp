@@ -94,8 +94,9 @@ struct DrainTarget
   // handed to record_message_lost(lost_sub) after it releases that mutex.
   std::map<std::array<uint8_t, 16>, int64_t> * last_sequence = nullptr;
   UdsSubscription * lost_sub = nullptr;
-  // Fired under *callback_mutex once per drain that grew the queue, with the
-  // number of entries it gained. Null on endpoints with no listener callback.
+  // Fired under *callback_mutex after a drain that grew the queue, with the
+  // count report_fresh gives (new entries no credit covers yet), and not at
+  // all when that is 0. Null on endpoints with no listener callback.
   std::recursive_mutex * callback_mutex = nullptr;
   rmw_event_callback_t * callback = nullptr;
   const void ** callback_user_data = nullptr;
