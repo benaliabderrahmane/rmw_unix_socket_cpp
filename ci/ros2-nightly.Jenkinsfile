@@ -70,8 +70,13 @@ repositories:
     version: $(git rev-parse HEAD)
 EOF
 
+          # The last release, 4.1.0, adds apt keys with apt-key, which Ubuntu
+          # 26.04 no longer has; master does not. job.sh clones ros_buildfarm
+          # again for its templates: this variable pins that clone too.
+          export ROS_BUILDFARM_PULL_REQUEST_BRANCH=530ee2b75d21bab79057daadb7a66c1df2f6b2bb
           python3 -m venv "$WORKSPACE/.rbf-venv"
-          "$WORKSPACE/.rbf-venv/bin/pip" install --quiet ros_buildfarm==4.1.0
+          "$WORKSPACE/.rbf-venv/bin/pip" install --quiet \
+            "git+https://github.com/ros-infrastructure/ros_buildfarm.git@$ROS_BUILDFARM_PULL_REQUEST_BRANCH"
 
           # fastrtps is Fast DDS on jazzy; rosidl_typesupport_fastrtps_* and
           # fastcdr stay, rmw_unix_socket_cpp serializes with them.
