@@ -58,8 +58,9 @@ pipeline {
           mkdir -p "$JOB/ws"
           date +%s > "$JOB/start"
 
-          # The workspace container mounts ws/ at /tmp/ws, so it clones this
-          # commit from a bundle there: no network, no credentials.
+          # job.sh reads this repos file here on the host; the workspace
+          # container then clones this commit from the bundle, which it sees
+          # under its ws/ mount at /tmp/ws: no network, no credentials.
           git bundle create "$JOB/ws/rmw_unix_socket_cpp.bundle" HEAD
           cat > "$JOB/ws/rmw_unix_socket_cpp.repos" <<EOF
 repositories:
@@ -80,7 +81,7 @@ EOF
             "$DISTRO" "$CI_BUILD" ubuntu "$OS_CODE_NAME" amd64 \
             --repos-file-urls \
               "https://raw.githubusercontent.com/ros2/ros2/$DISTRO/ros2.repos" \
-              file:///tmp/ws/rmw_unix_socket_cpp.repos \
+              "file://$JOB/ws/rmw_unix_socket_cpp.repos" \
             --package-selection-args \
               --packages-ignore foonathan_memory_vendor fastdds fastrtps \
                 rosidl_dynamic_typesupport_fastrtps test_rosidl_buffer \
