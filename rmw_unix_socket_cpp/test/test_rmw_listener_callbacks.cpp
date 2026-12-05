@@ -350,11 +350,16 @@ TEST_F(ListenerCallbackTest, AnEntryTakenBeforeAnyCallbackIsNotReportedTwice)
 // credits standing, every later message would count against them and its
 // callback would never come; if the drop voided the credits, new messages would
 // get credits of their own and the executor would take more often than it can
-// find. sequence: one rmw_take_sequence for every credit; otherwise rmw_take
-// until a take finds nothing.
+// find.
+enum class Consumer
+{
+  TakeUntilOneFindsNothing,
+  OneTakeSequenceForEveryCredit,
+  TakeWhileWaitSaysReady,  // never makes a take that finds nothing
+};
 static void lap_then_empty_the_queue(
-  rmw_node_t * node, rmw_qos_profile_t qos, CallbackCounter & counter, const char * topic,
-  bool sequence)
+  rmw_node_t * node, rmw_wait_set_t * ws, rmw_qos_profile_t qos, CallbackCounter & counter,
+  const char * topic, Consumer consumer)
 {
   auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
     test_msgs::msg::UnboundedSequences>();
@@ -418,7 +423,7 @@ static void lap_then_empty_the_queue(
   const size_t credits = counter.events.load();
   EXPECT_EQ(15u, credits);
   size_t taken_count = 0;
-  if (sequence) {
+  if (consumer == Consumer::OneTakeSequenceForEveryCredit) {
     std::vector<test_msgs::msg::UnboundedSequences> msgs(credits);
     std::vector<void *> ptrs;
     for (auto & m : msgs) {
@@ -433,6 +438,22 @@ static void lap_then_empty_the_queue(
     info_seq.capacity = credits;
     ASSERT_EQ(
       RMW_RET_OK, rmw_take_sequence(sub, credits, &seq, &info_seq, &taken_count, nullptr));
+  } else if (consumer == Consumer::TakeWhileWaitSaysReady) {
+    for (;;) {
+      void * arr[1] = {sub->data};
+      rmw_subscriptions_t subs{1, arr};
+      const rmw_time_t zero{0, 0};
+      const rmw_ret_t ret = rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, ws, &zero);
+      ASSERT_TRUE(ret == RMW_RET_OK || ret == RMW_RET_TIMEOUT);
+      if (!arr[0]) {
+        break;
+      }
+      test_msgs::msg::UnboundedSequences recv;
+      bool taken = false;
+      ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+      ASSERT_TRUE(taken);
+      ++taken_count;
+    }
   } else {
     for (bool taken = true; taken; ) {
       test_msgs::msg::UnboundedSequences recv;
@@ -455,12 +476,20 @@ static void lap_then_empty_the_queue(
 
 TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
 {
-  lap_then_empty_the_queue(node, qos, counter, "/listener_lapped", false);
+  lap_then_empty_the_queue(
+    node, ws, qos, counter, "/listener_lapped", Consumer::TakeUntilOneFindsNothing);
 }
 
 TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCreditsToATakeSequence)
 {
-  lap_then_empty_the_queue(node, qos, counter, "/listener_lapped_sequence", true);
+  lap_then_empty_the_queue(
+    node, ws, qos, counter, "/listener_lapped_sequence", Consumer::OneTakeSequenceForEveryCredit);
+}
+
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCreditsToWaitSetTakes)
+{
+  lap_then_empty_the_queue(
+    node, ws, qos, counter, "/listener_lapped_wait", Consumer::TakeWhileWaitSaysReady);
 }
 
 // epoll_ctl interposer, as in test_rmw_wait.cpp: fails EPOLL_CTL_ADD with

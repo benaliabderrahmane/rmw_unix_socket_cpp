@@ -90,12 +90,19 @@ static bool take_front(
   const std::function<bool(const uint8_t *, size_t)> & read, bool & read_ok)
 {
   // One take spends one credit, whatever it finds: the executor takes once per
-  // credit, so credited stays what it still holds.
+  // credit, so credited stays what it still holds. A take that leaves the
+  // queue empty clears it: no credit has anything left to cover, and a
+  // consumer that stops there (at a take that finds nothing, at the queue's
+  // size, or when rmw_wait stops reporting it ready) must hear of the next
+  // message.
   sub->credited -= sub->credited > 0 ? 1 : 0;
   while (!sub->message_queue.empty()) {
     rmw_uds::recycle_payload(sub->spare_payloads, msg.payload);  // a lost one's scratch
     msg = std::move(sub->message_queue.front());
     sub->message_queue.pop_front();
+    if (sub->message_queue.empty()) {
+      sub->credited = 0;
+    }
     if (!(msg.header.msg_type & rmw_uds::SHM_PAYLOAD_FLAG)) {
       read_ok = read(msg.payload.data(), msg.payload.size());
       return true;
@@ -111,10 +118,7 @@ static bool take_front(
     }
     ++lost.count;
   }
-  // Nothing left for any credit to cover. A consumer that stops at the first
-  // take that finds nothing leaves its other credits unspent, and the next
-  // message must still be announced.
-  sub->credited = 0;
+  sub->credited = 0;  // the queue was empty already, so the take left it empty
   return false;
 }
 
@@ -573,11 +577,6 @@ rmw_ret_t rmw_take_sequence(
       rmw_take, subscription, message_sequence->data[*taken],
       msg.header.source_timestamp_ns, true);
     (*taken)++;
-  }
-  // The loop stops at the queue's size, so no take_front found it empty: clear
-  // the credits as that take would have.
-  if (sub_data->message_queue.empty()) {
-    sub_data->credited = 0;
   }
 
   message_sequence->size = *taken;

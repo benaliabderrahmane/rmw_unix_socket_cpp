@@ -72,7 +72,8 @@ struct DrainTarget
   // a callback taking over reports only these, as DDS's unread count does.
   size_t * unnotified = nullptr;
   // Take credits the current callback holds (guarded by *queue_mutex): a take
-  // spends one, a clear voids them. Reports never push it past the queue size.
+  // spends one, and a clear or a subscription take that leaves the queue empty
+  // voids them. Reports never push it past the queue size.
   size_t * credited = nullptr;
   // The WireHeader::msg_type this endpoint accepts: 0 topic, 1 request,
   // 2 response. One process reuses a socket path pattern across endpoint
