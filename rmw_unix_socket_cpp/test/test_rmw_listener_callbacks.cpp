@@ -345,20 +345,24 @@ TEST_F(ListenerCallbackTest, AnEntryTakenBeforeAnyCallbackIsNotReportedTwice)
 // A ring record the publisher overwrote is dropped from the queue at drain
 // time, but the executor still holds its take credit. One 250 kB publish laps
 // four queued 64 KiB records at once, so the queue shrinks below the credits
-// already handed out. New messages ride on those credits, and the executor
-// spends the rest on takes that find nothing. If a take that found nothing kept
-// its credit, every later message would count against it and its callback
-// would never come; if the drop voided the credits, new messages would get
-// credits of their own and the executor would take more often than it can find.
-TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
+// already handed out. New messages ride on those credits, and the consumer
+// empties the queue, with fewer takes than credits. If that left the unspent
+// credits standing, every later message would count against them and its
+// callback would never come; if the drop voided the credits, new messages would
+// get credits of their own and the executor would take more often than it can
+// find. sequence: one rmw_take_sequence for every credit; otherwise rmw_take
+// until a take finds nothing.
+static void lap_then_empty_the_queue(
+  rmw_node_t * node, rmw_qos_profile_t qos, CallbackCounter & counter, const char * topic,
+  bool sequence)
 {
   auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
     test_msgs::msg::UnboundedSequences>();
   qos.depth = 20;  // more than the 15 ring records, so only lapping drops
   auto pub_opts = rmw_get_default_publisher_options();
-  auto * pub = rmw_create_publisher(node, ts, "/listener_lapped", &qos, &pub_opts);
+  auto * pub = rmw_create_publisher(node, ts, topic, &qos, &pub_opts);
   auto sub_opts = rmw_get_default_subscription_options();
-  auto * sub = rmw_create_subscription(node, ts, "/listener_lapped", &qos, &sub_opts);
+  auto * sub = rmw_create_subscription(node, ts, topic, &qos, &sub_opts);
   ASSERT_NE(nullptr, pub);
   ASSERT_NE(nullptr, sub);
   ASSERT_EQ(
@@ -413,13 +417,29 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
   // dropped records' credits are still the executor's to spend.
   const size_t credits = counter.events.load();
   EXPECT_EQ(15u, credits);
-  // The executor: one take per event it was told of.
   size_t taken_count = 0;
-  for (size_t i = 0; i < credits; ++i) {
-    test_msgs::msg::UnboundedSequences recv;
-    bool taken = false;
-    ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
-    taken_count += taken ? 1 : 0;
+  if (sequence) {
+    std::vector<test_msgs::msg::UnboundedSequences> msgs(credits);
+    std::vector<void *> ptrs;
+    for (auto & m : msgs) {
+      ptrs.push_back(&m);
+    }
+    std::vector<rmw_message_info_t> infos(credits);
+    rmw_message_sequence_t seq{};
+    seq.data = ptrs.data();
+    seq.capacity = credits;
+    rmw_message_info_sequence_t info_seq{};
+    info_seq.data = infos.data();
+    info_seq.capacity = credits;
+    ASSERT_EQ(
+      RMW_RET_OK, rmw_take_sequence(sub, credits, &seq, &info_seq, &taken_count, nullptr));
+  } else {
+    for (bool taken = true; taken; ) {
+      test_msgs::msg::UnboundedSequences recv;
+      taken = false;
+      ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+      taken_count += taken ? 1 : 0;
+    }
   }
   // The scenario this pins: some credits found nothing because records lapped.
   ASSERT_LT(taken_count, credits);
@@ -431,6 +451,16 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
 
   auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
   auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
+{
+  lap_then_empty_the_queue(node, qos, counter, "/listener_lapped", false);
+}
+
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCreditsToATakeSequence)
+{
+  lap_then_empty_the_queue(node, qos, counter, "/listener_lapped_sequence", true);
 }
 
 // epoll_ctl interposer, as in test_rmw_wait.cpp: fails EPOLL_CTL_ADD with
