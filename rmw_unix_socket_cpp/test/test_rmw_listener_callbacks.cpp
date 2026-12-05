@@ -36,6 +36,7 @@
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
 
+#include "drain.hpp"
 #include "types.hpp"
 
 // Records what a listener callback was handed. rmw_event_callback_t is a plain
@@ -490,6 +491,34 @@ TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCreditsToWaitSetTakes
 {
   lap_then_empty_the_queue(
     node, ws, qos, counter, "/listener_lapped_wait", Consumer::TakeWhileWaitSaysReady);
+}
+
+// A record can lap between the drain's pin and its prune, so the prune can drop
+// every entry, the one just pushed included. That window is too short to hit
+// from outside the drain, so this calls the step that follows the drops. With
+// entries left, credited stays; with none, no credit has anything to cover, and
+// a consumer that waits sees nothing ready, makes no take, and must still hear
+// of the next message.
+TEST(DrainSettle, DropsThatEmptyTheQueueClearItsCredits)
+{
+  std::deque<rmw_uds::ReceivedMessage> queue(1);
+  size_t unnotified = 3;
+  size_t credited = 2;
+  rmw_uds::DrainTarget t;
+  t.queue = &queue;
+  t.unnotified = &unnotified;
+  t.credited = &credited;
+  rmw_uds::settle_after_drops(t);
+  EXPECT_EQ(1u, unnotified);
+  EXPECT_EQ(2u, credited);
+
+  queue.clear();
+  rmw_uds::settle_after_drops(t);
+  EXPECT_EQ(0u, unnotified);
+  EXPECT_EQ(0u, credited);
+  queue.emplace_back();
+  ++unnotified;
+  EXPECT_EQ(1u, rmw_uds::report_fresh(t));  // the next message is announced
 }
 
 // epoll_ctl interposer, as in test_rmw_wait.cpp: fails EPOLL_CTL_ADD with
