@@ -37,19 +37,24 @@ int create_bound_socket(const std::string & path);
 // Returns fd >= 0 on success, -1 on failure.
 int create_send_socket();
 
-// ConfigError = EMSGSIZE (hard, surface to caller); SoftDrop = transient.
-enum class SendResult { Ok, SoftDrop, ConfigError };
+// ConfigError = EMSGSIZE (hard, surface to caller); QueueFull = the peer's
+// queue had no room (after the wait, if any); SoftDrop = other transient.
+enum class SendResult { Ok, SoftDrop, ConfigError, QueueFull };
 
 // Send a datagram (header + payload) to the given socket path. `peer_label`,
 // if non-null, is a human-readable peer identity (see make_peer_label) shown
 // in the drop/failure diagnostics; pass null when no identity is available.
+// With `wait`, a send that finds no room waits instead of dropping: up to
+// 100 ms for the peer's queue, and up to 100 ms more if this process's send
+// buffer is full too. Needs a send_fd from create_send_socket().
 SendResult send_to(
   int send_fd,
   const std::string & dest_path,
   const WireHeader & header,
   const uint8_t * payload,
   size_t payload_size,
-  const char * peer_label = nullptr);
+  const char * peer_label = nullptr,
+  bool wait = false);
 
 // Build a human-readable peer identity for diagnostics, e.g.
 // "node '/ns/name' on topic '/topic'". Null/empty fields are omitted; a "/"

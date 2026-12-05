@@ -14,11 +14,14 @@
 
 #include "test_base.hpp"
 
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
 #include "test_msgs/srv/basic_types.hpp"
 
+#include "rmw/error_handling.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
 
@@ -364,4 +367,87 @@ TEST_F(ServiceClientTest, SendResponseToGoneClientReturnsOk)
   response.bool_value = true;
   response.int32_value = 7;
   EXPECT_EQ(RMW_RET_OK, rmw_send_response(srv, &request_id, &response));
+}
+
+namespace
+{
+// Datagrams a UDS socket queues before a sender gets EAGAIN: 512 on a host
+// (systemd sets it), 10 in a container with its own network namespace.
+int max_dgram_qlen()
+{
+  int v = 512;
+  if (FILE * f = std::fopen("/proc/sys/net/unix/max_dgram_qlen", "r")) {
+    if (std::fscanf(f, "%d", &v) != 1) {
+      v = 512;
+    }
+    std::fclose(f);
+  }
+  return v;
+}
+}  // namespace
+
+// A request the service's socket could not queue was dropped while
+// rmw_send_request returned OK, and its caller then waited forever for the
+// response. The send now waits for room and reports an error when none comes.
+TEST_F(ServiceClientTest, RequestToAServiceWhoseQueueStaysFullFails)
+{
+  srv = rmw_create_service(node, ts, "/full_srv", &qos);
+  cli = rmw_create_client(node, ts, "/full_srv", &qos);
+  ASSERT_NE(nullptr, srv);
+  ASSERT_NE(nullptr, cli);
+
+  // Nothing takes, so the service's socket fills up.
+  test_msgs::srv::BasicTypes::Request request;
+  const int limit = max_dgram_qlen() + 5;
+  rmw_ret_t ret = RMW_RET_OK;
+  int sent = 0;
+  std::chrono::steady_clock::duration last_call{};
+  while (ret == RMW_RET_OK && sent <= limit) {
+    int64_t seq_id = 0;
+    const auto start = std::chrono::steady_clock::now();
+    ret = rmw_send_request(cli, &request, &seq_id);
+    last_call = std::chrono::steady_clock::now() - start;
+    if (ret == RMW_RET_OK) {
+      ++sent;
+    }
+  }
+  EXPECT_EQ(RMW_RET_ERROR, ret) << "all " << sent << " requests were reported sent";
+  EXPECT_GT(sent, 0);
+  EXPECT_GE(last_call, std::chrono::milliseconds(50)) << "the failed send did not wait for room";
+  rmw_reset_error();
+}
+
+// The same for responses, with the RMW_RET_TIMEOUT rmw.h gives for them:
+// rclcpp and rclpy turn it into a warning instead of throwing.
+TEST_F(ServiceClientTest, ResponseToAClientWhoseQueueStaysFullTimesOut)
+{
+  srv = rmw_create_service(node, ts, "/full_cli_srv", &qos);
+  cli = rmw_create_client(node, ts, "/full_cli_srv", &qos);
+  ASSERT_NE(nullptr, srv);
+  ASSERT_NE(nullptr, cli);
+
+  test_msgs::srv::BasicTypes::Request request;
+  int64_t seq_id = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_send_request(cli, &request, &seq_id));
+  test_msgs::srv::BasicTypes::Request recv_request;
+  rmw_service_info_t request_header;
+  std::memset(&request_header, 0, sizeof(request_header));
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take_request(srv, &request_header, &recv_request, &taken));
+  ASSERT_TRUE(taken);
+
+  // The client takes no response, so its socket fills up.
+  test_msgs::srv::BasicTypes::Response response;
+  const int limit = max_dgram_qlen() + 5;
+  rmw_ret_t ret = RMW_RET_OK;
+  int sent = 0;
+  while (ret == RMW_RET_OK && sent <= limit) {
+    ret = rmw_send_response(srv, &request_header.request_id, &response);
+    if (ret == RMW_RET_OK) {
+      ++sent;
+    }
+  }
+  EXPECT_EQ(RMW_RET_TIMEOUT, ret) << "all " << sent << " responses were reported sent";
+  EXPECT_GT(sent, 0);
+  rmw_reset_error();
 }
