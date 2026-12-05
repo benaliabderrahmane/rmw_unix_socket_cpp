@@ -71,9 +71,10 @@ struct DrainTarget
   // The newest entries no on-new callback has reported (guarded by *queue_mutex):
   // a callback taking over reports only these, as DDS's unread count does.
   size_t * unnotified = nullptr;
-  // Take credits the current callback holds (guarded by *queue_mutex): a take
-  // spends one, and a clear, or a subscription take or drop that leaves the
-  // queue empty, voids them. Reports never push it past the queue size.
+  // Take credits the current callback holds (guarded by *queue_mutex). A
+  // subscription take spends one whatever it finds; a service or client take
+  // spends one per entry it pops. A clear, or a subscription take or drop that
+  // leaves the queue empty, voids them. Reports never push it past the queue size.
   size_t * credited = nullptr;
   // The WireHeader::msg_type this endpoint accepts: 0 topic, 1 request,
   // 2 response. One process reuses a socket path pattern across endpoint
@@ -94,7 +95,7 @@ struct DrainTarget
   // handed to record_message_lost(lost_sub) after it releases that mutex.
   std::map<std::array<uint8_t, 16>, int64_t> * last_sequence = nullptr;
   UdsSubscription * lost_sub = nullptr;
-  // Fired under *callback_mutex after a drain that grew the queue, with the
+  // Fired under *callback_mutex after a drain that queued entries, with the
   // count report_fresh gives (new entries no credit covers yet), and not at
   // all when that is 0. Null on endpoints with no listener callback.
   std::recursive_mutex * callback_mutex = nullptr;
