@@ -272,6 +272,11 @@ refresh_subscribers(
 // registration, the sample goes out as a datagram; the overlap is deduped by
 // the subscriber against its pull watermark. Reusing a generation loaded
 // before step 1 would reopen the lost-sample window — never do that here.
+//
+// An error after step 1 leaves the sample latched: EMSGSIZE in step 4
+// returns RMW_RET_ERROR, and running out of memory in step 3 makes the
+// caller return RMW_RET_BAD_ALLOC. Late joiners still get the sample, and a
+// caller that retries latches a second copy.
 static rmw_ret_t transient_local_publish(
   rmw_uds::UdsPublisher * pub_data,
   rmw_uds::WireHeader hdr,
@@ -324,7 +329,8 @@ static rmw_ret_t transient_local_publish(
     // staging or the slot failed), that segment is already destroyed, so the
     // sample goes out as a volatile publish sends it: through the
     // publisher's ring (shm_mutex, taken here under cache_mutex and nowhere
-    // the other way round), inline below the threshold or if shm fails.
+    // the other way round), inline below the threshold or if shm fails. With
+    // no subscriber to send to, nothing is staged in the ring.
     const uint8_t * wire_data = payload.data();
     size_t wire_size = payload.size();
     rmw_uds::ShmPayloadDescriptor ring_desc;
@@ -333,7 +339,7 @@ static rmw_ret_t transient_local_publish(
       hdr.payload_size = static_cast<uint32_t>(sizeof(staged_desc));
       wire_data = reinterpret_cast<const uint8_t *>(&staged_desc);
       wire_size = sizeof(staged_desc);
-    } else {
+    } else if (targets && !targets->empty()) {
       const auto wire = rmw_uds::shm_prepare_send(
         pub_data->shm_ring, pub_data->shm_mutex, pub_data->context->domain_id,
         payload.data(), payload.size(), hdr, ring_desc);
