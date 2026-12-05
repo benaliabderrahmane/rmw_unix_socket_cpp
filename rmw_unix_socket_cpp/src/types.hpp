@@ -34,6 +34,7 @@
 
 #include "rmw/event.h"
 #include "rmw/event_callback_type.h"
+#include "rmw/qos_policy_kind.h"
 #include "rmw/types.h"
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
 
@@ -146,7 +147,8 @@ struct ReceivedMessage
   // A subscription's large payload stays in the publisher's ring until the
   // take reads it (#86): header.msg_type keeps SHM_PAYLOAD_FLAG, payload is
   // empty, and this names the record, its mapping pinned (shm_pin_payload).
-  ShmPayloadDescriptor shm_desc;
+  // Zeroed otherwise: an inline message is queued without setting it.
+  ShmPayloadDescriptor shm_desc{};
 };
 
 // Payload buffers a receiving endpoint keeps for reuse (#84). A take hands its
@@ -218,8 +220,9 @@ struct ArmedEntry
 // QoS status events (rmw_event.cpp; DESIGN.md, "QoS status events"). Each
 // state is guarded by its endpoint's event_mutex. *_change is what accumulated
 // since the last rmw_take_event, and `unread` counts the status changes
-// recorded since then: it makes a waited-on event ready, and an event callback
-// fires when it goes from 0 to 1 - one take credit per untaken batch.
+// recorded since then: it makes a waited-on event ready, and a message_lost
+// callback fires when it goes from 0 to 1 - one take credit per untaken batch.
+// A graph-driven event's callback is told of every change (see recompute).
 struct UdsEventCallback
 {
   rmw_event_callback_t callback = nullptr;
@@ -238,6 +241,8 @@ struct UdsMatchedState
   int32_t current_count_change = 0;
   size_t unread = 0;
   UdsEventCallback cb;
+  // Incompatible-QoS state only: the policy that failed for the latest new peer.
+  rmw_qos_policy_kind_t last_policy_kind = RMW_QOS_POLICY_INVALID;
   // Counted in UdsContext::matched_events since the first event init on this
   // endpoint; released when the endpoint is destroyed.
   bool counted = false;
@@ -446,6 +451,8 @@ struct UdsPublisher
   // QoS status events. Recursive: an event callback may take its own event.
   std::recursive_mutex event_mutex;
   UdsMatchedState matched;
+  UdsMatchedState incompatible;  // RMW_EVENT_OFFERED_QOS_INCOMPATIBLE
+  UdsMatchedState incompatible_type;  // RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE
 };
 
 // Subscription data
@@ -470,6 +477,8 @@ struct UdsSubscription
   std::mutex queue_mutex;
   std::deque<ReceivedMessage> message_queue;
   SparePayloads spare_payloads;       // guarded by queue_mutex
+  size_t unnotified = 0;  // newest queued entries no callback was told of; guarded by queue_mutex
+  size_t credited = 0;  // takes the current on-new callback is owed; guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   size_t queue_depth = 10;
   std::atomic<uint64_t> reception_seq{1};
@@ -504,6 +513,9 @@ struct UdsSubscription
   // in rmw_event.cpp), so it never waits on a message callback's lock.
   std::recursive_mutex event_mutex;
   UdsMatchedState matched;
+  UdsMatchedState incompatible;  // RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE
+  UdsMatchedState incompatible_type;  // RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE
+  UdsMatchedState liveliness;  // RMW_EVENT_LIVELINESS_CHANGED (see rmw_event.cpp)
   UdsMessageLostState message_lost;
   // message_lost: highest sequence number seen from each publisher GID.
   // Guarded by drain_mutex - only drain_endpoint() touches it - and never
@@ -540,6 +552,8 @@ struct UdsService
   std::mutex queue_mutex;
   std::deque<ReceivedMessage> request_queue;
   SparePayloads spare_payloads;       // guarded by queue_mutex
+  size_t unnotified = 0;  // newest queued entries no callback was told of; guarded by queue_mutex
+  size_t credited = 0;  // takes the current on-new callback is owed; guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   int32_t registry_index = -1;
   UdsContext * context = nullptr;
@@ -585,6 +599,8 @@ struct UdsClient
   std::mutex queue_mutex;
   std::deque<ReceivedMessage> response_queue;
   SparePayloads spare_payloads;       // guarded by queue_mutex
+  size_t unnotified = 0;  // newest queued entries no callback was told of; guarded by queue_mutex
+  size_t credited = 0;  // takes the current on-new callback is owed; guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   std::atomic<int64_t> sequence_number{1};
   int32_t registry_index = -1;

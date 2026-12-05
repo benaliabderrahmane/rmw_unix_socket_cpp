@@ -16,14 +16,17 @@
 #include "identifier.hpp"
 #include "logging.hpp"
 #include "registry.hpp"
+#include "qos.hpp"
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
 #include "validate.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <new>
 
 #include "rcutils/strdup.h"
 #include "rmw/allocators.h"
@@ -31,28 +34,6 @@
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
 #include "tracetools/tracetools.h"
-
-static rmw_qos_profile_t resolve_qos(const rmw_qos_profile_t * qos)
-{
-  rmw_qos_profile_t resolved = *qos;
-  if (resolved.history == RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT) {
-    resolved.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  }
-  if (resolved.depth == 0) {
-    resolved.depth = 10;
-  }
-  if (resolved.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
-    resolved.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE)
-  {
-    resolved.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
-  }
-  if (resolved.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT ||
-    resolved.durability == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE)
-  {
-    resolved.durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
-  }
-  return resolved;
-}
 
 static int64_t system_now_ns()
 {
@@ -92,17 +73,29 @@ rmw_publisher_t * rmw_create_publisher(
     return nullptr;
   }
 
-  auto * pub_data = new (std::nothrow) rmw_uds::UdsPublisher();
-  if (!pub_data) {
+  // Out of memory in here (the BEST_AVAILABLE registry read included) fails the create.
+  rmw_uds::UdsPublisher * pub_data = nullptr;
+  try {
+    pub_data = new rmw_uds::UdsPublisher();
+    pub_data->gid.generate(ctx->context_id);
+    pub_data->topic_name = topic_name;
+    pub_data->type_name = rmw_uds::make_ros_type_name(
+      callbacks->message_namespace_, callbacks->message_name_);
+    // Peers match by the type name in a registry slot: one cut there would
+    // never match its own type.
+    if (pub_data->type_name.size() >= sizeof(rmw_uds::RegistryEntry::type_name)) {
+      delete pub_data;
+      RMW_SET_ERROR_MSG("type name longer than a registry slot holds");
+      return nullptr;
+    }
+    pub_data->qos = rmw_uds::resolve_qos(
+      *qos_profile, rmw_uds::QosSide::Publisher,
+      rmw_uds::peer_qos(ctx->registry_ptr, *qos_profile, rmw_uds::ENTRY_SUBSCRIPTION, topic_name));
+  } catch (const std::bad_alloc &) {
+    delete pub_data;
     RMW_SET_ERROR_MSG("failed to allocate publisher data");
     return nullptr;
   }
-
-  pub_data->gid.generate(ctx->context_id);
-  pub_data->topic_name = topic_name;
-  pub_data->type_name = rmw_uds::make_ros_type_name(
-    callbacks->message_namespace_, callbacks->message_name_);
-  pub_data->qos = resolve_qos(qos_profile);
   pub_data->type_support = type_support;
   pub_data->callbacks = callbacks;
   pub_data->context = ctx;
@@ -112,12 +105,18 @@ rmw_publisher_t * rmw_create_publisher(
   // so a slot visible to any subscriber always names a mappable, validated
   // segment. On failure the publisher runs latch-less (live delivery is
   // unaffected, late joiners get no history) and the slot publishes an empty
-  // name, which pullers skip.
+  // name, which pullers skip. Running out of memory fails the create.
   if (pub_data->qos.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL) {
-    if (!rmw_uds::tl_ring_create(
-        pub_data->tl_ring, ctx->domain_id, pub_data->gid.data,
-        pub_data->qos.depth))
-    {
+    bool latched_cache = false;
+    try {
+      latched_cache = rmw_uds::tl_ring_create(
+        pub_data->tl_ring, ctx->domain_id, pub_data->gid.data, pub_data->qos.depth);
+    } catch (const std::bad_alloc &) {
+      delete pub_data;
+      RMW_SET_ERROR_MSG("failed to allocate the latched cache");
+      return nullptr;
+    }
+    if (!latched_cache) {
       RMW_UDS_LOG_ERROR(
         "latched cache unavailable for TRANSIENT_LOCAL topic '%s' — late "
         "joiners will not receive retained samples", topic_name);
@@ -140,22 +139,23 @@ rmw_publisher_t * rmw_create_publisher(
   // locate and pull the history themselves (see tl_ring_pull).
   std::strncpy(entry.socket_path, pub_data->tl_ring.shm_name.c_str(),
     sizeof(entry.socket_path) - 1);
-  entry.qos_reliability = static_cast<uint8_t>(pub_data->qos.reliability);
-  entry.qos_durability = static_cast<uint8_t>(pub_data->qos.durability);
-  entry.qos_history = static_cast<uint8_t>(pub_data->qos.history);
-  entry.qos_depth = static_cast<uint32_t>(pub_data->qos.depth);
+  rmw_uds::registry_entry_set_qos(
+    entry, pub_data->qos,
+    type_support->get_type_hash_func ? type_support->get_type_hash_func(type_support) : nullptr);
 
   pub_data->registry_index = rmw_uds::registry_add(header, entry);
 
   if (pub_data->registry_index < 0) {
     RMW_UDS_LOG_ERROR(
-      "registry full — cannot create publisher for topic '%s' (node=%s%s). "
-      "Increase REGISTRY_MAX_ENTRIES or check for slot leaks.",
+      "no free registry slot — cannot create publisher for topic '%s' (node=%s%s). "
+      "Free /dev/shm if it is full, otherwise increase REGISTRY_MAX_ENTRIES or check "
+      "for slot leaks.",
       topic_name,
       node_data->ns.c_str(), node_data->name.c_str());
     rmw_uds::tl_ring_close(pub_data->tl_ring);
     delete pub_data;
-    RMW_SET_ERROR_MSG("registry full — cannot create publisher");
+    RMW_SET_ERROR_MSG(
+      "no free registry slot (registry or /dev/shm full) — cannot create publisher");
     return nullptr;
   }
 
@@ -171,6 +171,11 @@ rmw_publisher_t * rmw_create_publisher(
   pub->implementation_identifier = rmw_uds::identifier;
   pub->data = pub_data;
   pub->topic_name = rcutils_strdup(topic_name, node->context->options.allocator);
+  if (!pub->topic_name) {
+    auto _r [[maybe_unused]] = rmw_destroy_publisher(const_cast<rmw_node_t *>(node), pub);
+    RMW_SET_ERROR_MSG("failed to copy publisher topic name");
+    return nullptr;
+  }
   pub->options = publisher_options ? *publisher_options : rmw_get_default_publisher_options();
   pub->can_loan_messages = false;
 
@@ -193,7 +198,11 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
   if (pub_data) {
     // Releases this publisher's matched event state, and waits out a listener
     // recompute of it before the delete.
-    rmw_uds::forget_graph_events(pub_data->context, pub_data, RMW_EVENT_PUBLICATION_MATCHED);
+    for (auto type : {RMW_EVENT_PUBLICATION_MATCHED, RMW_EVENT_OFFERED_QOS_INCOMPATIBLE,
+        RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE})
+    {
+      rmw_uds::forget_graph_events(pub_data->context, pub_data, type);
+    }
     if (pub_data->context && pub_data->registry_index >= 0) {
       auto * header = rmw_uds::registry_header(pub_data->context->registry_ptr);
       rmw_uds::registry_remove(header, pub_data->registry_index);
@@ -239,7 +248,10 @@ refresh_subscribers(
     auto fresh = std::make_shared<std::vector<rmw_uds::CachedSubscriber>>();
     fresh->reserve(subs.size());
     for (const auto & s : subs) {
-      if (!s.socket_path.empty()) {
+      // Another type or incompatible QoS: not matched, so not delivered to (as with DDS).
+      if (!s.socket_path.empty() &&
+        rmw_uds::endpoints_match(pub_data->type_name, pub_data->qos, s.type_name, s.qos))
+      {
         fresh->push_back(
           {s.socket_path,
             rmw_uds::make_peer_label(
@@ -270,6 +282,11 @@ refresh_subscribers(
 // registration, the sample goes out as a datagram; the overlap is deduped by
 // the subscriber against its pull watermark. Reusing a generation loaded
 // before step 1 would reopen the lost-sample window — never do that here.
+//
+// An error after step 1 leaves a sample that step 1 latched in the cache:
+// EMSGSIZE in step 4 returns RMW_RET_ERROR, and running out of memory in
+// step 3 makes the caller return RMW_RET_BAD_ALLOC. Late joiners still get
+// such a sample, and a caller that retries latches a second copy.
 static rmw_ret_t transient_local_publish(
   rmw_uds::UdsPublisher * pub_data,
   rmw_uds::WireHeader hdr,
@@ -318,15 +335,26 @@ static rmw_ret_t transient_local_publish(
 
     // Live fan-out: payloads at or above the datagram threshold reuse the
     // durable segment the latch just committed (same bytes, same
-    // descriptor). If the latch did NOT commit, the segment is already
-    // destroyed, so fall back to the inline send, which surfaces EMSGSIZE.
+    // descriptor). If the latch did NOT commit (no latched cache, or the
+    // staging or the slot failed), that segment is already destroyed, so the
+    // sample goes out as a volatile publish sends it: through the
+    // publisher's ring (shm_mutex, taken here under cache_mutex and nowhere
+    // the other way round), inline below the threshold or if shm fails. With
+    // no subscriber to send to, nothing is staged in the ring.
     const uint8_t * wire_data = payload.data();
     size_t wire_size = payload.size();
+    rmw_uds::ShmPayloadDescriptor ring_desc;
     if (staged && latched && payload.size() >= rmw_uds::SHM_PAYLOAD_THRESHOLD) {
       hdr.msg_type |= rmw_uds::SHM_PAYLOAD_FLAG;
       hdr.payload_size = static_cast<uint32_t>(sizeof(staged_desc));
       wire_data = reinterpret_cast<const uint8_t *>(&staged_desc);
       wire_size = sizeof(staged_desc);
+    } else if (targets && !targets->empty()) {
+      const auto wire = rmw_uds::shm_prepare_send(
+        pub_data->shm_ring, pub_data->shm_mutex, pub_data->context->domain_id,
+        payload.data(), payload.size(), hdr, ring_desc);
+      wire_data = wire.data;
+      wire_size = wire.size;
     }
 
     if (targets) {
@@ -350,11 +378,14 @@ static rmw_ret_t transient_local_publish(
   return RMW_RET_OK;
 }
 
+// Out of memory returns RMW_RET_BAD_ALLOC, except in serialization, which
+// reports RMW_RET_ERROR. Unwinding to the catch releases what the publish
+// allocated (PublishReportsBadAlloc fails each allocation in turn).
 rmw_ret_t rmw_publish(
   const rmw_publisher_t * publisher,
   const void * ros_message,
   rmw_publisher_allocation_t * allocation)
-{
+try {
   (void)allocation;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
@@ -444,13 +475,17 @@ rmw_ret_t rmw_publish(
   }
 
   return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("out of memory publishing");
+  return RMW_RET_BAD_ALLOC;
 }
 
+// Out of memory returns RMW_RET_BAD_ALLOC, as in rmw_publish.
 rmw_ret_t rmw_publish_serialized_message(
   const rmw_publisher_t * publisher,
   const rmw_serialized_message_t * serialized_message,
   rmw_publisher_allocation_t * allocation)
-{
+try {
   (void)allocation;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(serialized_message, RMW_RET_INVALID_ARGUMENT);
@@ -515,6 +550,9 @@ rmw_ret_t rmw_publish_serialized_message(
   }
 
   return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("out of memory publishing");
+  return RMW_RET_BAD_ALLOC;
 }
 
 rmw_ret_t rmw_publisher_count_matched_subscriptions(
@@ -533,7 +571,10 @@ rmw_ret_t rmw_publisher_count_matched_subscriptions(
   auto subs = rmw_uds::registry_query(
     header, rmw_uds::ENTRY_SUBSCRIPTION, pub_data->topic_name.c_str(), nullptr, nullptr);
 
-  *subscription_count = subs.size();
+  *subscription_count = std::count_if(
+    subs.begin(), subs.end(), [pub_data](const rmw_uds::RegistryQueryResult & s) {
+      return rmw_uds::endpoints_match(pub_data->type_name, pub_data->qos, s.type_name, s.qos);
+    });
   return RMW_RET_OK;
 }
 

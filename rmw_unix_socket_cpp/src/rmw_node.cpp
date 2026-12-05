@@ -77,13 +77,17 @@ rmw_node_t * rmw_create_node(
   entry.pid = getpid();
   std::strncpy(entry.node_name, name, sizeof(entry.node_name) - 1);
   std::strncpy(entry.node_namespace, namespace_, sizeof(entry.node_namespace) - 1);
+  // Node slots have no topic, so topic_name carries the enclave for
+  // rmw_get_node_names_with_enclaves.
+  std::strncpy(entry.topic_name, context->options.enclave ? context->options.enclave : "/",
+    sizeof(entry.topic_name) - 1);
 
   node_data->registry_index = rmw_uds::registry_add(header, entry);
 
   if (node_data->registry_index < 0) {
     auto _r [[maybe_unused]] = rmw_destroy_guard_condition(graph_gc);
     delete node_data;
-    RMW_SET_ERROR_MSG("registry full — cannot create node");
+    RMW_SET_ERROR_MSG("no free registry slot (registry or /dev/shm full) — cannot create node");
     return nullptr;
   }
 

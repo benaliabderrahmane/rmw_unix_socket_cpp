@@ -26,6 +26,7 @@
 #include <sys/types.h>
 
 #include "rmw/types.h"
+#include "rosidl_runtime_c/type_hash.h"
 
 namespace rmw_uds
 {
@@ -36,7 +37,9 @@ static constexpr uint32_t REGISTRY_MAX_ENTRIES = 32768;
 // cleanup scan only the used slot prefix instead of all REGISTRY_MAX_ENTRIES.
 // Layout v5: adds the doorbell_bits bitmap to the header so ring_doorbells
 // visits only doorbell slots instead of every slot below high_water_slot.
-static constexpr uint32_t REGISTRY_VERSION = 5;
+// Layout v6: adds liveliness, deadline, lifespan, lease duration and the type
+// hash to every slot, so graph queries report the full QoS profile and type.
+static constexpr uint32_t REGISTRY_VERSION = 6;
 
 enum RegistryEntryType : uint8_t
 {
@@ -78,13 +81,23 @@ struct RegistryEntry
   uint8_t qos_history;
   uint8_t pad2;
   uint32_t qos_depth;
+  // v6. The durations are rmw_time_t copied bytewise: a uint64_t member would
+  // be misaligned in either this struct or the slot (their payloads sit 4 bytes apart).
+  uint8_t qos_liveliness;
+  uint8_t type_hash_version;
+  uint8_t type_hash[32];
+  uint8_t pad3[2];
+  uint8_t qos_deadline[16];
+  uint8_t qos_lifespan[16];
+  uint8_t qos_lease_duration[16];
+  uint8_t pad4[4];
 };
 
 // Shm-mapped layout guard (see RegistryEntrySlot below). These structs are
 // copied byte-for-byte through shared memory; the offsets below depend only on
 // the Linux ABI (pid_t == 4) and the fixed char-array sizes. A change here must
 // bump REGISTRY_VERSION.
-static_assert(sizeof(RegistryEntry) == 1164, "RegistryEntry shm layout changed");
+static_assert(sizeof(RegistryEntry) == 1252, "RegistryEntry shm layout changed");
 static_assert(offsetof(RegistryEntry, type) == 0, "RegistryEntry layout changed");
 static_assert(offsetof(RegistryEntry, pid) == 4, "RegistryEntry layout changed");
 static_assert(offsetof(RegistryEntry, gid) == 8, "RegistryEntry layout changed");
@@ -115,15 +128,19 @@ static_assert(offsetof(RegistryEntry, qos_depth) == 1160, "RegistryEntry layout 
 // torn copy. Relaxed is enough; the fences and seq give the ordering.
 //
 // Protocol (remove):
-//   1. CAS state <current> -> RESERVED   (claims removal; loses race => abort)
-//   2. seq.fetch_add(1)                  -> begin payload teardown
+//   1. CAS seq <even, as read> -> odd    (claims removal, begins teardown;
+//                                         loses race or slot rewritten => abort)
+//   2. state.store(RESERVED)             -> readers past step 4 skip the zeroed slot
 //   3. copy out socket_path; zero the payload with relaxed atomic stores
 //   4. seq.fetch_add(1)                  -> end teardown
 //   5. state.store(EMPTY, release)       -> only now is the slot reusable
 //   6. generation.fetch_add(1)
 //   7. unlink(socket_path)               -> syscall, deliberately after step 5
 //
-// Step 5 must follow the teardown, not replace step 1: a slot published as
+// Step 1 claims by seq, not by state: a slot removed and re-added with the same
+// type since the remover read it shows the same state but a later seq.
+//
+// Step 5 must follow the teardown, not replace step 2: a slot published as
 // EMPTY while its payload is still being erased can be claimed by a concurrent
 // add, whose fresh payload the teardown then zeroes and whose live socket it
 // unlinks — leaving a slot with a valid type but an empty node_name that
@@ -149,13 +166,21 @@ struct RegistryEntrySlot
   uint8_t qos_history;
   uint8_t pad2;
   uint32_t qos_depth;
+  uint8_t qos_liveliness;
+  uint8_t type_hash_version;
+  uint8_t type_hash[32];
+  uint8_t pad3[2];
+  uint8_t qos_deadline[16];
+  uint8_t qos_lifespan[16];
+  uint8_t qos_lease_duration[16];
+  uint8_t pad4[4];
 };
 
 // Shm-mapped layout guard: RegistryEntrySlot is mapped across processes; DESIGN
-// pins it at 1168 bytes. The seqlock head (seq + state + pad) makes it 4 bytes
+// pins it at 1256 bytes. The seqlock head (seq + state + pad) makes it 4 bytes
 // larger than RegistryEntry. sizeof(pthread_mutex_t) is NOT asserted (libc/arch
 // specific), so RegistryHeader's total size is intentionally left unguarded.
-static_assert(sizeof(RegistryEntrySlot) == 1168, "RegistryEntrySlot shm layout changed");
+static_assert(sizeof(RegistryEntrySlot) == 1256, "RegistryEntrySlot shm layout changed");
 static_assert(offsetof(RegistryEntrySlot, seq) == 0, "RegistryEntrySlot layout changed");
 static_assert(offsetof(RegistryEntrySlot, state) == 4, "RegistryEntrySlot layout changed");
 static_assert(offsetof(RegistryEntrySlot, pid) == 8, "RegistryEntrySlot layout changed");
@@ -168,8 +193,9 @@ struct RegistryHeader
   std::atomic<uint32_t> version;
   uint32_t max_entries;
   std::atomic<uint64_t> generation;
-  // Robust mutex retained only for the one-time init handshake on shm creation.
-  // Hot paths (add / remove / query / cleanup) never take it.
+  // Reserved: nothing initializes or locks it (builds up to 0.6.0 initialized
+  // it, never locked it). A flock on the shm file serializes creation
+  // (registry_open); the field keeps the header layout unchanged.
   pthread_mutex_t init_mutex;
   // Monotonic upper bound on used slot indices: max(idx)+1 ever stored. Lets
   // query/cleanup scan only [0, high_water_slot) instead of all max_entries.
@@ -199,13 +225,19 @@ int registry_open(
 // Close the shared memory registry.
 void registry_close(int fd, void * ptr, size_t size);
 
-// Add an entry. Lock-free. Returns slot index or -1 if registry is full
-// (after attempting to reclaim stale slots).
+// Add an entry. Lock-free. Returns slot index or -1 if no slot is free (after
+// attempting to reclaim stale slots) or its pages cannot be committed: a full
+// /dev/shm, or MADV_POPULATE_WRITE refused in a mapping the open did not commit
+// whole.
 int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry);
 
 // Remove an entry by index. Lock-free. No-op if index is out of range or
 // the slot is already empty.
 void registry_remove(RegistryHeader * header, int32_t index);
+
+// Remove every endpoint slot this process created from the context `context_id`
+// (the GID's bytes 8-15). Only this process can remove or reuse those slots.
+void registry_remove_context(RegistryHeader * header, pid_t pid, uint64_t context_id);
 
 // Sweep the registry, removing slots whose owning PID is no longer alive
 // (per /proc/<pid>). Lock-free; safe to call concurrently with add/remove.
@@ -225,7 +257,12 @@ struct RegistryQueryResult
   uint8_t gid[16];
   RegistryEntryType type;
   rmw_qos_profile_t qos;
+  rosidl_type_hash_t type_hash;
 };
+
+// Fill an entry's QoS fields and type hash (type_hash may be null: zeros).
+void registry_entry_set_qos(
+  RegistryEntry & entry, const rmw_qos_profile_t & qos, const rosidl_type_hash_t * type_hash);
 
 // Iterate all slots and return entries matching all non-null filters.
 // type_filter == ENTRY_EMPTY matches any type. Lock-free; readers may run

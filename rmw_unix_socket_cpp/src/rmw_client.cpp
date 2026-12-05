@@ -17,6 +17,7 @@
 #include "listener.hpp"
 #include "logging.hpp"
 #include "registry.hpp"
+#include "qos.hpp"
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
@@ -24,32 +25,13 @@
 
 #include <chrono>
 #include <cstring>
+#include <new>
 
 #include "rcutils/strdup.h"
 #include "rmw/allocators.h"
 #include "rmw/check_type_identifiers_match.h"
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
-
-static rmw_qos_profile_t resolve_qos(const rmw_qos_profile_t * qos)
-{
-  rmw_qos_profile_t resolved = *qos;
-  if (resolved.history == RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT) {
-    resolved.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  }
-  if (resolved.depth == 0) {resolved.depth = 10;}
-  if (resolved.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
-    resolved.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE)
-  {
-    resolved.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
-  }
-  if (resolved.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT ||
-    resolved.durability == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE)
-  {
-    resolved.durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
-  }
-  return resolved;
-}
 
 static int64_t system_now_ns()
 {
@@ -88,23 +70,26 @@ rmw_client_t * rmw_create_client(
     return nullptr;
   }
 
-  auto * cli_data = new (std::nothrow) rmw_uds::UdsClient();
-  if (!cli_data) {
+  // Out of memory in here fails the create.
+  rmw_uds::UdsClient * cli_data = nullptr;
+  try {
+    cli_data = new rmw_uds::UdsClient();
+    cli_data->gid.generate(ctx->context_id);
+    cli_data->service_name = service_name;
+    cli_data->type_name = rmw_uds::make_ros_type_name(sc.service_namespace, sc.service_name);
+    cli_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "cli");
+  } catch (const std::bad_alloc &) {
+    delete cli_data;
     RMW_SET_ERROR_MSG("failed to allocate client data");
     return nullptr;
   }
-
-  cli_data->gid.generate(ctx->context_id);
-  cli_data->service_name = service_name;
-  cli_data->type_name = rmw_uds::make_ros_type_name(sc.service_namespace, sc.service_name);
-  cli_data->qos = resolve_qos(qos_policies);
+  cli_data->qos = rmw_uds::resolve_qos(*qos_policies, rmw_uds::QosSide::Service);
   cli_data->request_callbacks = sc.request;
   cli_data->response_callbacks = sc.response;
   cli_data->context = ctx;
   cli_data->node = node_data;
 
   // Create and bind socket for receiving responses
-  cli_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "cli");
   cli_data->socket_fd = rmw_uds::create_bound_socket(cli_data->socket_path);
   if (cli_data->socket_fd < 0) {
     delete cli_data;
@@ -124,16 +109,16 @@ rmw_client_t * rmw_create_client(
   std::strncpy(entry.topic_name, service_name, sizeof(entry.topic_name) - 1);
   std::strncpy(entry.type_name, cli_data->type_name.c_str(), sizeof(entry.type_name) - 1);
   std::strncpy(entry.socket_path, cli_data->socket_path.c_str(), sizeof(entry.socket_path) - 1);
-  entry.qos_reliability = static_cast<uint8_t>(cli_data->qos.reliability);
-  entry.qos_durability = static_cast<uint8_t>(cli_data->qos.durability);
-  entry.qos_depth = static_cast<uint32_t>(cli_data->qos.depth);
+  rmw_uds::registry_entry_set_qos(
+    entry, cli_data->qos,
+    type_support->get_type_hash_func ? type_support->get_type_hash_func(type_support) : nullptr);
 
   cli_data->registry_index = rmw_uds::registry_add(header, entry);
 
   if (cli_data->registry_index < 0) {
     rmw_uds::close_socket(cli_data->socket_fd, cli_data->socket_path);
     delete cli_data;
-    RMW_SET_ERROR_MSG("registry full");
+    RMW_SET_ERROR_MSG("no free registry slot (registry or /dev/shm full)");
     return nullptr;
   }
 
@@ -148,6 +133,11 @@ rmw_client_t * rmw_create_client(
   cli->implementation_identifier = rmw_uds::identifier;
   cli->data = cli_data;
   cli->service_name = rcutils_strdup(service_name, node->context->options.allocator);
+  if (!cli->service_name) {
+    auto _r [[maybe_unused]] = rmw_destroy_client(const_cast<rmw_node_t *>(node), cli);
+    RMW_SET_ERROR_MSG("failed to copy client service name");
+    return nullptr;
+  }
   return cli;
 }
 
@@ -281,6 +271,7 @@ rmw_ret_t rmw_take_response(
   while (!cli_data->response_queue.empty()) {
     auto msg = std::move(cli_data->response_queue.front());
     cli_data->response_queue.pop_front();
+    cli_data->credited -= cli_data->credited > 0 ? 1 : 0;
     rmw_uds::PayloadRecycler recycle{cli_data->spare_payloads, msg.payload};
 
     if (!rmw_uds::deserialize(msg.payload.data(), msg.payload.size(),

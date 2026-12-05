@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -28,6 +29,9 @@
 #include "rmw/check_type_identifiers_match.h"
 #include "rmw/error_handling.h"
 #include "rmw/get_node_info_and_types.h"
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/get_service_endpoint_info.h"
+#endif
 #include "rmw/get_service_names_and_types.h"
 #include "rmw/get_topic_endpoint_info.h"
 #include "rmw/get_topic_names_and_types.h"
@@ -145,6 +149,50 @@ static rmw_ret_t fill_names_and_types(
 extern "C"
 {
 
+// One registry query for names, namespaces and (when non-null) enclaves, so the
+// three arrays always describe the same set of nodes.
+static rmw_ret_t get_node_names_impl(
+  const rmw_node_t * node,
+  rcutils_string_array_t * node_names,
+  rcutils_string_array_t * node_namespaces,
+  rcutils_string_array_t * enclaves)
+{
+  auto * ctx = get_context(node);
+  auto nodes = query_all(ctx, rmw_uds::ENTRY_NODE);
+
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  auto fini_all = [&]() {
+      auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
+      auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
+      if (enclaves) {
+        auto _re [[maybe_unused]] = rcutils_string_array_fini(enclaves);
+      }
+    };
+  if (rcutils_string_array_init(node_names, nodes.size(), &alloc) != RCUTILS_RET_OK ||
+    rcutils_string_array_init(node_namespaces, nodes.size(), &alloc) != RCUTILS_RET_OK ||
+    (enclaves && rcutils_string_array_init(enclaves, nodes.size(), &alloc) != RCUTILS_RET_OK))
+  {
+    fini_all();
+    return RMW_RET_ERROR;
+  }
+
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    node_names->data[i] = rcutils_strdup(nodes[i].node_name.c_str(), alloc);
+    node_namespaces->data[i] = rcutils_strdup(nodes[i].node_namespace.c_str(), alloc);
+    // Node slots keep the enclave in topic_name (see rmw_create_node).
+    if (enclaves) {
+      enclaves->data[i] = rcutils_strdup(nodes[i].topic_name.c_str(), alloc);
+    }
+    if (!node_names->data[i] || !node_namespaces->data[i] || (enclaves && !enclaves->data[i])) {
+      fini_all();
+      RMW_SET_ERROR_MSG("failed to allocate node name/namespace/enclave");
+      return RMW_RET_BAD_ALLOC;
+    }
+  }
+
+  return RMW_RET_OK;
+}
+
 rmw_ret_t rmw_get_node_names(
   const rmw_node_t * node,
   rcutils_string_array_t * node_names,
@@ -161,31 +209,7 @@ rmw_ret_t rmw_get_node_names(
   {
     return RMW_RET_INVALID_ARGUMENT;
   }
-
-  auto * ctx = get_context(node);
-  auto nodes = query_all(ctx, rmw_uds::ENTRY_NODE);
-
-  rcutils_allocator_t alloc = rcutils_get_default_allocator();
-  auto ret = rcutils_string_array_init(node_names, nodes.size(), &alloc);
-  if (ret != RCUTILS_RET_OK) {return RMW_RET_ERROR;}
-  ret = rcutils_string_array_init(node_namespaces, nodes.size(), &alloc);
-  if (ret != RCUTILS_RET_OK) {
-    auto _r [[maybe_unused]] = rcutils_string_array_fini(node_names);
-    return RMW_RET_ERROR;
-  }
-
-  for (size_t i = 0; i < nodes.size(); ++i) {
-    node_names->data[i] = rcutils_strdup(nodes[i].node_name.c_str(), alloc);
-    node_namespaces->data[i] = rcutils_strdup(nodes[i].node_namespace.c_str(), alloc);
-    if (!node_names->data[i] || !node_namespaces->data[i]) {
-      auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
-      auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
-      RMW_SET_ERROR_MSG("failed to allocate node name/namespace");
-      return RMW_RET_BAD_ALLOC;
-    }
-  }
-
-  return RMW_RET_OK;
+  return get_node_names_impl(node, node_names, node_namespaces, nullptr);
 }
 
 rmw_ret_t rmw_get_node_names_with_enclaves(
@@ -195,33 +219,19 @@ rmw_ret_t rmw_get_node_names_with_enclaves(
   rcutils_string_array_t * enclaves)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node_names, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node_namespaces, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(enclaves, RMW_RET_INVALID_ARGUMENT);
-  if (rmw_check_zero_rmw_string_array(enclaves) != RMW_RET_OK) {
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  if (rmw_check_zero_rmw_string_array(node_names) != RMW_RET_OK ||
+    rmw_check_zero_rmw_string_array(node_namespaces) != RMW_RET_OK ||
+    rmw_check_zero_rmw_string_array(enclaves) != RMW_RET_OK)
+  {
     return RMW_RET_INVALID_ARGUMENT;
   }
-
-  auto ret = rmw_get_node_names(node, node_names, node_namespaces);
-  if (ret != RMW_RET_OK) {return ret;}
-
-  rcutils_allocator_t alloc = rcutils_get_default_allocator();
-  auto ret2 = rcutils_string_array_init(enclaves, node_names->size, &alloc);
-  if (ret2 != RCUTILS_RET_OK) {
-    auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
-    auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
-    return RMW_RET_ERROR;
-  }
-
-  for (size_t i = 0; i < node_names->size; ++i) {
-    enclaves->data[i] = rcutils_strdup("/", alloc);
-    if (!enclaves->data[i]) {
-      auto _rn [[maybe_unused]] = rcutils_string_array_fini(node_names);
-      auto _rns [[maybe_unused]] = rcutils_string_array_fini(node_namespaces);
-      auto _re [[maybe_unused]] = rcutils_string_array_fini(enclaves);
-      RMW_SET_ERROR_MSG("failed to allocate enclave");
-      return RMW_RET_BAD_ALLOC;
-    }
-  }
-  return RMW_RET_OK;
+  return get_node_names_impl(node, node_names, node_namespaces, enclaves);
 }
 
 rmw_ret_t rmw_count_publishers(
@@ -504,6 +514,8 @@ rmw_ret_t rmw_get_publishers_info_by_topic(
     if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_topic_type(&info, pubs[i].type_name.c_str(), allocator);
     if (r != RMW_RET_OK) {goto fail_pub;}
+    r = rmw_topic_endpoint_info_set_topic_type_hash(&info, &pubs[i].type_hash);
+    if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_endpoint_type(&info, RMW_ENDPOINT_PUBLISHER);
     if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_qos_profile(&info, &pubs[i].qos);
@@ -556,6 +568,8 @@ rmw_ret_t rmw_get_subscriptions_info_by_topic(
     if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_topic_type(&info, subs[i].type_name.c_str(), allocator);
     if (r != RMW_RET_OK) {goto fail_sub;}
+    r = rmw_topic_endpoint_info_set_topic_type_hash(&info, &subs[i].type_hash);
+    if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_endpoint_type(&info, RMW_ENDPOINT_SUBSCRIPTION);
     if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_qos_profile(&info, &subs[i].qos);
@@ -570,6 +584,89 @@ fail_sub:
   auto _rs [[maybe_unused]] = rmw_topic_endpoint_info_array_fini(subscriptions_info, allocator);
   return RMW_RET_ERROR;
 }
+
+#if __has_include("rmw/get_service_endpoint_info.h")
+// Lyrical and later. One endpoint per entity: a service or client is one socket, not a DDS
+// request/reply reader-writer pair.
+static rmw_ret_t get_info_by_service(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * service_name,
+  rmw_service_endpoint_info_array_t * info_array,
+  rmw_uds::RegistryEntryType entry_type,
+  rmw_endpoint_type_t endpoint_type)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(allocator, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(service_name, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(info_array, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
+  if (rmw_service_endpoint_info_array_check_zero(info_array) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+
+  std::vector<rmw_uds::RegistryQueryResult> entries;
+  try {
+    entries = query_all(get_context(node), entry_type, service_name);
+  } catch (const std::bad_alloc &) {
+    RMW_SET_ERROR_MSG("out of memory reading the registry");
+    return RMW_RET_BAD_ALLOC;
+  }
+  // Empty result: the zeroed array as given, since an allocator may return null for allocate(0).
+  if (entries.empty()) {return RMW_RET_OK;}
+  auto ret = rmw_service_endpoint_info_array_init_with_size(info_array, entries.size(), allocator);
+  if (ret != RMW_RET_OK) {return ret;}
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    auto & info = info_array->info_array[i];
+    const auto & e = entries[i];
+    // Each setter's code is kept, so an allocation failure returns RMW_RET_BAD_ALLOC.
+    if ((ret = rmw_service_endpoint_info_set_node_name(&info, e.node_name.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_node_namespace(
+        &info, e.node_namespace.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_service_type(&info, e.type_name.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_service_type_hash(&info, &e.type_hash)) ||
+      (ret = rmw_service_endpoint_info_set_endpoint_type(&info, endpoint_type)) ||
+      (ret = rmw_service_endpoint_info_set_endpoint_count(&info, 1)) ||
+      (ret = rmw_service_endpoint_info_set_gids(
+        &info, e.gid, 1, RMW_GID_STORAGE_SIZE, allocator)) ||
+      (ret = rmw_service_endpoint_info_set_qos_profiles(&info, &e.qos, 1, allocator)))
+    {
+      auto _r [[maybe_unused]] = rmw_service_endpoint_info_array_fini(info_array, allocator);
+      return ret;
+    }
+  }
+  return RMW_RET_OK;
+}
+
+rmw_ret_t rmw_get_clients_info_by_service(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * service_name,
+  bool no_mangle,
+  rmw_service_endpoint_info_array_t * clients_info)
+{
+  (void)no_mangle;
+  return get_info_by_service(
+    node, allocator, service_name, clients_info, rmw_uds::ENTRY_CLIENT, RMW_ENDPOINT_CLIENT);
+}
+
+rmw_ret_t rmw_get_servers_info_by_service(
+  const rmw_node_t * node,
+  rcutils_allocator_t * allocator,
+  const char * service_name,
+  bool no_mangle,
+  rmw_service_endpoint_info_array_t * servers_info)
+{
+  (void)no_mangle;
+  return get_info_by_service(
+    node, allocator, service_name, servers_info, rmw_uds::ENTRY_SERVICE, RMW_ENDPOINT_SERVER);
+}
+#endif
 
 rmw_ret_t rmw_compare_gids_equal(
   const rmw_gid_t * gid1,

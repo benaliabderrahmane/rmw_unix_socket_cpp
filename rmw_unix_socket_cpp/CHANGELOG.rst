@@ -5,8 +5,33 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Added**
+
+* **The clients and servers of a service** (#87).
+  ``rmw_get_clients_info_by_service`` and ``rmw_get_servers_info_by_service``
+  answer from the registry on Lyrical and later, instead of the
+  ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
+  is one socket rather than a DDS reader/writer pair.
+* **The graph reports the full QoS profile and the type hash.** Deadline,
+  lifespan, liveliness and lease duration read as zero before. ``get_actual_qos``
+  reports unspecified durations as infinite, and BEST_AVAILABLE is resolved
+  against the existing peers as rmw_dds_common does.
+* **The incompatible-QoS events**, counting the same-type peers whose profile
+  does not match and naming the first failing policy.
+* **The incompatible-type and liveliness-changed events.** A publisher is alive
+  while it is in the graph; no lease or manual assertion is tracked.
+
 **Changed**
 
+* **Publishers and subscriptions match as DDS does** (#92). Only endpoints of the
+  same type with a compatible QoS profile exchange data, count as matched or get
+  latched history: a best-effort publisher and a reliable subscription no longer
+  exchange data. ``rmw_qos_profile_check_compatible`` follows rmw_dds_common.
+  A publisher or subscription whose type name is longer than 255 characters is
+  refused, since its peers would read it cut and never match it.
+* **Graph event callbacks are told of every match and unmatch**, as the DDS RMWs
+  do, instead of once per untaken batch: a callback hears the number of changes
+  one registry read found. One take still collects every change.
 * **Init and shutdown follow the rmw contract.** ``rmw_init``
   refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
   context that was not shut down, and the init options calls refuse an invalid
@@ -16,6 +41,15 @@ Forthcoming
 
 **Fixed**
 
+* **A stale-slot sweep no longer wipes a live endpoint.** Two sweeps of one
+  dead entry could interleave so that one reaped the slot, a live process
+  re-added an endpoint of the same type there, and the other, having checked
+  the slot's ``seq`` and then claimed it by its type, tore down the live entry
+  and unlinked its socket, leaving that endpoint silently deaf. Every remover
+  now claims a slot by a compare-and-swap of its ``seq``. 0.6.0 and earlier
+  claim by a compare-and-swap of the slot's type, and a process claiming one
+  way can own a slot a process claiming the other way owns too; the v6 layout
+  below keeps the two builds out of each other's registry.
 * **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
   ``rmw_send_response`` take a ``const void *`` response, so our ``void *``
   definition no longer matched the header and the Rolling build farm failed
@@ -27,6 +61,44 @@ Forthcoming
   Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
   ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
   code. test_rmw_implementation, rcl and rcl_action check all of these.
+* **The registry fits Docker's default 64 MB /dev/shm.** On Linux 5.14 and later
+  a registry this version creates is no longer zero-filled, so it takes only the
+  pages in use instead of ~41 MB.
+  The build.ros2.org devel jobs died with SIGBUS on the second domain, and a
+  container no longer needs ``--shm-size=1g`` for the registry. A full
+  ``/dev/shm`` now makes ``rmw_init`` or the entity creation fail instead of
+  killing the process. Older kernels commit the whole registry as before, and a
+  process that locks its memory with ``mlockall`` still commits all of it.
+* **Processes starting a domain together no longer split it.** An exclusive
+  ``flock`` decides who sizes and initializes a new registry. Before, a process
+  that opened it before its creator had sized it took it for a stale one,
+  deleted it and created another, so processes started together could end up on
+  different registries. A held lock cannot hang ``rmw_init``: it fails after 2 s.
+* **Each node's enclave is reported.** ``rmw_get_node_names_with_enclaves``
+  returned ``/`` for every node. Names, namespaces and enclaves come from one
+  registry query, so the three arrays describe the same nodes. ``rmw_init``
+  refuses an enclave longer than 255 characters, rcl's own limit, which a
+  node would have reported truncated.
+* **Endpoints never destroyed leave the graph with their context.**
+  ``rmw_context_fini`` removes them, as DDS deletes them with the participant.
+  They stayed in the registry until the process exited, so later contexts in the
+  same process still saw and matched them.
+* **KEEP_LAST services and clients keep their QoS depth** instead of 100
+  entries. KEEP_ALL keeps the 100-entry bound.
+* **New-message, request and response callbacks hear only of new entries.** They
+  were also told of entries an earlier callback had heard of, and of more entries
+  than the queue held after an overflow. A cleared callback's credits are
+  dropped. This matches Fast DDS and what rclcpp's tests expect.
+
+**Upgrade notes**
+
+* **Registry layout v6.** Slots grow from 1168 to 1256 bytes (the registry from
+  about 38 to 41 MB). As with every layout change, each build replaces a registry
+  created by the other: upgrade every process on a host together. Where the
+  registry cannot be locked (an AppArmor profile without lock permission, a
+  kernel without file locking), this version cannot replace a registry 0.6.0
+  left behind and ``rmw_init`` fails naming it: stop every process on the
+  domain and remove ``/dev/shm/ros2_uds_<domain_id>``, or reboot.
 
 0.6.0 (2026-11-18)
 ------------------
