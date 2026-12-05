@@ -1862,8 +1862,8 @@ TEST_F(QosTest, CreateReportsBadAlloc)
   const size_t entries_before = entries();
 
   // Fails allocation n of one create, for n = 1, 2, ... until a create makes fewer. A
-  // create that succeeds although allocation n failed must be one `degraded` accepts.
-  auto sweep = [](auto create, auto destroy, auto degraded) {
+  // create may not succeed although allocation n failed.
+  auto sweep = [](auto create, auto destroy) {
       for (int n = 1; n < 1000; ++n) {
         decltype(create()) endpoint = nullptr;
         fail_allocation_at = n;
@@ -1876,7 +1876,7 @@ TEST_F(QosTest, CreateReportsBadAlloc)
         const bool failed_one = fail_allocation_at == 0;
         fail_allocation_at = 0;
         if (endpoint) {
-          EXPECT_TRUE(!failed_one || degraded(endpoint))
+          EXPECT_FALSE(failed_one)
             << "allocation " << n << " failed and the create succeeded";
           destroy(endpoint);
           if (!failed_one) {return;}
@@ -1886,11 +1886,6 @@ TEST_F(QosTest, CreateReportsBadAlloc)
         }
       }
       ADD_FAILURE() << "no create succeeded";
-    };
-  const auto never = [](auto) {return false;};
-  // tl_ring_create's own allocations (its name, its slot table) only disable the cache.
-  const auto without_cache = [](rmw_publisher_t * p) {
-      return static_cast<rmw_uds::UdsPublisher *>(p->data)->tl_ring.base == nullptr;
     };
   auto destroy_pub = [&](rmw_publisher_t * p) {
       EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));
@@ -1906,13 +1901,13 @@ TEST_F(QosTest, CreateReportsBadAlloc)
     };
   auto create_srv = [&] {return rmw_create_service(node, srv_ts, "/ba_alloc_srv", &srv_qos);};
   auto create_cli = [&] {return rmw_create_client(node, srv_ts, "/ba_alloc_srv", &srv_qos);};
-  sweep(create_pub, destroy_pub, without_cache);
+  sweep(create_pub, destroy_pub);
   EXPECT_EQ(tl_before, shm_objects(tl_prefix));
   EXPECT_EQ(mapped_before, uds_mappings());
-  sweep(create_sub, destroy_sub, never);
+  sweep(create_sub, destroy_sub);
   EXPECT_EQ(mapped_before, uds_mappings());
-  sweep(create_srv, destroy_srv, never);
-  sweep(create_cli, destroy_cli, never);
+  sweep(create_srv, destroy_srv);
+  sweep(create_cli, destroy_cli);
   EXPECT_EQ(sockets_before, sockets()) << "after the allocation sweep";
   EXPECT_EQ(entries_before, entries()) << "after the allocation sweep";
 
