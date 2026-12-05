@@ -56,6 +56,7 @@ pipeline {
           JOB="$WORKSPACE/ci_job"
           rm -rf "$JOB"
           mkdir -p "$JOB/ws"
+          date +%s > "$JOB/start"
 
           # The workspace container mounts ws/ at /tmp/ws, so it clones this
           # commit from a bundle there: no network, no credentials.
@@ -95,6 +96,15 @@ EOF
         always {
           junit allowEmptyResults: true, testResults: 'ci_job/ws/test_results/**/*.xml'
           archiveArtifacts allowEmptyArchive: true, artifacts: 'ci_job/job.sh'
+          // job.sh names its images <epoch>.<ns>.ci_* and never removes them.
+          // Remove the ones made since this build started; docker rmi keeps
+          // any image a running container still uses.
+          sh '''#!/bin/bash
+            start=$(cat ci_job/start 2>/dev/null) || exit 0
+            docker images --format '{{.Repository}}' \
+              | awk -F. -v s="$start" '$1 ~ /^[0-9]+$/ && $1 >= s && $3 ~ /^ci_/' \
+              | sort -u | xargs -r docker rmi > /dev/null || true
+          '''
           deleteDir()
         }
       }
