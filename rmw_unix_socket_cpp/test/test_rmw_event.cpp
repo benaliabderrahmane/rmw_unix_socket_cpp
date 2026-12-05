@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include "test_msgs/msg/basic_types.hpp"
+#include "test_msgs/msg/empty.hpp"
 
 #include "rmw/error_handling.h"
 #include "rmw/event.h"
@@ -209,19 +210,22 @@ static constexpr int LAST_EVENT_TYPE =
 static bool is_subscription_type(rmw_event_type_t t)
 {
   return t == RMW_EVENT_MESSAGE_LOST || t == RMW_EVENT_SUBSCRIPTION_MATCHED ||
-         t == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE;
+         t == RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE ||
+         t == RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE || t == RMW_EVENT_LIVELINESS_CHANGED;
 }
 
 static bool is_publisher_type(rmw_event_type_t t)
 {
-  return t == RMW_EVENT_PUBLICATION_MATCHED || t == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE;
+  return t == RMW_EVENT_PUBLICATION_MATCHED || t == RMW_EVENT_OFFERED_QOS_INCOMPATIBLE ||
+         t == RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE;
 }
 
-// message_lost, matched and incompatible QoS need no clock; deadline and
-// liveliness do, and incompatible type is not reported yet. Every refused type
-// must be refused through *_event_init with RMW_RET_UNSUPPORTED, the one
-// failure rclcpp swallows (UnsupportedEventTypeException); any other failure
-// surfaces later, unhandled, when the executor registers its callback.
+// message_lost, matched, incompatible QoS and type, and liveliness changed (a
+// publisher is alive while its registry slot is) need no clock; deadlines and
+// liveliness lost do. Every refused type must be refused through
+// *_event_init with RMW_RET_UNSUPPORTED, the one failure rclcpp swallows
+// (UnsupportedEventTypeException); any other failure surfaces later,
+// unhandled, when the executor registers its callback.
 TEST_F(EventTest, OnlyClockFreeEventTypesAreSupported)
 {
   for (int i = 0; i <= LAST_EVENT_TYPE; ++i) {
@@ -384,7 +388,7 @@ TEST_F(EventTest, EventFiniOfAnUninitializedHandleIsANoOp)
 // being this function returning a failure with no message behind it.
 TEST_F(EventTest, EventSetCallbackReportsUnsupportedWithAMessage)
 {
-  rmw_event_t event = our_event(RMW_EVENT_LIVELINESS_CHANGED);
+  rmw_event_t event = our_event(RMW_EVENT_REQUESTED_DEADLINE_MISSED);
   EXPECT_EQ(RMW_RET_UNSUPPORTED, rmw_event_set_callback(&event, nullptr, nullptr));
   EXPECT_TRUE(rmw_error_is_set());
   rmw_reset_error();
@@ -652,6 +656,185 @@ TEST_F(EventTest, IncompatibleQosIsNotReportedWhenThePeerLeaves)
   ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));
   EXPECT_EQ(1, st.total_count);
   EXPECT_EQ(0, st.total_count_change);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
+}
+
+// --- incompatible type, liveliness changed --------------------------------
+
+// A publisher and a subscription of another type on the fixture's topic: the
+// fixture's subscription counts the publisher, its publisher the subscription,
+// and neither is matched. A departure, as for incompatible QoS, reports nothing.
+TEST_F(EventTest, IncompatibleTypeCountsThePeersOfAnotherType)
+{
+  const auto * empty_ts =
+    rosidl_typesupport_cpp::get_message_type_support_handle<test_msgs::msg::Empty>();
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * other_pub = rmw_create_publisher(node, empty_ts, "/event_test_topic", &qos, &pub_opts);
+  ASSERT_NE(nullptr, other_pub);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * other_sub = rmw_create_subscription(node, empty_ts, "/event_test_topic", &qos, &sub_opts);
+  ASSERT_NE(nullptr, other_sub);
+  OnExit destroy{[&]() {
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, other_sub));
+    }};
+
+  rmw_event_t sub_ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_event_init(&sub_ev, sub, RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE));
+  rmw_event_t pub_ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_publisher_event_init(&pub_ev, pub, RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE));
+  for (rmw_event_t * ev : {&sub_ev, &pub_ev}) {
+    rmw_incompatible_type_status_t st{};
+    bool taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take_event(ev, &st, &taken));
+    ASSERT_TRUE(taken);
+    EXPECT_EQ(1, st.total_count);
+    EXPECT_EQ(1, st.total_count_change);
+    ASSERT_EQ(RMW_RET_OK, rmw_take_event(ev, &st, &taken));
+    EXPECT_EQ(1, st.total_count);
+    EXPECT_EQ(0, st.total_count_change);
+  }
+  size_t count = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_count_matched_publishers(sub, &count));
+  EXPECT_EQ(1u, count);
+  ASSERT_EQ(RMW_RET_OK, rmw_publisher_count_matched_subscriptions(pub, &count));
+  EXPECT_EQ(1u, count);
+
+  ASSERT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, other_pub));
+  rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
+  ASSERT_NE(nullptr, ws);
+  void * arr[1] = {&sub_ev};
+  rmw_events_t events{1, arr};
+  rmw_time_t timeout{0, 50000000};
+  EXPECT_EQ(RMW_RET_TIMEOUT, rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, ws, &timeout));
+  EXPECT_EQ(nullptr, arr[0]) << "a departure made the event ready";
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
+  rmw_incompatible_type_status_t st{};
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&sub_ev, &st, &taken));
+  EXPECT_EQ(1, st.total_count);
+  EXPECT_EQ(0, st.total_count_change);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&sub_ev));
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&pub_ev));
+}
+
+// A subscription's matched publishers are the alive ones: one joining is +1,
+// one leaving -1, and liveliness is kept apart from the matched event.
+TEST_F(EventTest, LivelinessChangedFollowsTheMatchedPublishers)
+{
+  rmw_event_t live = rmw_get_zero_initialized_event();
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&live, sub, RMW_EVENT_LIVELINESS_CHANGED));
+  rmw_event_t matched = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_subscription_event_init(&matched, sub, RMW_EVENT_SUBSCRIPTION_MATCHED));
+  rmw_liveliness_changed_status_t st{};
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&live, &st, &taken));
+  ASSERT_TRUE(taken);
+  EXPECT_EQ(1, st.alive_count);  // the fixture's publisher
+  EXPECT_EQ(1, st.alive_count_change);
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&live, &st, &taken));
+  EXPECT_EQ(1, st.alive_count);
+  EXPECT_EQ(0, st.alive_count_change);
+
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * second = rmw_create_publisher(node, ts, "/event_test_topic", &qos, &pub_opts);
+  ASSERT_NE(nullptr, second);
+  rmw_matched_status_t mst{};
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&matched, &mst, &taken));  // must not take liveliness's change
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&live, &st, &taken));
+  EXPECT_EQ(2, st.alive_count);
+  EXPECT_EQ(1, st.alive_count_change);
+
+  ASSERT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, second));
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&live, &st, &taken));
+  EXPECT_EQ(1, st.alive_count);
+  EXPECT_EQ(-1, st.alive_count_change);
+  EXPECT_EQ(0, st.not_alive_count);
+  EXPECT_EQ(0, st.not_alive_count_change);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&live));
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&matched));
+}
+
+// DDS calls its listener once per match and unmatch. Subscriptions created or
+// destroyed back to back often reach one recompute together; the callback must
+// still be told of each, so an EventsExecutor runs the same takes.
+TEST_F(EventTest, AMatchedCallbackIsToldOfEveryMatchAndUnmatch)
+{
+  rmw_event_t ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
+  EventCounter counter;
+  ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
+  OnExit clear{[&]() {EXPECT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, nullptr, nullptr));}};
+  ASSERT_EQ(1u, counter.events.load());  // the fixture's subscription
+  auto await_events = [&counter](size_t target) {
+      for (int waited = 0; waited < 2000 && counter.events.load() < target; waited += 5) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      return counter.events.load();
+    };
+
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * a = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
+  ASSERT_NE(nullptr, a);
+  auto * b = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
+  ASSERT_NE(nullptr, b);
+  EXPECT_EQ(3u, await_events(3));
+  ASSERT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, a));
+  ASSERT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, b));
+  EXPECT_EQ(5u, await_events(5));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(5u, counter.events.load()) << "told of more changes than happened";
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
+}
+
+// The same without the race: the publisher's event lock, which every recompute
+// holds, is held while two subscriptions join, so the listener (woken by their
+// registration) reads both in one recompute, and its one callback counts both.
+TEST_F(EventTest, OneRecomputeThatFindsTwoMatchesCountsBoth)
+{
+  rmw_event_t ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(RMW_RET_OK, rmw_publisher_event_init(&ev, pub, RMW_EVENT_PUBLICATION_MATCHED));
+  EventCounter counter;
+  ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, EventCounter::fire, &counter));
+  OnExit clear{[&]() {EXPECT_EQ(RMW_RET_OK, rmw_event_set_callback(&ev, nullptr, nullptr));}};
+  rmw_matched_status_t st{};
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));  // the fixture's subscription
+  const size_t calls = counter.calls.load();
+  const size_t events = counter.events.load();
+
+  auto sub_opts = rmw_get_default_subscription_options();
+  rmw_subscription_t * a = nullptr;
+  rmw_subscription_t * b = nullptr;
+  OnExit destroy{[&]() {
+      for (auto * s : {a, b}) {
+        if (s) {
+          EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));
+        }
+      }
+    }};
+  {
+    // Creating a subscription takes neither this lock nor the listener's.
+    std::lock_guard<std::recursive_mutex> hold(
+      static_cast<rmw_uds::UdsPublisher *>(pub->data)->event_mutex);
+    a = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
+    b = rmw_create_subscription(node, ts, "/event_test_topic", &qos, &sub_opts);
+  }
+  ASSERT_NE(nullptr, a);
+  ASSERT_NE(nullptr, b);
+  ASSERT_TRUE(await_calls(counter, calls + 1)) << "the joins were not announced";
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(calls + 1, counter.calls.load()) << "the joins were not read by one recompute";
+  EXPECT_EQ(events + 2, counter.events.load()) << "one callback for two matches counted one";
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));
+  EXPECT_TRUE(taken);
+  EXPECT_EQ(3u, st.current_count);
+  EXPECT_EQ(2, st.current_count_change);
   EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
 }
 
