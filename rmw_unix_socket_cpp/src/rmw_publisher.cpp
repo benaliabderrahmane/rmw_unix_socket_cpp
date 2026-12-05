@@ -105,12 +105,18 @@ rmw_publisher_t * rmw_create_publisher(
   // so a slot visible to any subscriber always names a mappable, validated
   // segment. On failure the publisher runs latch-less (live delivery is
   // unaffected, late joiners get no history) and the slot publishes an empty
-  // name, which pullers skip.
+  // name, which pullers skip. Running out of memory fails the create.
   if (pub_data->qos.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL) {
-    if (!rmw_uds::tl_ring_create(
-        pub_data->tl_ring, ctx->domain_id, pub_data->gid.data,
-        pub_data->qos.depth))
-    {
+    bool latched_cache = false;
+    try {
+      latched_cache = rmw_uds::tl_ring_create(
+        pub_data->tl_ring, ctx->domain_id, pub_data->gid.data, pub_data->qos.depth);
+    } catch (const std::bad_alloc &) {
+      delete pub_data;
+      RMW_SET_ERROR_MSG("failed to allocate the latched cache");
+      return nullptr;
+    }
+    if (!latched_cache) {
       RMW_UDS_LOG_ERROR(
         "latched cache unavailable for TRANSIENT_LOCAL topic '%s' — late "
         "joiners will not receive retained samples", topic_name);

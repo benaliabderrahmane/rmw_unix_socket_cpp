@@ -397,7 +397,8 @@ struct TlPulledRecord
 // per-record ranges are committed by posix_fallocate at latch time, so an
 // idle publisher's ring costs an inode and a page, not depth x slot_bytes of
 // RAM. Returns false on failure — the publisher then runs latch-less (no
-// replay) and its slot publishes an empty name.
+// replay) and its slot publishes an empty name. Running out of memory throws
+// std::bad_alloc before anything is created.
 bool tl_ring_create(
   TlRingWriter & ring,
   size_t domain_id,

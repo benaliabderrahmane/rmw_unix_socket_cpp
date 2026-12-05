@@ -803,16 +803,8 @@ bool tl_ring_create(
     domain_id, pid, owner_counter, time_component);
 
   // Allocated before the segment exists, so running out of memory has nothing to undo.
-  std::string shm_name;
-  std::vector<std::unique_ptr<DurableShmSegment>> durable_segs;
-  try {
-    shm_name = name;
-    durable_segs.resize(slots);
-  } catch (const std::bad_alloc &) {
-    RMW_UDS_LOG_WARN_THROTTLE(
-      5000, "out of memory for '%s' — latched replay disabled for this publisher", name);
-    return false;
-  }
+  std::string shm_name = name;
+  std::vector<std::unique_ptr<DurableShmSegment>> durable_segs(slots);
 
   int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0644);
   if (fd < 0 && errno == EEXIST) {
