@@ -71,6 +71,8 @@ protected:
     qos.depth = depth;
     qos.reliability = rel;
     qos.durability = dur;
+    // Explicit: a system-default liveliness on both sides is a possible incompatibility.
+    qos.liveliness = RMW_QOS_POLICY_LIVELINESS_AUTOMATIC;
     return qos;
   }
 };
@@ -911,21 +913,92 @@ TEST_F(QosTest, QosCompatibilityCheck)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       reliable, reliable, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, compat);
+  EXPECT_STREQ("", reason);
 
-  // Best effort pub + Reliable sub = Warning
+  // Best effort pub + Reliable sub = Error (DDS rules: they do not match)
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       best_effort, reliable, &compat, reason, sizeof(reason)));
-  EXPECT_EQ(RMW_QOS_COMPATIBILITY_WARNING, compat);
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ("best effort publisher and reliable subscription", reason);
 
-  // Volatile pub + Transient local sub = Warning
+  // Every finding is reported; with no buffer the result is the same.
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, transient, &compat, reason, sizeof(reason)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ(
+    "best effort publisher and reliable subscription; "
+    "volatile publisher and transient local subscription", reason);
+  compat = RMW_QOS_COMPATIBILITY_OK;
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, reliable, &compat, nullptr, 0));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+
+  // A short buffer is truncated and still NUL-terminated.
+  char small[8];
+  std::memset(small, 'x', sizeof(small));
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, reliable, &compat, small, sizeof(small)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ("best ef", small);
+
+  // A second finding is cut at the end of the buffer and nothing past it is written.
+  char mid[128];
+  std::memset(mid, 'x', sizeof(mid));
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      best_effort, transient, &compat, mid, 52));
+  EXPECT_STREQ("best effort publisher and reliable subscription; vo", mid);
+  for (size_t i = 52; i < sizeof(mid); ++i) {
+    EXPECT_EQ('x', mid[i]) << i;
+  }
+
+  // A warning that applies is reported after the errors too, as rmw's API
+  // describes the buffer; the verdict and its first policy stay the error's.
+  auto pub_unknown_live = best_effort;
+  auto sub_unknown_live = reliable;
+  pub_unknown_live.liveliness = RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT;
+  sub_unknown_live.liveliness = RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT;
+  EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
+      pub_unknown_live, sub_unknown_live, &compat, reason, sizeof(reason)));
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
+  EXPECT_STREQ(
+    "best effort publisher and reliable subscription; "
+    "liveliness is not resolved yet and may be incompatible", reason);
+  rmw_qos_policy_kind_t kind = RMW_QOS_POLICY_INVALID;
+  EXPECT_EQ(
+    RMW_QOS_COMPATIBILITY_ERROR,
+    rmw_uds::qos_compatibility(pub_unknown_live, sub_unknown_live, &kind));
+  EXPECT_EQ(RMW_QOS_POLICY_RELIABILITY, kind);
+
+  // Volatile pub + Transient local sub = Error
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       volatile_dur, transient, &compat, reason, sizeof(reason)));
-  EXPECT_EQ(RMW_QOS_COMPATIBILITY_WARNING, compat);
+  EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, compat);
 
   // Transient local pub + Transient local sub = OK
   EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(
       transient, transient, &compat, reason, sizeof(reason)));
   EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, compat);
+
+  // A BEST_AVAILABLE deadline or lease compares as its nearly infinite value,
+  // as in rmw_dds_common: a publisher created first, with no peer, resolves it
+  // to infinite, and a subscription asking for a finite one never matches.
+  auto durations = [&](rmw_time_t pub_t, rmw_time_t sub_t, bool lease) {
+      auto p = reliable;
+      auto s = reliable;
+      (lease ? p.liveliness_lease_duration : p.deadline) = pub_t;
+      (lease ? s.liveliness_lease_duration : s.deadline) = sub_t;
+      EXPECT_EQ(RMW_RET_OK, rmw_qos_profile_check_compatible(p, s, &compat, nullptr, 0));
+      return compat;
+    };
+  const rmw_time_t best = RMW_QOS_DEADLINE_BEST_AVAILABLE;
+  const rmw_time_t second{1, 0};
+  const rmw_time_t none{0, 0};
+  for (bool lease : {false, true}) {
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, durations(best, second, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_ERROR, durations(none, best, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, durations(second, best, lease)) << lease;
+    EXPECT_EQ(RMW_QOS_COMPATIBILITY_OK, durations(best, best, lease)) << lease;
+  }
 }
 
 // --- Multiple subscribers ---

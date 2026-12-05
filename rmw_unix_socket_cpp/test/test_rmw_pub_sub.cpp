@@ -20,11 +20,14 @@
 #include "test_msgs/msg/strings.hpp"
 #include "test_msgs/msg/unbounded_sequences.hpp"
 
+#include "rmw/error_handling.h"
 #include "rmw/event.h"
 #include "rmw/events_statuses/events_statuses.h"
 #include "rmw/qos_profiles.h"
 #include "rmw/serialized_message.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
+#include "rosidl_typesupport_fastrtps_cpp/identifier.hpp"
+#include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
 
 #include <atomic>
 #include <chrono>
@@ -84,6 +87,45 @@ TEST_F(PubSubTest, CreateDestroySubscription)
   ASSERT_NE(nullptr, sub);
   EXPECT_STREQ("/test_topic", sub->topic_name);
   EXPECT_EQ(uds_id(), sub->implementation_identifier);
+}
+
+// Peers match by the type name in their registry slot, which holds 255
+// characters. A longer one, stored cut, would never match its own type, so the
+// endpoint is refused.
+TEST_F(PubSubTest, ATypeNameLongerThanARegistrySlotIsRefused)
+{
+  const auto * fastrtps = get_message_typesupport_handle(
+    ts, rosidl_typesupport_fastrtps_cpp::typesupport_identifier);
+  ASSERT_NE(nullptr, fastrtps);
+  auto callbacks = *static_cast<const message_type_support_callbacks_t *>(fastrtps->data);
+  rosidl_message_type_support_t long_ts = *fastrtps;
+  long_ts.data = &callbacks;
+  std::string name(255 - std::strlen("test_msgs/msg/"), 'N');  // the longest that fits
+  callbacks.message_name_ = name.c_str();
+
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  pub = rmw_create_publisher(node, &long_ts, "/long_type_name", &qos, &pub_opts);
+  ASSERT_NE(nullptr, pub);
+  sub = rmw_create_subscription(node, &long_ts, "/long_type_name", &qos, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+  size_t matched = 0;
+  EXPECT_EQ(RMW_RET_OK, rmw_publisher_count_matched_subscriptions(pub, &matched));
+  EXPECT_EQ(1u, matched);
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  sub = nullptr;
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  pub = nullptr;
+
+  name += 'N';
+  callbacks.message_name_ = name.c_str();
+  EXPECT_EQ(nullptr, rmw_create_publisher(node, &long_ts, "/long_type_name", &qos, &pub_opts));
+  EXPECT_TRUE(rmw_error_is_set());
+  rmw_reset_error();
+  EXPECT_EQ(
+    nullptr, rmw_create_subscription(node, &long_ts, "/long_type_name", &qos, &sub_opts));
+  EXPECT_TRUE(rmw_error_is_set());
+  rmw_reset_error();
 }
 
 TEST_F(PubSubTest, PublishAndTake)
