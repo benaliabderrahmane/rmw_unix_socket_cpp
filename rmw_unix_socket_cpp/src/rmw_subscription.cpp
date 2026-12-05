@@ -111,6 +111,10 @@ static bool take_front(
     }
     ++lost.count;
   }
+  // Nothing left for any credit to cover. A consumer that stops at the first
+  // take that finds nothing leaves its other credits unspent, and the next
+  // message must still be announced.
+  sub->credited = 0;
   return false;
 }
 
@@ -569,6 +573,11 @@ rmw_ret_t rmw_take_sequence(
       rmw_take, subscription, message_sequence->data[*taken],
       msg.header.source_timestamp_ns, true);
     (*taken)++;
+  }
+  // The loop stops at the queue's size, so no take_front found it empty: clear
+  // the credits as that take would have.
+  if (sub_data->message_queue.empty()) {
+    sub_data->credited = 0;
   }
 
   message_sequence->size = *taken;
