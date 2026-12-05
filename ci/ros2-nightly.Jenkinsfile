@@ -60,8 +60,11 @@ pipeline {
 
           # job.sh reads this repos file here on the host; the workspace
           # container then clones this commit from the bundle, which it sees
-          # under its ws/ mount at /tmp/ws: no network, no credentials.
-          git bundle create "$JOB/ws/rmw_unix_socket_cpp.bundle" HEAD
+          # under its ws/ mount at /tmp/ws: no network, no credentials. The
+          # commit goes in on a branch: "vcs export --exact" fails on a commit
+          # that no remote branch contains.
+          git update-ref refs/heads/ros2-nightly HEAD
+          git bundle create "$JOB/ws/rmw_unix_socket_cpp.bundle" ros2-nightly
           cat > "$JOB/ws/rmw_unix_socket_cpp.repos" <<EOF
 repositories:
   rmw_unix_socket_cpp:
