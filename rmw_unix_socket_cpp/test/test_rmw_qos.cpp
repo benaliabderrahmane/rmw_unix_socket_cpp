@@ -1861,9 +1861,9 @@ static size_t uds_mappings()
 // sanitizer job checks the heap, the counts below the latched caches in /dev/shm and
 // the segments mapped). Covers a BEST_AVAILABLE publisher (registry read, latched cache),
 // a BEST_AVAILABLE subscription (registry read, history pull from a latched publisher,
-// a large sample included), a service and a client. Only the publisher may still be
-// created after a failed allocation, and only without its latched cache. The context
-// allocator's copy of each endpoint's name fails the create too.
+// a large sample included), a service and a client. No create may succeed after a
+// failed allocation. The context allocator's copy of each endpoint's name fails the
+// create too.
 TEST_F(QosTest, CreateReportsBadAlloc)
 {
   auto latched = make_qos(
