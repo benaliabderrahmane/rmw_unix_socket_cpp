@@ -25,6 +25,7 @@
 #include <dirent.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -36,6 +37,10 @@ namespace rmw_uds
 
 static constexpr int RECV_BUF_SIZE = 48 * 1024 * 1024;  // 48 MB
 static constexpr int SEND_BUF_SIZE = 48 * 1024 * 1024;  // 48 MB
+// SO_SNDTIMEO for send_to(wait), the default max_blocking_time of a DDS
+// reliable writer. The kernel applies it twice: to the wait for room in this
+// socket's send buffer, then to the wait for room in the peer's queue.
+static constexpr int SEND_WAIT_MS = 100;
 
 std::string ensure_socket_dir(size_t domain_id)
 {
@@ -90,11 +95,20 @@ int create_bound_socket(const std::string & path)
 
 int create_send_socket()
 {
-  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  // Blocking, so that send_to(wait) can wait for room in a full peer queue;
+  // every other send passes MSG_DONTWAIT. SO_SNDTIMEO bounds that wait.
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) {
     RMW_UDS_LOG_ERROR(
       "send socket(AF_UNIX, SOCK_DGRAM) failed: %s (errno=%d)",
       std::strerror(errno), errno);
+    return -1;
+  }
+  const struct timeval wait_limit = {0, SEND_WAIT_MS * 1000};
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait_limit, sizeof(wait_limit)) != 0) {
+    RMW_UDS_LOG_ERROR(
+      "setsockopt(SO_SNDTIMEO) failed: %s (errno=%d)", std::strerror(errno), errno);
+    close(fd);
     return -1;
   }
 
@@ -134,7 +148,8 @@ SendResult send_to(
   const WireHeader & header,
   const uint8_t * payload,
   size_t payload_size,
-  const char * peer_label)
+  const char * peer_label,
+  bool wait)
 {
   struct sockaddr_un addr;
   std::memset(&addr, 0, sizeof(addr));
@@ -154,7 +169,13 @@ SendResult send_to(
   msg.msg_iov = iov;
   msg.msg_iovlen = (payload_size > 0) ? 2 : 1;
 
-  ssize_t sent = sendmsg(send_fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+  // A signal ends a wait early with EINTR; restarting it keeps the message.
+  // ponytail: each restart gets a fresh SO_SNDTIMEO, so a steady stream of
+  // signals stretches the wait; track a deadline here if that ever matters.
+  ssize_t sent;
+  do {
+    sent = sendmsg(send_fd, &msg, (wait ? 0 : MSG_DONTWAIT) | MSG_NOSIGNAL);
+  } while (sent < 0 && errno == EINTR);
   if (sent >= 0) {
     return SendResult::Ok;
   }
@@ -195,6 +216,7 @@ SendResult send_to(
         "Slow subscriber or undersized SO_RCVBUF.",
         peer_label ? peer_label : "peer", dest_path.c_str(), total,
         std::strerror(err));
+      result = SendResult::QueueFull;
       break;
     case ENOENT:
     case ECONNREFUSED:

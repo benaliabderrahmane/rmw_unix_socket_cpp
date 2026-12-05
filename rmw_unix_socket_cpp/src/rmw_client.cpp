@@ -247,10 +247,16 @@ rmw_ret_t rmw_send_request(
     service_path = cli_data->cached_service_path;
   }
 
-  if (!service_path.empty()) {
+  // A dropped request leaves its caller waiting forever for the response, so
+  // a full service queue is waited on and, if it stays full, reported.
+  if (!service_path.empty() &&
     rmw_uds::send_to(
       cli_data->context->send_socket_fd,
-      service_path, hdr, wire.data, wire.size);
+      service_path, hdr, wire.data, wire.size, nullptr, true) == rmw_uds::SendResult::QueueFull)
+  {
+    RMW_SET_ERROR_MSG(
+      "request not sent: no room in the service's queue or this process's send buffer");
+    return RMW_RET_ERROR;
   }
   // No service found yet — still return OK (request will be sent on retry)
   return RMW_RET_OK;

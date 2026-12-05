@@ -300,12 +300,24 @@ rmw_ret_t rmw_send_response(
     clients_local = srv_data->cached_clients;
   }
 
+  // A dropped response leaves its client waiting forever, so a full client
+  // queue is waited on and, if it stays full, reported as the timeout rmw.h
+  // gives for this call (rclcpp and rclpy warn on it).
+  auto send = [&](const std::string & path) -> rmw_ret_t {
+      if (rmw_uds::send_to(
+          srv_data->context->send_socket_fd, path, hdr, wire.data, wire.size,
+          nullptr, true) == rmw_uds::SendResult::QueueFull)
+      {
+        RMW_SET_ERROR_MSG(
+          "response not sent: no room in the client's queue or this process's send buffer");
+        return RMW_RET_TIMEOUT;
+      }
+      return RMW_RET_OK;
+    };
+
   for (const auto & c : clients_local) {
     if (std::memcmp(c.gid, request_header->writer_guid, sizeof(c.gid)) == 0) {
-      rmw_uds::send_to(
-        srv_data->context->send_socket_fd,
-        c.socket_path, hdr, wire.data, wire.size);
-      return RMW_RET_OK;
+      return send(c.socket_path);
     }
   }
 
@@ -317,10 +329,7 @@ rmw_ret_t rmw_send_response(
   for (const auto & c : clients) {
     if (c.socket_path.empty()) {continue;}
     if (std::memcmp(c.gid, request_header->writer_guid, sizeof(c.gid)) == 0) {
-      rmw_uds::send_to(
-        srv_data->context->send_socket_fd,
-        c.socket_path, hdr, wire.data, wire.size);
-      return RMW_RET_OK;
+      return send(c.socket_path);
     }
   }
   // No live client matches this request id: the client timed out and shut down

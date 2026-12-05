@@ -15,9 +15,12 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <vector>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -302,4 +305,48 @@ TEST_F(TransportTest, CleanupOrphanFilesMissingDirIsNoop)
   // Non-existent domain directory must not crash or error.
   rmw_uds::cleanup_orphan_socket_files(99999);
   SUCCEED();
+}
+
+// send_to(wait) on a full queue waits for room instead of dropping: a reader
+// that starts draining within the wait gets the message.
+TEST_F(TransportTest, WaitingSendIsDeliveredOnceTheReaderDrains)
+{
+  auto path = rmw_uds::make_socket_path(domain_id, "waitsend");
+  int recv_fd = rmw_uds::create_bound_socket(path);
+  ASSERT_GE(recv_fd, 0);
+  int send_fd = rmw_uds::create_send_socket();
+  ASSERT_GE(send_fd, 0);
+
+  rmw_uds::WireHeader hdr;
+  std::memset(&hdr, 0, sizeof(hdr));
+  const uint8_t byte = 7;
+  hdr.payload_size = 1;
+  int queued = 0;
+  while (rmw_uds::send_to(send_fd, path, hdr, &byte, 1) == rmw_uds::SendResult::Ok) {
+    ASSERT_LT(++queued, 100000);
+  }
+  ASSERT_GT(queued, 0);
+
+  int received = 0;
+  std::thread reader([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      rmw_uds::WireHeader h;
+      std::vector<uint8_t> p;
+      while (received < queued + 1 && std::chrono::steady_clock::now() < deadline) {
+        if (rmw_uds::recv_from(recv_fd, h, p)) {
+          ++received;
+        } else {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+    });
+  EXPECT_EQ(
+    rmw_uds::SendResult::Ok,
+    rmw_uds::send_to(send_fd, path, hdr, &byte, 1, nullptr, true));
+  reader.join();
+  EXPECT_EQ(queued + 1, received);
+
+  close(send_fd);
+  rmw_uds::close_socket(recv_fd, path);
 }

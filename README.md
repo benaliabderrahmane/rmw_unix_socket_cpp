@@ -135,6 +135,13 @@ sudo sysctl -w net.core.rmem_max=50331648 net.core.wmem_max=50331648 \
                 net.unix.max_dgram_qlen=4096
 ```
 
+`net.unix.max_dgram_qlen` is the exception: it belongs to the network
+namespace, so a container without `--network host` starts at the kernel
+default of 10 whatever the host has, and a dozen messages queued on one
+socket (32 service requests sent before the server spins, say) overflow it.
+Give such a container its own: `docker run --sysctl net.unix.max_dgram_qlen=4096`
+(compose: `sysctls: [net.unix.max_dgram_qlen=4096]`).
+
 See [DESIGN.md → Operational requirements](rmw_unix_socket_cpp/DESIGN.md#operational-requirements)
 for the full rationale.
 
