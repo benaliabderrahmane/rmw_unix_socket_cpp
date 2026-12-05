@@ -18,6 +18,7 @@
 #include "listener.hpp"
 #include "logging.hpp"
 #include "registry.hpp"
+#include "qos.hpp"
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
@@ -28,6 +29,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <new>
 
 #include "rcutils/strdup.h"
 #include "rmw/allocators.h"
@@ -35,28 +37,6 @@
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
 #include "tracetools/tracetools.h"
-
-static rmw_qos_profile_t resolve_qos(const rmw_qos_profile_t * qos)
-{
-  rmw_qos_profile_t resolved = *qos;
-  if (resolved.history == RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT) {
-    resolved.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  }
-  if (resolved.depth == 0) {
-    resolved.depth = 10;
-  }
-  if (resolved.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
-    resolved.reliability == RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE)
-  {
-    resolved.reliability = RMW_QOS_POLICY_RELIABILITY_RELIABLE;
-  }
-  if (resolved.durability == RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT ||
-    resolved.durability == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE)
-  {
-    resolved.durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
-  }
-  return resolved;
-}
 
 static int64_t system_now_ns()
 {
@@ -141,17 +121,23 @@ rmw_subscription_t * rmw_create_subscription(
     return nullptr;
   }
 
-  auto * sub_data = new (std::nothrow) rmw_uds::UdsSubscription();
-  if (!sub_data) {
+  // Out of memory in here (the BEST_AVAILABLE registry read included) fails the create.
+  rmw_uds::UdsSubscription * sub_data = nullptr;
+  try {
+    sub_data = new rmw_uds::UdsSubscription();
+    sub_data->gid.generate(ctx->context_id);
+    sub_data->topic_name = topic_name;
+    sub_data->type_name = rmw_uds::make_ros_type_name(
+      callbacks->message_namespace_, callbacks->message_name_);
+    sub_data->qos = rmw_uds::resolve_qos(
+      *qos_policies, rmw_uds::QosSide::Subscription,
+      rmw_uds::peer_qos(ctx->registry_ptr, *qos_policies, rmw_uds::ENTRY_PUBLISHER, topic_name));
+    sub_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "sub");
+  } catch (const std::bad_alloc &) {
+    delete sub_data;
     RMW_SET_ERROR_MSG("failed to allocate subscription data");
     return nullptr;
   }
-
-  sub_data->gid.generate(ctx->context_id);
-  sub_data->topic_name = topic_name;
-  sub_data->type_name = rmw_uds::make_ros_type_name(
-    callbacks->message_namespace_, callbacks->message_name_);
-  sub_data->qos = resolve_qos(qos_policies);
   sub_data->queue_depth = sub_data->qos.depth;
   sub_data->type_support = type_support;
   sub_data->callbacks = callbacks;
@@ -161,7 +147,6 @@ rmw_subscription_t * rmw_create_subscription(
     subscription_options->ignore_local_publications : false;
 
   // Create and bind socket
-  sub_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "sub");
   sub_data->socket_fd = rmw_uds::create_bound_socket(sub_data->socket_path);
   if (sub_data->socket_fd < 0) {
     RMW_UDS_LOG_ERROR(
@@ -184,10 +169,9 @@ rmw_subscription_t * rmw_create_subscription(
   std::strncpy(entry.topic_name, topic_name, sizeof(entry.topic_name) - 1);
   std::strncpy(entry.type_name, sub_data->type_name.c_str(), sizeof(entry.type_name) - 1);
   std::strncpy(entry.socket_path, sub_data->socket_path.c_str(), sizeof(entry.socket_path) - 1);
-  entry.qos_reliability = static_cast<uint8_t>(sub_data->qos.reliability);
-  entry.qos_durability = static_cast<uint8_t>(sub_data->qos.durability);
-  entry.qos_history = static_cast<uint8_t>(sub_data->qos.history);
-  entry.qos_depth = static_cast<uint32_t>(sub_data->qos.depth);
+  rmw_uds::registry_entry_set_qos(
+    entry, sub_data->qos,
+    type_support->get_type_hash_func ? type_support->get_type_hash_func(type_support) : nullptr);
 
   sub_data->registry_index = rmw_uds::registry_add(header, entry);
 
@@ -214,6 +198,11 @@ rmw_subscription_t * rmw_create_subscription(
   sub->implementation_identifier = rmw_uds::identifier;
   sub->data = sub_data;
   sub->topic_name = rcutils_strdup(topic_name, node->context->options.allocator);
+  if (!sub->topic_name) {
+    auto _r [[maybe_unused]] = rmw_destroy_subscription(const_cast<rmw_node_t *>(node), sub);
+    RMW_SET_ERROR_MSG("failed to copy subscription topic name");
+    return nullptr;
+  }
   sub->options = subscription_options ?
     *subscription_options : rmw_get_default_subscription_options();
   sub->can_loan_messages = false;
@@ -230,89 +219,98 @@ rmw_subscription_t * rmw_create_subscription(
   // always precedes live samples in the queue.
   if (sub_data->qos.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    auto pubs = rmw_uds::registry_query(
-      header, rmw_uds::ENTRY_PUBLISHER, sub_data->topic_name.c_str(),
-      nullptr, nullptr);
     // Resolve pulled descriptors through a pull-local reader cache: durable
     // segments are one-shot (fresh owner_id per sample), so retained
     // mappings would never hit again — tear the cache down with the pull.
     rmw_uds::ShmReaderCache pull_cache;
-    for (const auto & p : pubs) {
-      if (p.qos.durability != RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL ||
-        p.socket_path.empty())
-      {
-        continue;  // volatile, ring-less, or old-binary publisher: no cache
-      }
-      if (sub_data->ignore_local_publications) {
-        rmw_uds::WireHeader gid_probe;
-        std::memcpy(gid_probe.gid, p.gid, sizeof(gid_probe.gid));
-        if (rmw_uds::is_same_context(gid_probe, ctx->context_id)) {
-          continue;  // same-context history is filtered exactly like live
+    try {
+      auto pubs = rmw_uds::registry_query(
+        header, rmw_uds::ENTRY_PUBLISHER, sub_data->topic_name.c_str(),
+        nullptr, nullptr);
+      for (const auto & p : pubs) {
+        if (p.qos.durability != RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL ||
+          p.socket_path.empty())
+        {
+          continue;  // volatile, ring-less, or old-binary publisher: no cache
         }
-      }
-      std::vector<rmw_uds::TlPulledRecord> records;
-      int64_t max_seq = 0;
-      bool overlapped = false;
-      if (!rmw_uds::tl_ring_pull(
-          p.socket_path, p.gid, sub_data->queue_depth, records, max_seq,
-          &overlapped))
-      {
-        continue;  // stale incarnation, empty cache, or poisoned writer: skip
-      }
-      if (overlapped) {
-        // A writer latched during the scan, so the snapshot is not
-        // point-in-time: a sequence gap may hide a sample the scan missed
-        // whose datagram is in flight to us (our slot was already visible).
-        // Keep only the contiguous prefix and let everything above the first
-        // gap arrive as datagrams — extending the watermark across the gap
-        // would silently drop the missed sample. Without overlap, a gap can
-        // only be a dead writer's poisoned slot, where the datagrams will
-        // never come: keep everything (partial history, documented).
-        size_t keep = records.size();
-        for (size_t i = 1; i < records.size(); ++i) {
-          if (records[i].sequence_number != records[i - 1].sequence_number + 1) {
-            keep = i;
-            break;
+        if (sub_data->ignore_local_publications) {
+          rmw_uds::WireHeader gid_probe;
+          std::memcpy(gid_probe.gid, p.gid, sizeof(gid_probe.gid));
+          if (rmw_uds::is_same_context(gid_probe, ctx->context_id)) {
+            continue;  // same-context history is filtered exactly like live
           }
         }
-        if (keep < records.size()) {
-          records.resize(keep);
+        std::vector<rmw_uds::TlPulledRecord> records;
+        int64_t max_seq = 0;
+        bool overlapped = false;
+        if (!rmw_uds::tl_ring_pull(
+            p.socket_path, p.gid, sub_data->queue_depth, records, max_seq,
+            &overlapped))
+        {
+          continue;  // stale incarnation, empty cache, or poisoned writer: skip
         }
-        max_seq = records.empty() ? 0 : records.back().sequence_number;
-        if (records.empty()) {
-          continue;  // nothing safely claimable; datagrams will deliver
+        if (overlapped) {
+          // A writer latched during the scan, so the snapshot is not
+          // point-in-time: a sequence gap may hide a sample the scan missed
+          // whose datagram is in flight to us (our slot was already visible).
+          // Keep only the contiguous prefix and let everything above the first
+          // gap arrive as datagrams — extending the watermark across the gap
+          // would silently drop the missed sample. Without overlap, a gap can
+          // only be a dead writer's poisoned slot, where the datagrams will
+          // never come: keep everything (partial history, documented).
+          size_t keep = records.size();
+          for (size_t i = 1; i < records.size(); ++i) {
+            if (records[i].sequence_number != records[i - 1].sequence_number + 1) {
+              keep = i;
+              break;
+            }
+          }
+          if (keep < records.size()) {
+            records.resize(keep);
+          }
+          max_seq = records.empty() ? 0 : records.back().sequence_number;
+          if (records.empty()) {
+            continue;  // nothing safely claimable; datagrams will deliver
+          }
+        }
+        const int64_t now_ns = system_now_ns();
+        {
+          std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
+          for (auto & rec : records) {
+            rmw_uds::ReceivedMessage msg;
+            std::memcpy(&msg.header, rec.wire_header, sizeof(msg.header));
+            msg.payload = std::move(rec.payload);
+            if (!rmw_uds::shm_resolve_incoming(
+                pull_cache, ctx->domain_id, msg.header, msg.payload))
+            {
+              // The slot was overwritten and its segment unlinked between the
+              // scan and this resolve, so the sample is not delivered here. A
+              // watermark cannot express a hole: it stops below this sequence
+              // and the rest arrives as datagrams — claiming the sequence would
+              // drop the in-flight datagram carrying that very sample.
+              max_seq = rec.sequence_number - 1;
+              break;
+            }
+            msg.received_timestamp_ns = now_ns;
+            sub_data->message_queue.push_back(std::move(msg));
+            while (sub_data->message_queue.size() > sub_data->queue_depth) {
+              sub_data->message_queue.pop_front();
+            }
+          }
+          // Watermark AFTER a validated pull only — a publisher whose cache was
+          // not pulled must never have its datagrams dropped.
+          std::array<uint8_t, 16> key;
+          std::memcpy(key.data(), p.gid, key.size());
+          sub_data->replayed_watermarks[key] = max_seq;
         }
       }
-      const int64_t now_ns = system_now_ns();
-      {
-        std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
-        for (auto & rec : records) {
-          rmw_uds::ReceivedMessage msg;
-          std::memcpy(&msg.header, rec.wire_header, sizeof(msg.header));
-          msg.payload = std::move(rec.payload);
-          if (!rmw_uds::shm_resolve_incoming(
-              pull_cache, ctx->domain_id, msg.header, msg.payload))
-          {
-            // The slot was overwritten and its segment unlinked between the
-            // scan and this resolve, so the sample is not delivered here. A
-            // watermark cannot express a hole: it stops below this sequence
-            // and the rest arrives as datagrams — claiming the sequence would
-            // drop the in-flight datagram carrying that very sample.
-            max_seq = rec.sequence_number - 1;
-            break;
-          }
-          msg.received_timestamp_ns = now_ns;
-          sub_data->message_queue.push_back(std::move(msg));
-          while (sub_data->message_queue.size() > sub_data->queue_depth) {
-            sub_data->message_queue.pop_front();
-          }
-        }
-        // Watermark AFTER a validated pull only — a publisher whose cache was
-        // not pulled must never have its datagrams dropped.
-        std::array<uint8_t, 16> key;
-        std::memcpy(key.data(), p.gid, key.size());
-        sub_data->replayed_watermarks[key] = max_seq;
-      }
+    } catch (const std::bad_alloc &) {
+      // A pull stopped part way would leave history queued with no watermark to dedupe
+      // it against the datagrams, so the create fails instead.
+      rmw_uds::shm_reader_close(pull_cache);
+      auto _r [[maybe_unused]] = rmw_destroy_subscription(const_cast<rmw_node_t *>(node), sub);
+      RMW_SET_ERROR_MSG("out of memory pulling TRANSIENT_LOCAL history");
+      return nullptr;
     }
     rmw_uds::shm_reader_close(pull_cache);
   }

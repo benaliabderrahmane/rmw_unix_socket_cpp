@@ -133,7 +133,14 @@ RMW_UDS_SAME_PAYLOAD_OFFSET(qos_reliability);
 RMW_UDS_SAME_PAYLOAD_OFFSET(qos_durability);
 RMW_UDS_SAME_PAYLOAD_OFFSET(qos_history);
 RMW_UDS_SAME_PAYLOAD_OFFSET(qos_depth);
+RMW_UDS_SAME_PAYLOAD_OFFSET(qos_liveliness);
+RMW_UDS_SAME_PAYLOAD_OFFSET(type_hash);
+RMW_UDS_SAME_PAYLOAD_OFFSET(qos_deadline);
+RMW_UDS_SAME_PAYLOAD_OFFSET(qos_lifespan);
+RMW_UDS_SAME_PAYLOAD_OFFSET(qos_lease_duration);
 #undef RMW_UDS_SAME_PAYLOAD_OFFSET
+static_assert(sizeof(RegistryEntry::qos_deadline) == sizeof(rmw_time_t), "rmw_time_t size");
+static_assert(sizeof(RegistryEntry::type_hash) == ROSIDL_TYPE_HASH_SIZE, "type hash size");
 
 // src == nullptr stores zeros.
 static void shm_store_relaxed(void * shared, const void * src, size_t n)
@@ -709,7 +716,30 @@ static rmw_qos_profile_t snapshot_to_qos(const RegistryEntrySlot & s)
   qos.durability = static_cast<rmw_qos_durability_policy_e>(s.qos_durability);
   qos.history = static_cast<rmw_qos_history_policy_e>(s.qos_history);
   qos.depth = s.qos_depth;
+  qos.liveliness = static_cast<rmw_qos_liveliness_policy_e>(s.qos_liveliness);
+  std::memcpy(&qos.deadline, s.qos_deadline, sizeof(qos.deadline));
+  std::memcpy(&qos.lifespan, s.qos_lifespan, sizeof(qos.lifespan));
+  std::memcpy(&qos.liveliness_lease_duration, s.qos_lease_duration,
+    sizeof(qos.liveliness_lease_duration));
   return qos;
+}
+
+void registry_entry_set_qos(
+  RegistryEntry & entry, const rmw_qos_profile_t & qos, const rosidl_type_hash_t * type_hash)
+{
+  entry.qos_reliability = static_cast<uint8_t>(qos.reliability);
+  entry.qos_durability = static_cast<uint8_t>(qos.durability);
+  entry.qos_history = static_cast<uint8_t>(qos.history);
+  entry.qos_depth = static_cast<uint32_t>(qos.depth);
+  entry.qos_liveliness = static_cast<uint8_t>(qos.liveliness);
+  std::memcpy(entry.qos_deadline, &qos.deadline, sizeof(entry.qos_deadline));
+  std::memcpy(entry.qos_lifespan, &qos.lifespan, sizeof(entry.qos_lifespan));
+  std::memcpy(entry.qos_lease_duration, &qos.liveliness_lease_duration,
+    sizeof(entry.qos_lease_duration));
+  if (type_hash) {
+    entry.type_hash_version = type_hash->version;
+    std::memcpy(entry.type_hash, type_hash->value, sizeof(entry.type_hash));
+  }
 }
 
 std::vector<RegistryQueryResult> registry_query(
@@ -774,6 +804,8 @@ std::vector<RegistryQueryResult> registry_query(
     std::memcpy(r.gid, snap.gid, sizeof(r.gid));
     r.type = static_cast<RegistryEntryType>(st);
     r.qos = snapshot_to_qos(snap);
+    r.type_hash.version = snap.type_hash_version;
+    std::memcpy(r.type_hash.value, snap.type_hash, sizeof(r.type_hash.value));
     results.push_back(r);
   }
 

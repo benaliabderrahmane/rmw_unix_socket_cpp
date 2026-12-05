@@ -12,6 +12,10 @@ Forthcoming
   answer from the registry on Lyrical and later, instead of the
   ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
   is one socket rather than a DDS reader/writer pair.
+* **The graph reports the full QoS profile and the type hash.** Deadline,
+  lifespan, liveliness and lease duration read as zero before. ``get_actual_qos``
+  reports unspecified durations as infinite, and BEST_AVAILABLE is resolved
+  against the existing peers as rmw_dds_common does.
 
 **Changed**
 
@@ -29,11 +33,10 @@ Forthcoming
   re-added an endpoint of the same type there, and the other, having checked
   the slot's ``seq`` and then claimed it by its type, tore down the live entry
   and unlinked its socket, leaving that endpoint silently deaf. Every remover
-  now claims a slot by a compare-and-swap of its ``seq``. **Upgrade note:** the
-  registry layout version is unchanged, but 0.6.0 and earlier claim by a
-  compare-and-swap of the slot's type, and a process claiming one way can
-  own a slot a process claiming the other way owns too. Upgrade every process
-  using a domain together.
+  now claims a slot by a compare-and-swap of its ``seq``. 0.6.0 and earlier
+  claim by a compare-and-swap of the slot's type, and a process claiming one
+  way can own a slot a process claiming the other way owns too; the v6 layout
+  below keeps the two builds out of each other's registry.
 * **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
   ``rmw_send_response`` take a ``const void *`` response, so our ``void *``
   definition no longer matched the header and the Rolling build farm failed
@@ -45,6 +48,12 @@ Forthcoming
   Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
   ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
   code. test_rmw_implementation, rcl and rcl_action check all of these.
+
+**Upgrade notes**
+
+* **Registry layout v6.** Slots grow from 1168 to 1256 bytes (the registry from
+  about 38 to 41 MB). As with every layout change, each build replaces a registry
+  created by the other: upgrade every process on a host together.
 
 0.6.0 (2026-11-18)
 ------------------

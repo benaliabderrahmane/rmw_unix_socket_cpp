@@ -508,6 +508,8 @@ rmw_ret_t rmw_get_publishers_info_by_topic(
     if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_topic_type(&info, pubs[i].type_name.c_str(), allocator);
     if (r != RMW_RET_OK) {goto fail_pub;}
+    r = rmw_topic_endpoint_info_set_topic_type_hash(&info, &pubs[i].type_hash);
+    if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_endpoint_type(&info, RMW_ENDPOINT_PUBLISHER);
     if (r != RMW_RET_OK) {goto fail_pub;}
     r = rmw_topic_endpoint_info_set_qos_profile(&info, &pubs[i].qos);
@@ -559,6 +561,8 @@ rmw_ret_t rmw_get_subscriptions_info_by_topic(
     r = rmw_topic_endpoint_info_set_node_namespace(&info, subs[i].node_namespace.c_str(), allocator);
     if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_topic_type(&info, subs[i].type_name.c_str(), allocator);
+    if (r != RMW_RET_OK) {goto fail_sub;}
+    r = rmw_topic_endpoint_info_set_topic_type_hash(&info, &subs[i].type_hash);
     if (r != RMW_RET_OK) {goto fail_sub;}
     r = rmw_topic_endpoint_info_set_endpoint_type(&info, RMW_ENDPOINT_SUBSCRIPTION);
     if (r != RMW_RET_OK) {goto fail_sub;}
@@ -619,6 +623,7 @@ static rmw_ret_t get_info_by_service(
       (ret = rmw_service_endpoint_info_set_node_namespace(
         &info, e.node_namespace.c_str(), allocator)) ||
       (ret = rmw_service_endpoint_info_set_service_type(&info, e.type_name.c_str(), allocator)) ||
+      (ret = rmw_service_endpoint_info_set_service_type_hash(&info, &e.type_hash)) ||
       (ret = rmw_service_endpoint_info_set_endpoint_type(&info, endpoint_type)) ||
       (ret = rmw_service_endpoint_info_set_endpoint_count(&info, 1)) ||
       (ret = rmw_service_endpoint_info_set_gids(

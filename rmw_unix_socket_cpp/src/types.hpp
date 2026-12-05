@@ -146,7 +146,8 @@ struct ReceivedMessage
   // A subscription's large payload stays in the publisher's ring until the
   // take reads it (#86): header.msg_type keeps SHM_PAYLOAD_FLAG, payload is
   // empty, and this names the record, its mapping pinned (shm_pin_payload).
-  ShmPayloadDescriptor shm_desc;
+  // Zeroed otherwise: an inline message is queued without setting it.
+  ShmPayloadDescriptor shm_desc{};
 };
 
 // Payload buffers a receiving endpoint keeps for reuse (#84). A take hands its
