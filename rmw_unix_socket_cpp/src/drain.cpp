@@ -19,6 +19,7 @@
 #include "shm_transport.hpp"
 #include "transport.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <new>
@@ -41,6 +42,8 @@ DrainTarget drain_target(UdsSubscription * sub)
   t.drain_mutex = &sub->drain_mutex;
   t.queue_mutex = &sub->queue_mutex;
   t.queue = &sub->message_queue;
+  t.unnotified = &sub->unnotified;
+  t.credited = &sub->credited;
   t.spares = &sub->spare_payloads;
   t.recv_payload = &sub->recv_payload;
   t.max_depth = sub->queue_depth;
@@ -66,9 +69,11 @@ DrainTarget drain_target(UdsService * srv)
   t.drain_mutex = &srv->drain_mutex;
   t.queue_mutex = &srv->queue_mutex;
   t.queue = &srv->request_queue;
+  t.unnotified = &srv->unnotified;
+  t.credited = &srv->credited;
   t.spares = &srv->spare_payloads;
   t.recv_payload = &srv->recv_payload;
-  t.max_depth = SERVICE_QUEUE_DEPTH;
+  t.max_depth = service_queue_depth(srv->qos);
   t.msg_type = 1;
   t.shm_cache = &srv->shm_cache;
   t.domain_id = srv->context->domain_id;
@@ -86,9 +91,11 @@ DrainTarget drain_target(UdsClient * cli)
   t.drain_mutex = &cli->drain_mutex;
   t.queue_mutex = &cli->queue_mutex;
   t.queue = &cli->response_queue;
+  t.unnotified = &cli->unnotified;
+  t.credited = &cli->credited;
   t.spares = &cli->spare_payloads;
   t.recv_payload = &cli->recv_payload;
-  t.max_depth = SERVICE_QUEUE_DEPTH;
+  t.max_depth = service_queue_depth(cli->qos);
   t.msg_type = 2;
   t.shm_cache = &cli->shm_cache;
   t.domain_id = cli->context->domain_id;
@@ -102,7 +109,6 @@ DrainTarget drain_target(UdsClient * cli)
 size_t drain_endpoint(const DrainTarget & t)
 {
   size_t enqueued = 0;
-  size_t dropped = 0;
   size_t lost = 0;
 
   // Scoped to the receive loop only. It serialises drains of this endpoint:
@@ -251,6 +257,7 @@ size_t drain_endpoint(const DrainTarget & t)
       {
         std::lock_guard<std::mutex> lock(*t.queue_mutex);
         t.queue->push_back(std::move(msg));
+        ++*t.unnotified;
         // Any pop here drops a datagram the kernel already delivered to us
         // because the take() side isn't keeping up. This is the rcl-layer
         // equivalent of "slow subscriber".
@@ -260,7 +267,6 @@ size_t drain_endpoint(const DrainTarget & t)
           }
           recycle_payload(*t.spares, t.queue->front().payload);
           t.queue->pop_front();
-          ++dropped;
           overflow = true;
         }
         // Queued records the publisher has since overwritten can no longer be
@@ -275,9 +281,9 @@ size_t drain_endpoint(const DrainTarget & t)
           shm_unpin(*t.shm_cache, t.queue->front().shm_desc);
           recycle_payload(*t.spares, t.queue->front().payload);
           t.queue->pop_front();
-          ++dropped;
           ++lost;
         }
+        settle_after_drops(t);
         if (payload.capacity() == 0) {
           take_spare();  // for the next datagram (a pinned one left it in place)
         }
@@ -305,14 +311,12 @@ size_t drain_endpoint(const DrainTarget & t)
   // (rmw/event_callback_type.h), so a drain that gained nothing stays silent
   // and a drain that gained ten reports ten rather than calling ten times.
   //
-  // The count is how much the queue GREW, not how many datagrams the socket
-  // handed over. number_of_events is a take credit - the executor calls take()
-  // once per event - so an overflow that pushed 100 and popped 90 must report
-  // 10, or the executor spends 90 takes finding nothing. Lapped records
-  // dropped here may have been credited by an earlier drain, so dropped can
-  // exceed enqueued.
-  const size_t gained = enqueued > dropped ? enqueued - dropped : 0;
-  if (gained == 0 || !t.callback_mutex) {
+  // The count is the queued entries no callback has been told of, but never so
+  // many that the callback's credits outgrow the queue: number_of_events is a
+  // take credit - the executor calls take() once per event - so an overflow
+  // that pushed 100 into a depth of 10 reports at most 10, and credits already
+  // held for entries the overflow evicted still count against it.
+  if (enqueued == 0 || !t.callback_mutex) {
     return enqueued;
   }
   // Notified with queue_mutex released. A callback is user code, and one that
@@ -321,7 +325,14 @@ size_t drain_endpoint(const DrainTarget & t)
   // rule, so neither path ever runs user code under queue_mutex.
   std::lock_guard<std::recursive_mutex> lock(*t.callback_mutex);
   if (*t.callback) {
-    (*t.callback)(*t.callback_user_data, gained);
+    size_t fresh = 0;
+    {
+      std::lock_guard<std::mutex> qlock(*t.queue_mutex);
+      fresh = report_fresh(t);
+    }
+    if (fresh > 0) {
+      (*t.callback)(*t.callback_user_data, fresh);
+    }
   }
   return enqueued;
 }

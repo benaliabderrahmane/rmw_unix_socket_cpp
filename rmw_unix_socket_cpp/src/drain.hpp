@@ -17,6 +17,7 @@
 
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,20 +29,25 @@
 namespace rmw_uds
 {
 
-// The service/client QoS depth is accepted and reported (get_actual_qos, the
-// registry slot) but is not enforced on the request/response queues. This is
-// the bound rmw_wait has always applied to both queues; drain_target() now hands it to
-// the take path too, so a caller that only ever calls rmw_take_request()
-// cannot grow one without limit.
+// The request/response queue bound for KEEP_ALL services and clients. A
+// KEEP_LAST one keeps its QoS depth, as DDS does (service_queue_depth below).
+// This is the bound rmw_wait has always applied to both queues; drain_target()
+// hands it to the take path too, so a caller that only ever calls
+// rmw_take_request() cannot grow one without limit.
 //
 // Deliberate: this makes the take path drop-oldest where it used to be
-// unbounded, so a client with >100 outstanding responses can lose the one it
-// is waiting on. rclcpp always waits before it takes, and rmw_wait was
-// already trimming to this bound on every call, so nothing that goes through
-// an executor changes. The only caller affected is one that polls
-// rmw_take_response() and never waits - and for that caller unbounded growth
-// is the worse failure of the two.
+// unbounded, so a client with more outstanding responses than its bound (its
+// depth, or this for KEEP_ALL) can lose the one it is waiting on. rclcpp
+// always waits before it takes, and rmw_wait trims to the same bound on every
+// call, so the take path drops nothing an executor would have kept. The only
+// caller affected is one that polls rmw_take_response() and never waits - and
+// for that caller unbounded growth is the worse failure of the two.
 static constexpr size_t SERVICE_QUEUE_DEPTH = 100;
+
+inline size_t service_queue_depth(const rmw_qos_profile_t & qos)
+{
+  return qos.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL ? SERVICE_QUEUE_DEPTH : qos.depth;
+}
 
 // Everything drain_endpoint() needs to move datagrams off one endpoint's
 // socket into its queue. Every endpoint drains identically; only the policy
@@ -62,6 +68,14 @@ struct DrainTarget
   std::vector<uint8_t> * recv_payload = nullptr;
   // Trim the queue to this many entries after each push.
   size_t max_depth = SERVICE_QUEUE_DEPTH;
+  // The newest entries no on-new callback has reported (guarded by *queue_mutex):
+  // a callback taking over reports only these, as DDS's unread count does.
+  size_t * unnotified = nullptr;
+  // Take credits the current callback holds (guarded by *queue_mutex). A
+  // subscription take spends one whatever it finds; a service or client take
+  // spends one per entry it pops. A clear, or a subscription take or drop that
+  // leaves the queue empty, voids them. Reports never push it past the queue size.
+  size_t * credited = nullptr;
   // The WireHeader::msg_type this endpoint accepts: 0 topic, 1 request,
   // 2 response. One process reuses a socket path pattern across endpoint
   // kinds, so anything else on this fd belongs to someone else and is
@@ -81,14 +95,45 @@ struct DrainTarget
   // handed to record_message_lost(lost_sub) after it releases that mutex.
   std::map<std::array<uint8_t, 16>, int64_t> * last_sequence = nullptr;
   UdsSubscription * lost_sub = nullptr;
-  // Fired under *callback_mutex once per drain that grew the queue, with the
-  // number of entries it gained. Null on endpoints with no listener callback.
+  // Fired under *callback_mutex after a drain that queued entries, with the
+  // count report_fresh gives (new entries no credit covers yet), and not at
+  // all when that is 0. Null on endpoints with no listener callback.
   std::recursive_mutex * callback_mutex = nullptr;
   rmw_event_callback_t * callback = nullptr;
   const void ** callback_user_data = nullptr;
   // Topic or service name, named in the queue-overflow warning.
   const char * log_name = nullptr;
 };
+
+// How many new entries to announce to the callback, recording them as told of
+// and credited. Caller holds *t.queue_mutex. The takes pop the oldest entries
+// without touching unnotified, so it can exceed the queue: then every entry
+// left is one no callback was told of.
+inline size_t report_fresh(const DrainTarget & t)
+{
+  const size_t size = t.queue->size();
+  const size_t room = size > *t.credited ? size - *t.credited : 0;
+  const size_t unnotified = std::min(*t.unnotified, size);
+  const size_t fresh = std::min(unnotified, room);
+  *t.unnotified = unnotified - fresh;
+  *t.credited += fresh;
+  return fresh;
+}
+
+// After the drain drops queued entries. Caller holds *t.queue_mutex. Drops take
+// the oldest entries; the unnotified ones are the newest. While entries remain,
+// credited stays: the executor still holds a dropped entry's credit, and a take
+// lowers credited even when it finds nothing (take_front). Drops that empty the
+// queue clear it, as a take that empties it does: a record can lap between the
+// pin and the prune, and a consumer that waits then sees nothing ready, makes
+// no take, and must still hear of the next message.
+inline void settle_after_drops(const DrainTarget & t)
+{
+  *t.unnotified = std::min(*t.unnotified, t.queue->size());
+  if (t.queue->empty()) {
+    *t.credited = 0;
+  }
+}
 
 DrainTarget drain_target(UdsSubscription * sub);
 DrainTarget drain_target(UdsService * srv);

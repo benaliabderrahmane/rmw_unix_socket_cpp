@@ -27,6 +27,12 @@ Forthcoming
   Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
   ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
   code. test_rmw_implementation, rcl and rcl_action check all of these.
+* **KEEP_LAST services and clients keep their QoS depth** instead of 100
+  entries. KEEP_ALL keeps the 100-entry bound.
+* **New-message, request and response callbacks hear only of new entries.** They
+  were also told of entries an earlier callback had heard of, and of more entries
+  than the queue held after an overflow. A cleared callback's credits are
+  dropped. This matches Fast DDS and what rclcpp's tests expect.
 
 0.6.0 (2026-11-18)
 ------------------

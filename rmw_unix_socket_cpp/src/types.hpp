@@ -470,6 +470,8 @@ struct UdsSubscription
   std::mutex queue_mutex;
   std::deque<ReceivedMessage> message_queue;
   SparePayloads spare_payloads;       // guarded by queue_mutex
+  size_t unnotified = 0;  // newest queued entries no callback was told of; guarded by queue_mutex
+  size_t credited = 0;  // takes the current on-new callback is owed; guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   size_t queue_depth = 10;
   std::atomic<uint64_t> reception_seq{1};
@@ -540,6 +542,8 @@ struct UdsService
   std::mutex queue_mutex;
   std::deque<ReceivedMessage> request_queue;
   SparePayloads spare_payloads;       // guarded by queue_mutex
+  size_t unnotified = 0;  // newest queued entries no callback was told of; guarded by queue_mutex
+  size_t credited = 0;  // takes the current on-new callback is owed; guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   int32_t registry_index = -1;
   UdsContext * context = nullptr;
@@ -585,6 +589,8 @@ struct UdsClient
   std::mutex queue_mutex;
   std::deque<ReceivedMessage> response_queue;
   SparePayloads spare_payloads;       // guarded by queue_mutex
+  size_t unnotified = 0;  // newest queued entries no callback was told of; guarded by queue_mutex
+  size_t credited = 0;  // takes the current on-new callback is owed; guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   std::atomic<int64_t> sequence_number{1};
   int32_t registry_index = -1;
