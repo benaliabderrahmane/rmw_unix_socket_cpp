@@ -72,8 +72,8 @@ struct DrainTarget
   // a callback taking over reports only these, as DDS's unread count does.
   size_t * unnotified = nullptr;
   // Take credits the current callback holds (guarded by *queue_mutex): a take
-  // spends one, and a clear or a subscription take that leaves the queue empty
-  // voids them. Reports never push it past the queue size.
+  // spends one, and a clear, or a subscription take or drop that leaves the
+  // queue empty, voids them. Reports never push it past the queue size.
   size_t * credited = nullptr;
   // The WireHeader::msg_type this endpoint accepts: 0 topic, 1 request,
   // 2 response. One process reuses a socket path pattern across endpoint
@@ -94,8 +94,9 @@ struct DrainTarget
   // handed to record_message_lost(lost_sub) after it releases that mutex.
   std::map<std::array<uint8_t, 16>, int64_t> * last_sequence = nullptr;
   UdsSubscription * lost_sub = nullptr;
-  // Fired under *callback_mutex once per drain that grew the queue, with the
-  // number of entries it gained. Null on endpoints with no listener callback.
+  // Fired under *callback_mutex after a drain that grew the queue, with the
+  // count report_fresh gives (new entries no credit covers yet), and not at
+  // all when that is 0. Null on endpoints with no listener callback.
   std::recursive_mutex * callback_mutex = nullptr;
   rmw_event_callback_t * callback = nullptr;
   const void ** callback_user_data = nullptr;
@@ -116,6 +117,21 @@ inline size_t report_fresh(const DrainTarget & t)
   *t.unnotified = unnotified - fresh;
   *t.credited += fresh;
   return fresh;
+}
+
+// After the drain drops queued entries. Caller holds *t.queue_mutex. Drops take
+// the oldest entries; the unnotified ones are the newest. While entries remain,
+// credited stays: the executor still holds a dropped entry's credit, and a take
+// lowers credited even when it finds nothing (take_front). Drops that empty the
+// queue clear it, as a take that empties it does: a record can lap between the
+// pin and the prune, and a consumer that waits then sees nothing ready, makes
+// no take, and must still hear of the next message.
+inline void settle_after_drops(const DrainTarget & t)
+{
+  *t.unnotified = std::min(*t.unnotified, t.queue->size());
+  if (t.queue->empty()) {
+    *t.credited = 0;
+  }
 }
 
 DrainTarget drain_target(UdsSubscription * sub);

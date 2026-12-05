@@ -283,10 +283,7 @@ size_t drain_endpoint(const DrainTarget & t)
           t.queue->pop_front();
           ++lost;
         }
-        // Drops take the oldest entries; the unnotified ones are the newest.
-        // credited stays: the executor still holds a dropped entry's credit,
-        // and a take lowers credited even when it finds nothing (take_front).
-        *t.unnotified = std::min(*t.unnotified, t.queue->size());
+        settle_after_drops(t);
         if (payload.capacity() == 0) {
           take_spare();  // for the next datagram (a pinned one left it in place)
         }
