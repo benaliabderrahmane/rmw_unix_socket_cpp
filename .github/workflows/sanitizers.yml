@@ -30,9 +30,8 @@ jobs:
             link_flags: -fsanitize=thread
     container:
       image: ros:jazzy-ros-base
-      # Default Docker /dev/shm is 64MB; one domain registry mmap is ~37MB
-      # and rmw_shutdown doesn't shm_unlink, so tests that init multiple
-      # domains across processes exhaust tmpfs and crash with SIGBUS.
+      # Not yet moved to Docker's 64 MB default /dev/shm, which ci.yml now
+      # runs the suite on.
       # seccomp=unconfined lets the Test step call setarch -R (the personality
       # syscall it needs is blocked by Docker's default profile).
       options: --shm-size=1g --security-opt seccomp=unconfined
