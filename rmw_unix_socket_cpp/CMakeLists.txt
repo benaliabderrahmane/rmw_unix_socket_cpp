@@ -268,6 +268,22 @@ if(BUILD_TESTING)
   # publish + take round trip through the public API (#84).
   add_executable(bench_take_path test/perf/bench_take_path.cpp)
   target_link_libraries(bench_take_path ${_rmw_test_libs} ${_test_msg_deps})
+
+  # RMW API: bad names, unknown QoS and calls out of order are refused;
+  # SYSTEM_DEFAULT QoS resolves to concrete policies.
+  ament_add_gtest(test_rmw_misuse test/test_rmw_misuse.cpp)
+  target_link_libraries(test_rmw_misuse ${_rmw_test_libs} ${_test_msg_deps})
+  target_include_directories(test_rmw_misuse PRIVATE src)
+  target_compile_definitions(test_rmw_misuse PRIVATE RMW_TEST_DOMAIN_ID=150)
+
+  # RMW API: branches of called functions no other test reaches (junk
+  # datagrams, unwatchable endpoints, latched-history trims, stale caches,
+  # a crashed process's leftovers). Its own domain: one test forks a process
+  # that leaves stale registry slots behind.
+  ament_add_gtest(test_rmw_branches test/test_rmw_branches.cpp)
+  target_link_libraries(test_rmw_branches ${_rmw_test_libs} ${_test_msg_deps})
+  target_include_directories(test_rmw_branches PRIVATE src)
+  target_compile_definitions(test_rmw_branches PRIVATE RMW_TEST_DOMAIN_ID=151)
 endif()
 
 ament_package()
