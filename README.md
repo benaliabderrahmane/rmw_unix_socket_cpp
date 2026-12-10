@@ -1,5 +1,8 @@
 # rmw_unix_socket_cpp
 
+[![coverage main](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/benaliabderrahmane/rmw_unix_socket_cpp/refs/heads/badges/main/coverage.json&label=coverage%20main)](https://github.com/benaliabderrahmane/rmw_unix_socket_cpp/actions/workflows/coverage.yml?query=branch%3Amain)
+[![coverage devel](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/benaliabderrahmane/rmw_unix_socket_cpp/refs/heads/badges/devel/coverage.json&label=coverage%20devel)](https://github.com/benaliabderrahmane/rmw_unix_socket_cpp/actions/workflows/coverage.yml?query=branch%3Adevel)
+
 A lightweight, **localhost-only** RMW (ROS Middleware) implementation for ROS 2,
 built on Unix domain sockets and POSIX shared memory instead of DDS.
 
