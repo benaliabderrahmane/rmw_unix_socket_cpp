@@ -1,0 +1,120 @@
+name: Coverage
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+    branches: [main, devel]
+  workflow_dispatch:
+
+# A newer push to the same branch supersedes the run, so the badge never
+# goes back to an older number.
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    name: coverage (jazzy)
+    runs-on: ubuntu-latest
+    permissions:
+      # Pushes the badge file to the badges/<branch> branch (push events only).
+      contents: write
+    container:
+      image: ros:jazzy-ros-base
+      # Same reason as the CI workflow: the default 64MB /dev/shm is too
+      # small for the multi-domain tests.
+      options: --shm-size=1g
+    steps:
+      - name: Install build prerequisites
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            gcovr \
+            git \
+            python3-colcon-common-extensions \
+            python3-rosdep
+
+      - uses: actions/checkout@v4
+
+      - name: Resolve package dependencies
+        shell: bash
+        run: |
+          # Mirrors the CI workflow (see the comments there).
+          apt-get update
+          apt-get -y upgrade
+          rosdep update --rosdistro=jazzy
+          rosdep install --from-paths rmw_unix_socket_cpp --ignore-src -r -y \
+            --rosdistro=jazzy \
+            --dependency-types=buildtool \
+            --dependency-types=build \
+            --dependency-types=build_export \
+            --dependency-types=exec \
+            --dependency-types=test
+          apt-get install -y --no-install-recommends \
+            ros-jazzy-test-msgs \
+            ros-jazzy-rosidl-typesupport-cpp
+
+      - name: Build
+        shell: bash
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          colcon build \
+            --paths rmw_unix_socket_cpp \
+            --event-handlers console_direct+ \
+            --cmake-args \
+              -DCMAKE_BUILD_TYPE=Debug \
+              -DCMAKE_CXX_FLAGS=--coverage \
+              -DCMAKE_EXE_LINKER_FLAGS=--coverage \
+              -DCMAKE_SHARED_LINKER_FLAGS=--coverage
+
+      - name: Test
+        shell: bash
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          source install/setup.bash
+          # No --return-code-on-test-failure: the CI workflow gates on tests,
+          # this one only measures them.
+          colcon test \
+            --paths rmw_unix_socket_cpp \
+            --event-handlers console_direct+
+
+      - name: Coverage report
+        shell: bash
+        run: |
+          # Only the library sources count, not the tests themselves.
+          gcovr \
+            --root rmw_unix_socket_cpp \
+            --filter rmw_unix_socket_cpp/src/ \
+            --json-summary coverage-summary.json \
+            --txt coverage.txt \
+            build/rmw_unix_socket_cpp
+          cat coverage.txt
+          { echo '```'; cat coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the badge
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          # The README badge reads this file through shields.io. One orphan
+          # branch per source branch, force-pushed with a single commit, so
+          # main and devel never race and the branch does not grow.
+          mkdir badge
+          python3 - <<'PY'
+          import json
+          pct = json.load(open('coverage-summary.json'))['line_percent']
+          color = 'brightgreen' if pct >= 80 else 'yellow' if pct >= 60 else 'red'
+          json.dump({'schemaVersion': 1, 'label': 'coverage',
+                     'message': f'{pct:.1f}%', 'color': color},
+                    open('badge/coverage.json', 'w'))
+          PY
+          cd badge
+          git init -q
+          git add coverage.json
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+            commit -qm "coverage of ${GITHUB_SHA::7}"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "HEAD:refs/heads/badges/${GITHUB_REF_NAME}"
