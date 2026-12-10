@@ -60,12 +60,15 @@ jobs:
         shell: bash
         run: |
           source /opt/ros/jazzy/setup.bash
+          # -fprofile-update=atomic: the listener thread and the threaded tests
+          # race on plain gcov counters, which then wrap negative (GCC bug
+          # 68080) and make gcovr abort.
           colcon build \
             --paths rmw_unix_socket_cpp \
             --event-handlers console_direct+ \
             --cmake-args \
               -DCMAKE_BUILD_TYPE=Debug \
-              -DCMAKE_CXX_FLAGS=--coverage \
+              "-DCMAKE_CXX_FLAGS=--coverage -fprofile-update=atomic" \
               -DCMAKE_EXE_LINKER_FLAGS=--coverage \
               -DCMAKE_SHARED_LINKER_FLAGS=--coverage
 
