@@ -269,6 +269,19 @@ if(BUILD_TESTING)
   add_executable(bench_take_path test/perf/bench_take_path.cpp)
   target_link_libraries(bench_take_path ${_rmw_test_libs} ${_test_msg_deps})
 
+  # RMW API: graph queries by node, by topic and for services
+  ament_add_gtest(test_rmw_graph_queries test/test_rmw_graph_queries.cpp)
+  target_link_libraries(test_rmw_graph_queries ${_rmw_test_libs} ${_test_msg_deps})
+  target_include_directories(test_rmw_graph_queries PRIVATE src)
+  target_compile_definitions(test_rmw_graph_queries PRIVATE RMW_TEST_DOMAIN_ID=140)
+
+  # RMW API: get_actual_qos, serialized take with info, client gids, liveliness,
+  # features and the calls this RMW does not support
+  ament_add_gtest(test_rmw_endpoint_api test/test_rmw_endpoint_api.cpp)
+  target_link_libraries(test_rmw_endpoint_api ${_rmw_test_libs} ${_test_msg_deps})
+  target_include_directories(test_rmw_endpoint_api PRIVATE src)
+  target_compile_definitions(test_rmw_endpoint_api PRIVATE RMW_TEST_DOMAIN_ID=141)
+
   # RMW API: bad names, unknown QoS and calls out of order are refused;
   # SYSTEM_DEFAULT QoS resolves to concrete policies.
   ament_add_gtest(test_rmw_misuse test/test_rmw_misuse.cpp)

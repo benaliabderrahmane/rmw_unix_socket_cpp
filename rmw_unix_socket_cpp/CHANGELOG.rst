@@ -7,6 +7,13 @@ Forthcoming
 
 **Added**
 
+* **Tests for the graph queries, get_actual_qos and the unsupported stubs.**
+  ``test_rmw_graph_queries`` and ``test_rmw_endpoint_api`` call 37 public
+  functions that no test called before, 29 of them imported by rcl: the
+  ``*_info_by_topic``, ``*_by_node`` and service name queries, the six
+  ``*_get_actual_qos`` getters, ``rmw_take_serialized_message_with_info`` and
+  ``rmw_get_gid_for_client``. One table test pins the return code of each of
+  the 18 stub calls.
 * **Tests for bad arguments, junk datagrams and rarely taken branches.**
   ``test_rmw_misuse`` calls the API out of contract (a second init, a node on a
   shut-down context, invalid names, an unknown QoS policy, a bad take count)
