@@ -107,11 +107,12 @@ bool ensure_doorbell_registered(UdsContext * ctx)
     std::strncpy(dentry.socket_path, ctx->doorbell_path.c_str(), sizeof(dentry.socket_path) - 1);
     const int32_t idx = registry_add(reg_header, dentry);
     if (idx < 0) {
-      // Registry full. The flag stays unlatched, so the next call retries.
+      // No slot, or no tmpfs page for one. The flag stays unlatched, so the
+      // next call retries.
       RMW_UDS_LOG_WARN_THROTTLE(
         5000,
-        "registry full — graph-event doorbell unregistered; graph waits "
-        "degrade to polling until a slot frees");
+        "cannot register the graph-event doorbell (registry or /dev/shm full); graph "
+        "waits poll until a later wait registers it");
       return false;
     }
     ctx->doorbell_registry_index = idx;

@@ -20,6 +20,7 @@
 #include "serialization.hpp"
 #include "transport.hpp"
 #include "types.hpp"
+#include "validate.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -72,6 +73,9 @@ rmw_service_t * rmw_create_service(
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     node, node->implementation_identifier,
     rmw_uds::identifier, return nullptr);
+  if (!rmw_uds::endpoint_name_ok(service_name, *qos_profile) || !rmw_uds::qos_known(*qos_profile)) {
+    return nullptr;
+  }
 
   auto * node_data = static_cast<rmw_uds::UdsNode *>(node->data);
   auto * ctx = node_data->context;
@@ -127,7 +131,7 @@ rmw_service_t * rmw_create_service(
   if (srv_data->registry_index < 0) {
     rmw_uds::close_socket(srv_data->socket_fd, srv_data->socket_path);
     delete srv_data;
-    RMW_SET_ERROR_MSG("registry full");
+    RMW_SET_ERROR_MSG("no free registry slot (registry or /dev/shm full)");
     return nullptr;
   }
 
@@ -149,6 +153,9 @@ rmw_ret_t rmw_destroy_service(rmw_node_t * node, rmw_service_t * service)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(service, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    node, node->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     service, service->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
@@ -232,7 +239,11 @@ rmw_ret_t rmw_take_request(
 rmw_ret_t rmw_send_response(
   const rmw_service_t * service,
   rmw_request_id_t * request_header,
+#ifdef RMW_SEND_RESPONSE_CONST
+  const void * ros_response)
+#else
   void * ros_response)
+#endif
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(service, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(request_header, RMW_RET_INVALID_ARGUMENT);

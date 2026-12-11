@@ -329,7 +329,7 @@ std::unique_ptr<DurableShmSegment> shm_stage_durable(
     static_cast<uint8_t *>(base) + sizeof(ShmRingHeader));
   const uint32_t seq_stable = 2;  // index 1 * 2; matches shm_stage_payload
   record->payload_len = static_cast<uint32_t>(payload_size);
-  std::memcpy(record + 1, payload, payload_size);
+  std::memcpy(static_cast<void *>(record + 1), payload, payload_size);
   record->seq.store(seq_stable, std::memory_order_release);
 
   desc_out.segment_id = segment_id;
