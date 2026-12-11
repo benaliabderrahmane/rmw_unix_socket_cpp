@@ -5,6 +5,16 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Added**
+
+* **Tests for the graph queries, get_actual_qos and the unsupported stubs.**
+  ``test_rmw_graph_queries`` and ``test_rmw_endpoint_api`` call 37 public
+  functions that no test called before, 29 of them imported by rcl: the
+  ``*_info_by_topic``, ``*_by_node`` and service name queries, the six
+  ``*_get_actual_qos`` getters, ``rmw_take_serialized_message_with_info`` and
+  ``rmw_get_gid_for_client``. One table test pins the return code of each of
+  the 18 stub calls.
+
 **Changed**
 
 * **Init and shutdown follow the rmw contract.** ``rmw_init``
