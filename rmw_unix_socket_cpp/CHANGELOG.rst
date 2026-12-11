@@ -40,6 +40,12 @@ Changelog for package rmw_unix_socket_cpp
   definition no longer matched the header and the Rolling build farm failed
   with "conflicting declaration of C function". The parameter now follows the
   installed rmw version; jazzy and lyrical are unchanged.
+* **rmw_get_clients_info_by_service and rmw_get_servers_info_by_service exist.**
+  On rolling and lyrical, rmw declares these two queries and
+  ``rmw_implementation`` looks them up in every RMW. We did not export them, so
+  each call failed with ``RMW_RET_ERROR`` and "failed to get symbol". They are
+  now stubs that return ``RMW_RET_UNSUPPORTED``, like the other calls this RMW
+  does not implement; jazzy is unchanged.
 * **Bad arguments get the documented error codes instead of a crash.** A zeroed
   allocator or output arrays that are not zero-initialized in the graph queries,
   and a node from another RMW passed to ``rmw_destroy_*``, crashed the process.
