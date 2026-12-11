@@ -2,8 +2,8 @@
 Changelog for package rmw_unix_socket_cpp
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Forthcoming
------------
+0.7.0 (2026-12-11)
+------------------
 
 **Added**
 
