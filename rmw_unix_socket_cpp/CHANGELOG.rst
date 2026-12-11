@@ -5,6 +5,18 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Added**
+
+* **Tests for bad arguments, junk datagrams and rarely taken branches.**
+  ``test_rmw_misuse`` calls the API out of contract (a second init, a node on a
+  shut-down context, invalid names, an unknown QoS policy, a bad take count)
+  and checks that each call fails with its documented result.
+  ``test_rmw_branches`` sends empty, short, unknown-type and oversized
+  datagrams, makes epoll refuse an endpoint, empties a service's client cache
+  and kills a process without cleanup, then checks that real messages,
+  requests and responses still arrive and that the dead process's endpoints
+  and latched cache are removed.
+
 **Changed**
 
 * **Init and shutdown follow the rmw contract.** ``rmw_init``
