@@ -40,6 +40,8 @@ rmw_ret_t rmw_init_options_init(
   rcutils_allocator_t allocator)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(init_options, RMW_RET_INVALID_ARGUMENT);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    &allocator, "allocator argument is invalid", return RMW_RET_INVALID_ARGUMENT);
   if (init_options->implementation_identifier != nullptr) {
     RMW_SET_ERROR_MSG("init_options already initialized");
     return RMW_RET_INVALID_ARGUMENT;
@@ -64,6 +66,13 @@ rmw_ret_t rmw_init_options_copy(
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(src, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(dst, RMW_RET_INVALID_ARGUMENT);
+  if (src->implementation_identifier == nullptr) {
+    RMW_SET_ERROR_MSG("expected initialized src");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    src, src->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   if (dst->implementation_identifier != nullptr) {
     RMW_SET_ERROR_MSG("dst already initialized");
     return RMW_RET_INVALID_ARGUMENT;
@@ -75,6 +84,8 @@ rmw_ret_t rmw_init_options_copy(
   rmw_ret_t ret = rmw_security_options_copy(
     &src->security_options, &src->allocator, &dst->security_options);
   if (ret != RMW_RET_OK) {
+    // rmw: a failed copy leaves dst zero-initialized, so the caller can retry.
+    *dst = rmw_get_zero_initialized_init_options();
     return ret;
   }
   // discovery_options.static_peers is heap-owned; deep-copy it so src and dst
@@ -87,10 +98,19 @@ rmw_ret_t rmw_init_options_copy(
     &src->discovery_options, &disc_alloc, &dst->discovery_options);
   if (ret != RMW_RET_OK) {
     rmw_security_options_fini(&dst->security_options, &dst->allocator);
+    *dst = rmw_get_zero_initialized_init_options();
     return ret;
   }
   if (src->enclave) {
     dst->enclave = rcutils_strdup(src->enclave, src->allocator);
+    if (!dst->enclave) {
+      RMW_SET_ERROR_MSG("failed to copy enclave");
+      ret = rmw_discovery_options_fini(&dst->discovery_options);
+      (void)ret;
+      rmw_security_options_fini(&dst->security_options, &dst->allocator);
+      *dst = rmw_get_zero_initialized_init_options();
+      return RMW_RET_BAD_ALLOC;
+    }
   }
   return RMW_RET_OK;
 }
@@ -98,6 +118,14 @@ rmw_ret_t rmw_init_options_copy(
 rmw_ret_t rmw_init_options_fini(rmw_init_options_t * init_options)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(init_options, RMW_RET_INVALID_ARGUMENT);
+  // Zero-initialized (never initialized, or already finalized): nothing to finalize.
+  RMW_CHECK_ARGUMENT_FOR_NULL(init_options->implementation_identifier, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    init_options, init_options->implementation_identifier,
+    rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RCUTILS_CHECK_ALLOCATOR_WITH_MSG(
+    &init_options->allocator, "init_options allocator is invalid",
+    return RMW_RET_INVALID_ARGUMENT);
   if (init_options->enclave) {
     init_options->allocator.deallocate(init_options->enclave, init_options->allocator.state);
     init_options->enclave = nullptr;
@@ -113,10 +141,15 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(options, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(context, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    options->implementation_identifier, "expected initialized init options",
+    return RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     options, options->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
-  if (context->impl != nullptr) {
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    options->enclave, "expected non-null enclave", return RMW_RET_INVALID_ARGUMENT);
+  if (context->impl != nullptr || context->implementation_identifier != nullptr) {
     RMW_SET_ERROR_MSG("expected a zero-initialized context");
     return RMW_RET_INVALID_ARGUMENT;
   }
@@ -280,6 +313,8 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
 rmw_ret_t rmw_shutdown(rmw_context_t * context)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(context, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    context->impl, "expected initialized context", return RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     context, context->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
@@ -298,11 +333,17 @@ rmw_ret_t rmw_shutdown(rmw_context_t * context)
 rmw_ret_t rmw_context_fini(rmw_context_t * context)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(context, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_FOR_NULL_WITH_MSG(
+    context->impl, "expected initialized context", return RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
     context, context->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * ctx = reinterpret_cast<rmw_uds::UdsContext *>(context->impl);
+  if (!ctx->is_shutdown.load()) {
+    RMW_SET_ERROR_MSG("context has not been shut down");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
   if (ctx) {
     // Idempotent: rmw_shutdown normally joined it already, but a context
     // finalized without one must not delete ctx under a live thread.

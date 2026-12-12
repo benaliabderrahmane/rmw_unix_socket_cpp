@@ -15,13 +15,17 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include "rcutils/logging.h"
 
 #include "../src/transport.hpp"
 #include "../src/types.hpp"
@@ -302,4 +306,61 @@ TEST_F(TransportTest, CleanupOrphanFilesMissingDirIsNoop)
   // Non-existent domain directory must not crash or error.
   rmw_uds::cleanup_orphan_socket_files(99999);
   SUCCEED();
+}
+
+namespace
+{
+std::vector<std::string> g_warnings;
+
+void capture_warnings(
+  const rcutils_log_location_t *, int severity, const char * name,
+  rcutils_time_point_value_t, const char * format, va_list * args)
+{
+  if (severity < RCUTILS_LOG_SEVERITY_WARN || !name ||
+    std::strcmp(name, "rmw_unix_socket_cpp") != 0)
+  {
+    return;
+  }
+  char buf[512];
+  va_list copy;
+  va_copy(copy, *args);
+  std::vsnprintf(buf, sizeof(buf), format, copy);
+  va_end(copy);
+  g_warnings.emplace_back(buf);
+}
+
+long read_sysctl(const char * path)
+{
+  long v = -1;
+  if (FILE * f = std::fopen(path, "r")) {
+    if (std::fscanf(f, "%ld", &v) != 1) {
+      v = -1;
+    }
+    std::fclose(f);
+  }
+  return v;
+}
+}  // namespace
+
+// rmw_init warned once per process when net.core.wmem_max or rmem_max sat
+// below the 48 MiB socket buffers transport.cpp asks for. Every ros2 CLI call
+// then printed it, and tests that parse CLI output (ros2doctor, ros2param)
+// failed on that line. No datagram comes near those caps, as payloads from
+// SHM_PAYLOAD_THRESHOLD up go through shm, and a real EMSGSIZE is logged where
+// it happens: the check must not warn.
+TEST_F(TransportTest, SocketBufferSysctlCheckDoesNotWarn)
+{
+  constexpr long kRequested = 48 * 1024 * 1024;  // RECV_BUF_SIZE, SEND_BUF_SIZE
+  const long wmax = read_sysctl("/proc/sys/net/core/wmem_max");
+  const long rmax = read_sysctl("/proc/sys/net/core/rmem_max");
+  if ((wmax < 0 || wmax >= kRequested) && (rmax < 0 || rmax >= kRequested)) {
+    GTEST_SKIP() << "net.core.wmem_max=" << wmax << " and rmem_max=" << rmax <<
+      " leave the check nothing to report on this host";
+  }
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize());
+  const rcutils_logging_output_handler_t previous = rcutils_logging_get_output_handler();
+  rcutils_logging_set_output_handler(capture_warnings);
+  rmw_uds::warn_if_sysctl_buffers_undersized();
+  rcutils_logging_set_output_handler(previous);
+  EXPECT_TRUE(g_warnings.empty()) << g_warnings.front();
 }

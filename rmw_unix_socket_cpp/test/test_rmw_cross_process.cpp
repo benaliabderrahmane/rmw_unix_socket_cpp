@@ -44,6 +44,7 @@
 #include <cstring>
 #include <string>
 
+#include "rcutils/strdup.h"
 #include "rmw/rmw.h"
 #include "rmw/init.h"
 #include "rmw/event.h"
@@ -85,6 +86,7 @@ struct ProcContext
       return false;
     }
     options.domain_id = domain_id;
+    options.enclave = rcutils_strdup("/", rcutils_get_default_allocator());
     if (rmw_init(&options, &context) != RMW_RET_OK) {
       return false;
     }

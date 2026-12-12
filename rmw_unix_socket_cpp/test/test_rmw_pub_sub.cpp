@@ -30,6 +30,7 @@
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <sys/socket.h>
@@ -719,8 +720,8 @@ protected:
 
   void TearDown() override
   {
-    for (auto & ev : events) {(void)rmw_event_fini(&ev);}
-    for (auto * s : extra_subs) {(void)rmw_destroy_subscription(node, s);}
+    for (auto & ev : events) {std::ignore = rmw_event_fini(&ev);}
+    for (auto * s : extra_subs) {std::ignore = rmw_destroy_subscription(node, s);}
     PubSubTest::TearDown();
   }
 
@@ -888,9 +889,9 @@ TEST_F(RingTakeTest, ALapWhileQueuedIsReportedLostNeverDelivered)
     test_msgs::msg::UnboundedSequences msgs[kCount];
     void * ptrs[kCount];
     for (int k = 0; k < kCount; ++k) {ptrs[k] = &msgs[k];}
-    rmw_message_sequence_t mseq{ptrs, 0, kCount};
+    rmw_message_sequence_t mseq{ptrs, 0, kCount, nullptr};
     rmw_message_info_t infos[kCount];
-    rmw_message_info_sequence_t iseq{infos, 0, kCount};
+    rmw_message_info_sequence_t iseq{infos, 0, kCount, nullptr};
     size_t taken = 0;
     ASSERT_EQ(RMW_RET_OK, rmw_take_sequence(seq, kCount, &mseq, &iseq, &taken, nullptr));
     EXPECT_EQ(taken, mseq.size);

@@ -2,6 +2,80 @@
 Changelog for package rmw_unix_socket_cpp
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+0.7.0 (2026-12-11)
+------------------
+
+**Added**
+
+* **Tests for the graph queries, get_actual_qos and the unsupported stubs.**
+  ``test_rmw_graph_queries`` and ``test_rmw_endpoint_api`` call 37 public
+  functions that no test called before, 29 of them imported by rcl: the
+  ``*_info_by_topic``, ``*_by_node`` and service name queries, the six
+  ``*_get_actual_qos`` getters, ``rmw_take_serialized_message_with_info`` and
+  ``rmw_get_gid_for_client``. One table test pins the return code of each of
+  the 18 stub calls.
+* **Tests for bad arguments, junk datagrams and rarely taken branches.**
+  ``test_rmw_misuse`` calls the API out of contract (a second init, a node on a
+  shut-down context, invalid names, an unknown QoS policy, a bad take count)
+  and checks that each call fails with its documented result.
+  ``test_rmw_branches`` sends empty, short, unknown-type and oversized
+  datagrams, makes epoll refuse an endpoint, empties a service's client cache
+  and kills a process without cleanup, then checks that real messages,
+  requests and responses still arrive and that the dead process's endpoints
+  and latched cache are removed.
+
+**Changed**
+
+* **Init and shutdown follow the rmw contract.** ``rmw_init``
+  refuses uninitialized options and a missing enclave, ``rmw_context_fini`` a
+  context that was not shut down, and the init options calls refuse an invalid
+  allocator, a foreign source and a second fini, in rmw_fastrtps's order. rcl
+  already does all of this, so ROS applications are unaffected; code that calls
+  the RMW directly must set an enclave and shut down before finalizing.
+
+**Fixed**
+
+* **Build against Rolling's rmw 7.11.4.** ros2/rmw#437 made
+  ``rmw_send_response`` take a ``const void *`` response, so our ``void *``
+  definition no longer matched the header and the Rolling build farm failed
+  with "conflicting declaration of C function". The parameter now follows the
+  installed rmw version; jazzy and lyrical are unchanged.
+* **rmw_get_clients_info_by_service and rmw_get_servers_info_by_service exist.**
+  On rolling and lyrical, rmw declares these two queries and
+  ``rmw_implementation`` looks them up in every RMW. We did not export them, so
+  each call failed with ``RMW_RET_ERROR`` and "failed to get symbol". They are
+  now stubs that return ``RMW_RET_UNSUPPORTED``, like the other calls this RMW
+  does not implement; jazzy is unchanged.
+* **Bad arguments get the documented error codes instead of a crash.** A zeroed
+  allocator or output arrays that are not zero-initialized in the graph queries,
+  and a node from another RMW passed to ``rmw_destroy_*``, crashed the process.
+  Malformed names, unknown QoS policies, foreign GIDs, unknown nodes in the
+  ``*_by_node`` queries and null options returned ``RMW_RET_OK`` or the wrong
+  code. test_rmw_implementation, rcl and rcl_action check all of these.
+* **The registry fits Docker's default 64 MB /dev/shm.** On Linux 5.14 and later
+  a registry this version creates is no longer zero-filled, so it takes only the
+  pages in use instead of ~38 MB.
+  The build.ros2.org devel jobs died with SIGBUS on the second domain, and a
+  container no longer needs ``--shm-size=1g`` for the registry. A full
+  ``/dev/shm`` now makes ``rmw_init`` or the entity creation fail instead of
+  killing the process. Older kernels commit the whole registry as before, and a
+  process that locks its memory with ``mlockall`` still commits all of it.
+* **Processes starting a domain together no longer split it.** An exclusive
+  ``flock`` decides who sizes and initializes a new registry. Before, a process
+  that opened it before its creator had sized it took it for a stale one,
+  deleted it and created another, so processes started together could end up on
+  different registries. A held lock cannot hang ``rmw_init``: it fails after 2 s.
+
+**Upgrade notes**
+
+* Upgrade every process on a host together. A 0.6.0 process sharing a domain
+  with this version can erase this version's registrations when the domain's
+  registry is first created, and on a full ``/dev/shm`` it can die with SIGBUS,
+  since this version no longer commits the whole registry.
+* A registry 0.6.0 created outlives its processes, and this version joins it as
+  it is, still taking ~38 MB. To free it, stop every process on the domain and
+  remove ``/dev/shm/ros2_uds_<domain_id>``, or reboot.
+
 0.6.0 (2026-11-18)
 ------------------
 The EventsExecutor release, with the message_lost and matched QoS events,

@@ -30,8 +30,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <tuple>
 #include <vector>
 
+#include "rcutils/strdup.h"
 #include "rmw/rmw.h"
 #include "rmw/init.h"
 #include "rmw/init_options.h"
@@ -68,6 +70,7 @@ int main(int argc, char ** argv)
   rmw_context_t context = rmw_get_zero_initialized_context();
   if (rmw_init_options_init(&options, rcutils_get_default_allocator()) != RMW_RET_OK) {return 1;}
   options.domain_id = 95;  // private to this benchmark
+  options.enclave = rcutils_strdup("/", rcutils_get_default_allocator());
   if (rmw_init(&options, &context) != RMW_RET_OK) {return 1;}
   rmw_node_t * node = rmw_create_node(&context, "bench_take_path", "/");
   if (!node) {return 1;}
@@ -132,17 +135,17 @@ int main(int argc, char ** argv)
         const double faults = static_cast<double>(thread_minflt() - f0) / msgs;
         std::printf("%-8zu %-6d | %12.2f %12.2f\n", kib, msgs, cpu, faults);
         for (int t = 0; t < kTopics; ++t) {
-          rmw_destroy_subscription(node, subs[t]);
-          rmw_destroy_publisher(node, pubs[t]);
+          std::ignore = rmw_destroy_subscription(node, subs[t]);
+          std::ignore = rmw_destroy_publisher(node, pubs[t]);
         }
       }
     });
   worker.join();
 
-  rmw_destroy_wait_set(ws);
-  rmw_destroy_node(node);
-  rmw_shutdown(&context);
-  rmw_context_fini(&context);
-  rmw_init_options_fini(&options);
+  std::ignore = rmw_destroy_wait_set(ws);
+  std::ignore = rmw_destroy_node(node);
+  std::ignore = rmw_shutdown(&context);
+  std::ignore = rmw_context_fini(&context);
+  std::ignore = rmw_init_options_fini(&options);
   return rc;
 }
