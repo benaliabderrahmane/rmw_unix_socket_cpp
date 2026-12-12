@@ -625,6 +625,54 @@ TEST_F(RegistryTest, OpenGivesUpOnAStuckLockHolder)
   close(obj);
 }
 
+// An open that created or initialized the registry unlocks it before it
+// returns. If a policy refuses the unlock (EPERM from seccomp or an LSM), the
+// mapping keeps the lock for the life of the process, and every later opener
+// that misses the ready fast path times out on it. The open must fail and
+// release the lock with its mapping and descriptor.
+TEST_F(RegistryTest, OpenFailsAndReleasesTheLockWhenUnlockIsRefused)
+{
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
+  char name[64];
+  std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+  shm_unlink(name);  // the child creates it, under the lock
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_flock, 0, 3),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, LOCK_UN, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])), filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+      prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+    {
+      _exit(77);
+    }
+    void * ptr = nullptr;
+    size_t size = 0;
+    if (rmw_uds::registry_open(domain_id, &ptr, &size) >= 0) {_exit(2);}
+    int fd = shm_open(name, O_RDWR, 0666);
+    if (fd < 0) {_exit(3);}
+    _exit(flock(fd, LOCK_EX | LOCK_NB) == 0 ? 0 : 4);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "cannot install a seccomp filter here";
+  }
+  EXPECT_EQ(0, WEXITSTATUS(status))
+    << "2: open succeeded with the lock still held, 3: no registry was created, "
+    "4: the lock is still held after the failed open";
+}
+
 // Joining a running domain takes no lock, so a held lock does not stop it.
 TEST_F(RegistryTest, OpenOfAnInitializedRegistryIgnoresTheLock)
 {

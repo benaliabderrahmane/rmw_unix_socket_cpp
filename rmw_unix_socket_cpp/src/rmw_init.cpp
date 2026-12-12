@@ -84,6 +84,8 @@ rmw_ret_t rmw_init_options_copy(
   rmw_ret_t ret = rmw_security_options_copy(
     &src->security_options, &src->allocator, &dst->security_options);
   if (ret != RMW_RET_OK) {
+    // rmw: a failed copy leaves dst zero-initialized, so the caller can retry.
+    *dst = rmw_get_zero_initialized_init_options();
     return ret;
   }
   // discovery_options.static_peers is heap-owned; deep-copy it so src and dst
@@ -96,6 +98,7 @@ rmw_ret_t rmw_init_options_copy(
     &src->discovery_options, &disc_alloc, &dst->discovery_options);
   if (ret != RMW_RET_OK) {
     rmw_security_options_fini(&dst->security_options, &dst->allocator);
+    *dst = rmw_get_zero_initialized_init_options();
     return ret;
   }
   if (src->enclave) {
@@ -105,6 +108,7 @@ rmw_ret_t rmw_init_options_copy(
       ret = rmw_discovery_options_fini(&dst->discovery_options);
       (void)ret;
       rmw_security_options_fini(&dst->security_options, &dst->allocator);
+      *dst = rmw_get_zero_initialized_init_options();
       return RMW_RET_BAD_ALLOC;
     }
   }
