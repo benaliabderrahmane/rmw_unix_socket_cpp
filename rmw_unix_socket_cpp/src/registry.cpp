@@ -523,8 +523,14 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       }
       continue;
     }
-    if (lock == RegistryLock::Locked) {
-      flock(fd, LOCK_UN);
+    // The mapping keeps the lock alive: if the unlock is refused, only the
+    // munmap and close release it for the next opener.
+    if (lock == RegistryLock::Locked && flock(fd, LOCK_UN) != 0) {
+      RMW_UDS_LOG_ERROR(
+        "cannot unlock shared memory registry /dev/shm%s: %s", name, strerror(errno));
+      munmap(ptr, total_size);
+      close(fd);
+      return -1;
     }
     return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
   }

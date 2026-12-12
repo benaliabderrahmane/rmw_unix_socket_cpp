@@ -17,9 +17,10 @@ jobs:
   coverage:
     name: coverage (jazzy)
     runs-on: ubuntu-latest
+    # Read-only: the build and tests run the repository's code and its
+    # dependencies' install scripts. Only the badge job below can push.
     permissions:
-      # Pushes the badge file to the badges/<branch> branch (push events only).
-      contents: write
+      contents: read
     container:
       image: ros:jazzy-ros-base
       # Same reason as the CI workflow: the default 64MB /dev/shm is too
@@ -37,6 +38,8 @@ jobs:
             python3-rosdep
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Resolve package dependencies
         shell: bash
@@ -96,8 +99,27 @@ jobs:
           cat coverage.txt
           { echo '```'; cat coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish the badge
+      - name: Keep the summary for the badge job
         if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-summary
+          path: coverage-summary.json
+
+  badge:
+    name: publish the coverage badge
+    needs: coverage
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      # Pushes the badge file to the badges/<branch> branch.
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage-summary
+
+      - name: Publish the badge
         shell: bash
         env:
           TOKEN: ${{ github.token }}
