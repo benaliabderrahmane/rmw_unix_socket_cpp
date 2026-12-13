@@ -41,6 +41,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "rcutils/logging.h"
+
 #include "../src/registry.hpp"
 
 class RegistryConcurrentTest : public ::testing::Test
@@ -537,4 +539,72 @@ TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
 
   EXPECT_EQ(0, lost.load()) << "live entries wiped by a concurrent stale reap";
   EXPECT_EQ(0, ghosts.load()) << "nameless entries observed after a reap clobbered an add";
+}
+
+// Two sweeps of the same dead entry: if B reaps the slot and a live add of the
+// same type lands in it after A vetted the dead entry, A's claim must fail.
+// A claim by type alone succeeded there and tore down the live entry. The race
+// needs cores: against that claim this failed 4 runs in 5 on 20 cores and none
+// on 2 or 4, so on a small runner it guards little.
+TEST_F(RegistryConcurrentTest, ConcurrentSweepsNeverReapALiveReAdd)
+{
+  auto * header = rmw_uds::registry_header(registry_ptr);
+
+  pid_t dead = fork();
+  ASSERT_GE(dead, 0);
+  if (dead == 0) {_exit(0);}
+  ASSERT_EQ(dead, waitpid(dead, nullptr, 0));  // reaped: /proc/<dead> is gone
+
+  // Every reap logs a WARN: about a hundred thousand lines a second here.
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize());
+  const int level = rcutils_logging_get_logger_level("rmw_unix_socket_cpp");
+  ASSERT_EQ(
+    RCUTILS_RET_OK,
+    rcutils_logging_set_logger_level("rmw_unix_socket_cpp", RCUTILS_LOG_SEVERITY_ERROR));
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> lost{0};
+  auto service = [](pid_t pid, const std::string & name) {
+      rmw_uds::RegistryEntry e;
+      std::memset(&e, 0, sizeof(e));
+      e.type = rmw_uds::ENTRY_SERVICE;
+      e.pid = pid;
+      std::snprintf(e.topic_name, sizeof(e.topic_name), "%s", name.c_str());
+      return e;
+    };
+
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 16; ++t) {
+    threads.emplace_back([&]() {
+        const auto e = service(dead, "/dead_srv");
+        while (!stop.load()) {
+          rmw_uds::registry_add(header, e);
+          rmw_uds::registry_cleanup_stale(header);
+        }
+      });
+  }
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t]() {
+        for (int k = 0; !stop.load(); ++k) {
+          const auto e = service(getpid(), "/live_" + std::to_string(t) + "_" + std::to_string(k));
+          const int32_t idx = rmw_uds::registry_add(header, e);
+          if (idx < 0) {continue;}
+          for (int check = 0; check < 20; ++check) {
+            if (rmw_uds::registry_query(
+                header, rmw_uds::ENTRY_SERVICE, e.topic_name, nullptr, nullptr).size() != 1)
+            {
+              lost.fetch_add(1);
+              break;
+            }
+          }
+          rmw_uds::registry_remove(header, idx);
+        }
+      });
+  }
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+  stop.store(true);
+  for (auto & th : threads) {th.join();}
+  EXPECT_EQ(RCUTILS_RET_OK, rcutils_logging_set_logger_level("rmw_unix_socket_cpp", level));
+
+  EXPECT_EQ(0, lost.load()) << "live entries torn down by a sweep that vetted a dead one";
 }
