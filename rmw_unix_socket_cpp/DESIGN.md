@@ -664,9 +664,9 @@ The resolved profile is stored on the endpoint and copied into its registry slot
 
 ### History and depth: enforced
 
-`history = KEEP_LAST` with a bounded `depth` is the only history mode that is actually implemented, and it is enforced on the subscriber side. Incoming datagrams are drained into a per-subscription queue; after each push the queue is trimmed to `depth`, dropping the oldest messages first. An overflow at this point means the application is not calling `take()` fast enough, and it is logged (throttled) as a slow-consumer warning. Large messages (at or above `SHM_PAYLOAD_THRESHOLD`) are capped further by the publisher's ring: the queue holds their descriptors, so a KEEP_LAST depth-N subscription keeps at most what the ring still holds (at least four records of the largest payload), and older queued ones are reported as lost by the next drain or take (see Large payloads: the shared-memory ring). A KEEP_ALL subscription still copies large payloads out at drain time, so this cap does not apply to it.
+`history = KEEP_LAST` with a bounded `depth` is enforced on the subscriber side. Incoming datagrams are drained into a per-subscription queue; after each push the queue is trimmed to `depth`, dropping the oldest messages first. An overflow at this point means the application is not calling `take()` fast enough, and it is logged (throttled) as a slow-consumer warning. Large messages (at or above `SHM_PAYLOAD_THRESHOLD`) are capped further by the publisher's ring: the queue holds their descriptors, so a KEEP_LAST depth-N subscription keeps at most what the ring still holds (at least four records of the largest payload), and older queued ones are reported as lost by the next drain or take (see Large payloads: the shared-memory ring). A KEEP_ALL subscription still copies large payloads out at drain time, so this cap does not apply to it.
 
-`history = KEEP_ALL` is accepted but not honored. There is no unbounded queue. A subscription that requests KEEP_ALL gets KEEP_LAST behavior at whatever depth it resolved to (10 if it asked for the default).
+`history = KEEP_ALL` is bounded, not unbounded. A KEEP_ALL subscription keeps up to `SERVICE_QUEUE_DEPTH` (100) unread messages, the bound services and clients already use, whatever its depth. Past that it drops the oldest and logs the same throttled warning.
 
 ### Durability: enforced
 
@@ -704,7 +704,7 @@ Both checks append to the `reason` buffer rather than overwrite, so when both mi
 | Policy | Status |
 |---|---|
 | `history` = KEEP_LAST | Enforced (subscription queue trimmed to `depth`) |
-| `history` = KEEP_ALL | Accepted, not enforced (treated as KEEP_LAST) |
+| `history` = KEEP_ALL | Bounded at 100 unread messages, then drops the oldest |
 | `depth` | Enforced (subscription queue and TRANSIENT_LOCAL cache size) |
 | `durability` = VOLATILE | Enforced (no caching, no replay) |
 | `durability` = TRANSIENT_LOCAL | Enforced (publisher caches last `depth`, replays to late joiners) |

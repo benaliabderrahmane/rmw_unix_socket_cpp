@@ -152,7 +152,9 @@ rmw_subscription_t * rmw_create_subscription(
   sub_data->type_name = rmw_uds::make_ros_type_name(
     callbacks->message_namespace_, callbacks->message_name_);
   sub_data->qos = resolve_qos(qos_policies);
-  sub_data->queue_depth = sub_data->qos.depth;
+  // KEEP_ALL keeps up to the bound services and clients use, not its depth.
+  sub_data->queue_depth = sub_data->qos.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL ?
+    rmw_uds::SERVICE_QUEUE_DEPTH : sub_data->qos.depth;
   sub_data->type_support = type_support;
   sub_data->callbacks = callbacks;
   sub_data->context = ctx;
