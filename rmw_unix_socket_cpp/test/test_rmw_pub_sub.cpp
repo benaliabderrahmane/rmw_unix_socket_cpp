@@ -174,6 +174,46 @@ TEST_F(PubSubTest, MultipleMessages)
   }
 }
 
+// A KEEP_ALL subscription keeps up to SERVICE_QUEUE_DEPTH (100) unread messages,
+// the bound services use, not its resolved depth (10 for rclcpp's KeepAll).
+TEST_F(PubSubTest, KeepAllKeepsTheNewestHundredUnread)
+{
+  qos.history = RMW_QOS_POLICY_HISTORY_KEEP_ALL;
+  qos.depth = 0;  // as rclcpp's KeepAll; resolves to 10
+  auto pub_opts = rmw_get_default_publisher_options();
+  pub = rmw_create_publisher(node, ts, "/keep_all_hundred", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  sub = rmw_create_subscription(node, ts, "/keep_all_hundred", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+
+  rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
+  ASSERT_NE(nullptr, ws);
+  test_msgs::msg::BasicTypes msg;
+  for (int32_t i = 1; i <= 120; ++i) {
+    msg.int32_value = i;
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    // Drains each time: the socket itself may hold only net.unix.max_dgram_qlen messages.
+    void * sub_array[1] = {sub->data};
+    rmw_subscriptions_t subs{1, sub_array};
+    rmw_time_t timeout{1, 0};
+    ASSERT_EQ(RMW_RET_OK, rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, ws, &timeout));
+  }
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
+
+  for (int32_t i = 21; i <= 120; ++i) {
+    test_msgs::msg::BasicTypes got;
+    bool taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &got, &taken, nullptr));
+    ASSERT_TRUE(taken) << "message " << i;
+    ASSERT_EQ(i, got.int32_value);
+  }
+  test_msgs::msg::BasicTypes extra;
+  bool taken = true;
+  ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &extra, &taken, nullptr));
+  EXPECT_FALSE(taken);
+}
+
 TEST_F(PubSubTest, PublisherCountMatchedSubscriptions)
 {
   auto pub_opts = rmw_get_default_publisher_options();
