@@ -55,6 +55,7 @@ DrainTarget drain_target(UdsSubscription * sub)
   t.callback_mutex = &sub->callback_mutex;
   t.callback = &sub->on_new_message_cb;
   t.callback_user_data = &sub->on_new_message_user_data;
+  t.callback_flushes = &sub->callback_flushes;
   t.log_name = sub->topic_name.c_str();
   return t;
 }
@@ -75,6 +76,7 @@ DrainTarget drain_target(UdsService * srv)
   t.callback_mutex = &srv->callback_mutex;
   t.callback = &srv->on_new_request_cb;
   t.callback_user_data = &srv->on_new_request_user_data;
+  t.callback_flushes = &srv->callback_flushes;
   t.log_name = srv->service_name.c_str();
   return t;
 }
@@ -95,6 +97,7 @@ DrainTarget drain_target(UdsClient * cli)
   t.callback_mutex = &cli->callback_mutex;
   t.callback = &cli->on_new_response_cb;
   t.callback_user_data = &cli->on_new_response_user_data;
+  t.callback_flushes = &cli->callback_flushes;
   t.log_name = cli->service_name.c_str();
   return t;
 }
@@ -104,6 +107,7 @@ size_t drain_endpoint(const DrainTarget & t)
   size_t enqueued = 0;
   size_t dropped = 0;
   size_t lost = 0;
+  uint64_t flushes = 0;
 
   // Scoped to the receive loop only. It serialises drains of this endpoint:
   // recv_from() runs outside queue_mutex, so without it the listener thread
@@ -114,6 +118,7 @@ size_t drain_endpoint(const DrainTarget & t)
   // listener_mutex while holding it, so the lock graph stays acyclic.
   {
     std::lock_guard<std::mutex> drain_lock(*t.drain_mutex);
+    flushes = *t.callback_flushes;
 
     WireHeader hdr;
     // Received into a spare buffer when there is one: no allocation, and no
@@ -320,6 +325,9 @@ size_t drain_endpoint(const DrainTarget & t)
   // held across it. The set_on_new_*_callback() backlog flush follows the same
   // rule, so neither path ever runs user code under queue_mutex.
   std::lock_guard<std::recursive_mutex> lock(*t.callback_mutex);
+  if (*t.callback_flushes != flushes) {
+    return enqueued;  // a callback that took over since has counted these
+  }
   if (*t.callback) {
     (*t.callback)(*t.callback_user_data, gained);
   }

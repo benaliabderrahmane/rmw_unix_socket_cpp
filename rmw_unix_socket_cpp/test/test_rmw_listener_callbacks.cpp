@@ -333,6 +333,167 @@ TEST_F(ListenerCallbackTest, ReRegisteringTheCallbackDoesNotReflushTheBacklog)
   auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
 }
 
+// The backlog a registration reports includes what no drain has read yet: with
+// no listener, wait or take running, everything published so far still sits in
+// the socket. The setter has to report it before it returns, as the in-process
+// queue's backlog is, and leave nothing for the listener to report again.
+TEST_F(ListenerCallbackTest, SettingTheCallbackReportsWhatIsStillInTheSocket)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::BasicTypes>();
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_unread", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_unread", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+
+  test_msgs::msg::BasicTypes msg;
+  auto publish = [&](size_t count) {
+      for (size_t i = 0; i < count; ++i) {
+        ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+      }
+    };
+  auto set = [&](rmw_event_callback_t callback, CallbackCounter * target) {
+      ASSERT_EQ(RMW_RET_OK, rmw_subscription_set_on_new_message_callback(sub, callback, target));
+    };
+
+  publish(3);
+  set(CallbackCounter::fire, &counter);
+  EXPECT_EQ(3u, counter.events.load()) << "not reported by the call that set the callback";
+  EXPECT_EQ(1u, counter.calls.load());
+  set(CallbackCounter::fire, &counter);  // as rclcpp does, see the re-register test
+
+  publish(3);
+  EXPECT_TRUE(await_events(counter, 6));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // a late double report
+  EXPECT_EQ(6u, counter.events.load());
+
+  // Cleared and set again, with the first callback's messages taken: the new
+  // one hears of exactly what arrived in between.
+  for (int i = 0; i < 6; ++i) {
+    bool taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &msg, &taken, nullptr));
+    ASSERT_TRUE(taken);
+  }
+  set(nullptr, nullptr);
+  publish(2);
+  CallbackCounter second;
+  set(CallbackCounter::fire, &second);
+  EXPECT_EQ(2u, second.events.load());
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(2u, second.events.load());
+  EXPECT_EQ(6u, counter.events.load());
+  EXPECT_FALSE(counter.saw_zero.load() || second.saw_zero.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// The same for a service's requests and a client's responses.
+TEST_F(ListenerCallbackTest, SettingServiceAndClientCallbacksReportsWhatIsStillInTheSocket)
+{
+  auto * ts = rosidl_typesupport_cpp::get_service_type_support_handle<
+    test_msgs::srv::BasicTypes>();
+  auto * srv = rmw_create_service(node, ts, "/listener_unread_srv", &qos);
+  auto * cli = rmw_create_client(node, ts, "/listener_unread_srv", &qos);
+  ASSERT_NE(nullptr, srv);
+  ASSERT_NE(nullptr, cli);
+
+  test_msgs::srv::BasicTypes::Request request;
+  int64_t seq_id = 0;
+  ASSERT_EQ(RMW_RET_OK, rmw_send_request(cli, &request, &seq_id));
+  ASSERT_EQ(RMW_RET_OK, rmw_send_request(cli, &request, &seq_id));
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_service_set_on_new_request_callback(srv, CallbackCounter::fire, &counter));
+  EXPECT_EQ(2u, counter.events.load()) << "not reported by the call that set the callback";
+
+  for (int i = 0; i < 2; ++i) {
+    rmw_service_info_t header;
+    std::memset(&header, 0, sizeof(header));
+    bool taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take_request(srv, &header, &request, &taken));
+    ASSERT_TRUE(taken);
+    test_msgs::srv::BasicTypes::Response response;
+    ASSERT_EQ(RMW_RET_OK, rmw_send_response(srv, &header.request_id, &response));
+  }
+  CallbackCounter responses;
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_client_set_on_new_response_callback(cli, CallbackCounter::fire, &responses));
+  EXPECT_EQ(2u, responses.events.load()) << "not reported by the call that set the callback";
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // a late double report
+  EXPECT_EQ(2u, counter.events.load());
+  EXPECT_EQ(2u, responses.events.load());
+
+  auto _c [[maybe_unused]] = rmw_destroy_client(node, cli);
+  auto _s [[maybe_unused]] = rmw_destroy_service(node, srv);
+}
+
+// Another thread can be draining this socket when the callback is set: the
+// listener, already watching it for a message_lost callback, or an rmw_wait.
+// Either queues first and notifies after, so a setter that counts the queue in
+// between reports messages that drain must not report again.
+TEST_F(ListenerCallbackTest, SettingTheCallbackDuringAnotherDrainReportsEachMessageOnce)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::BasicTypes>();
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_set_race", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  ASSERT_NE(nullptr, pub);
+
+  constexpr size_t kMessages = 5;  // within qos.depth: nothing is dropped
+  for (int round = 0; round < 600; ++round) {
+    const bool by_wait = round % 2 == 1;  // else by the listener
+    auto * sub = rmw_create_subscription(node, ts, "/listener_set_race", &qos, &sub_opts);
+    ASSERT_NE(nullptr, sub);
+    CallbackCounter lost;
+    CallbackCounter messages;
+    rmw_event_t event = rmw_get_zero_initialized_event();
+    std::atomic<bool> stop{false};
+    std::thread waiter;
+    if (by_wait) {
+      waiter = std::thread([&]() {
+            while (!stop.load()) {
+              wait_on_subscription(sub);
+            }
+          });
+    } else {
+      ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&event, sub, RMW_EVENT_MESSAGE_LOST));
+      ASSERT_EQ(RMW_RET_OK, rmw_event_set_callback(&event, CallbackCounter::fire, &lost));
+    }
+
+    std::thread publisher([&]() {
+        test_msgs::msg::BasicTypes msg;
+        for (size_t i = 0; i < kMessages; ++i) {
+          EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+        }
+      });
+    std::this_thread::sleep_for(std::chrono::microseconds(round / 2));  // sweep the overlap
+    EXPECT_EQ(
+      RMW_RET_OK,
+      rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &messages));
+    publisher.join();
+
+    EXPECT_TRUE(await_events(messages, kMessages));
+    // The join and the destroy wait out a drain in flight: no report follows.
+    stop.store(true);
+    if (by_wait) {
+      waiter.join();
+    } else {
+      EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&event));
+    }
+    ASSERT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+    ASSERT_EQ(kMessages, messages.events.load()) << "round " << round;
+    ASSERT_EQ(0u, lost.events.load());
+  }
+
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
 // A drain that enqueues nothing must stay silent: the callback contract has
 // no zero, so notifying on an empty drain would report an event that did not
 // happen.
