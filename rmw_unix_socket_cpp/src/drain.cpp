@@ -283,7 +283,10 @@ size_t drain_endpoint(const DrainTarget & t)
         }
       }
 
-      if (overflow) {
+      // A KEEP_LAST subscription drops its oldest message by contract, as in DDS.
+      const bool keep_last = t.lost_sub &&
+        t.lost_sub->qos.history != RMW_QOS_POLICY_HISTORY_KEEP_ALL;
+      if (overflow && !keep_last) {
         RMW_UDS_LOG_WARN_THROTTLE(
           1000,
           "queue overflow on '%s' (depth=%zu) — dropping oldest. "
