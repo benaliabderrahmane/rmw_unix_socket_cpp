@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <chrono>
@@ -152,6 +153,15 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
   if (context->impl != nullptr || context->implementation_identifier != nullptr) {
     RMW_SET_ERROR_MSG("expected a zero-initialized context");
     return RMW_RET_INVALID_ARGUMENT;
+  }
+
+  // Every pub/sub/service/client holds 1-2 fds, so one big process (a Nav2
+  // container) passes the 1024 soft limit Docker and systemd default to. Raise
+  // soft to hard, as Go's runtime does; on failure keep the old limit.
+  struct rlimit fd_limit;
+  if (getrlimit(RLIMIT_NOFILE, &fd_limit) == 0 && fd_limit.rlim_cur < fd_limit.rlim_max) {
+    fd_limit.rlim_cur = fd_limit.rlim_max;
+    (void)setrlimit(RLIMIT_NOFILE, &fd_limit);
   }
 
   auto * ctx = new (std::nothrow) rmw_uds::UdsContext();

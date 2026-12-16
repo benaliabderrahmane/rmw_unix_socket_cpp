@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 
 #include <string>
 
@@ -122,6 +123,33 @@ TEST(RmwInitTest, InitShutdownLifecycle)
   ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
   EXPECT_EQ(rmw_get_implementation_identifier(), context.implementation_identifier);
   EXPECT_EQ(96u, context.actual_domain_id);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
+// Docker's default soft limit (1024) is below what one Nav2 container uses.
+TEST(RmwInitTest, InitRaisesSoftFdLimitToHard)
+{
+  struct rlimit lim;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &lim));
+  if (lim.rlim_max <= 256) {
+    GTEST_SKIP() << "hard fd limit too low to lower the soft one";
+  }
+  lim.rlim_cur = 256;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &lim));
+
+  rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+  options.domain_id = 96;
+  options.enclave = rcutils_strdup("/", allocator);
+  rmw_context_t context = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
+
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &lim));
+  EXPECT_EQ(lim.rlim_max, lim.rlim_cur);
 
   EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
   EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));
