@@ -763,7 +763,7 @@ Required system tuning for a production deployment. Without these, you will hit 
 | `net.core.rmem_max` | ~212 KB | 48 MB+ | Caps `SO_RCVBUF`. We request 48 MB; without this we get ~212 KB and large messages drop. |
 | `net.core.wmem_max` | ~212 KB | 48 MB+ | Same for `SO_SNDBUF`. Especially relevant for `EMSGSIZE` on point clouds. |
 | `net.unix.max_dgram_qlen` | 512 | 4096 | Per-Unix-dgram-socket pending-datagram cap. Bursty fan-out (e.g. a new node appearing on a 150-node fleet) overflows 512 with small messages. |
-| `ulimit -n` (`nofile`) | 1024 | 65536 | Each pub/sub/service/client takes 1–2 fds. A 150-node fleet exceeds 1024 quickly. |
+| `ulimit -n` (`nofile`) | 1024 | 65536 (hard) | Each pub/sub/service/client takes 1–2 fds. A 150-node fleet exceeds 1024 quickly. `rmw_init` raises the soft limit to the hard one, so only the hard limit matters. |
 
 Docker requirements:
 - `--ipc=host` — for `/dev/shm` sharing
