@@ -447,7 +447,7 @@ TEST_F(ListenerCallbackTest, SettingTheCallbackDuringAnotherDrainReportsEachMess
 
   constexpr size_t kMessages = 5;  // within qos.depth: nothing is dropped
   for (int round = 0; round < 600; ++round) {
-    const bool by_wait = round % 2 == 1;  // else by the listener
+    const bool by_wait = round % 2 != 0;  // else by the listener
     auto * sub = rmw_create_subscription(node, ts, "/listener_set_race", &qos, &sub_opts);
     ASSERT_NE(nullptr, sub);
     CallbackCounter lost;
