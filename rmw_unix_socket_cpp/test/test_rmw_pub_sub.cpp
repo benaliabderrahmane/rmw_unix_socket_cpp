@@ -14,12 +14,15 @@
 
 #include "test_base.hpp"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 
 #include "test_msgs/msg/basic_types.hpp"
 #include "test_msgs/msg/strings.hpp"
 #include "test_msgs/msg/unbounded_sequences.hpp"
 
+#include "rcutils/logging.h"
 #include "rmw/event.h"
 #include "rmw/events_statuses/events_statuses.h"
 #include "rmw/qos_profiles.h"
@@ -384,6 +387,76 @@ TEST_F(PubSubTest, KeepLastOverflowRecyclesDroppedPayload)
   }
   EXPECT_EQ(3u, owned_buffers(sub_data));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
+}
+
+namespace
+{
+std::atomic<int> g_overflow_warnings{0};
+
+void count_overflow_warnings(
+  const rcutils_log_location_t *, int severity, const char *,
+  rcutils_time_point_value_t, const char * format, va_list * args)
+{
+  char text[512];
+  va_list copy;
+  va_copy(copy, *args);
+  vsnprintf(text, sizeof(text), format, copy);
+  va_end(copy);
+  if (severity == RCUTILS_LOG_SEVERITY_WARN && std::strstr(text, "queue overflow")) {
+    ++g_overflow_warnings;
+  }
+}
+}  // namespace
+
+// KEEP_LAST drops the oldest by contract, as DDS does, so it must not warn: a
+// 336 Hz /clock at depth 1 printed one warning a second per process, forever.
+// A KEEP_ALL subscription that overflows loses data and still warns. Each phase
+// overflows for over a second, so the warning's 1 s throttle cannot hide one.
+TEST_F(PubSubTest, KeepLastOverflowDoesNotWarnAndKeepAllDoes)
+{
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize());
+  struct RestoreHandler
+  {
+    rcutils_logging_output_handler_t old;
+    ~RestoreHandler() {rcutils_logging_set_output_handler(old);}
+  } restore{rcutils_logging_get_output_handler()};
+  rcutils_logging_set_output_handler(count_overflow_warnings);
+
+  auto overflow_for_over_a_second = [this](rmw_qos_history_policy_t history, const char * topic) {
+      qos.history = history;
+      qos.depth = 1;
+      auto pub_opts = rmw_get_default_publisher_options();
+      auto * p = rmw_create_publisher(node, ts, topic, &qos, &pub_opts);
+      auto sub_opts = rmw_get_default_subscription_options();
+      auto * s = rmw_create_subscription(node, ts, topic, &qos, &sub_opts);
+      rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
+      ASSERT_NE(nullptr, p);
+      ASSERT_NE(nullptr, s);
+      ASSERT_NE(nullptr, ws);
+      test_msgs::msg::BasicTypes msg;
+      const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+      while (std::chrono::steady_clock::now() < end) {
+        for (int i = 0; i < 10; ++i) {
+          ASSERT_EQ(RMW_RET_OK, rmw_publish(p, &msg, nullptr));
+        }
+        void * sub_array[1] = {s->data};
+        rmw_subscriptions_t subs{1, sub_array};
+        rmw_time_t timeout{1, 0};
+        ASSERT_EQ(RMW_RET_OK, rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, ws, &timeout));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));
+    };
+
+  g_overflow_warnings = 0;
+  overflow_for_over_a_second(RMW_QOS_POLICY_HISTORY_KEEP_LAST, "/overflow_keep_last");
+  EXPECT_EQ(0, g_overflow_warnings.load()) << "KEEP_LAST overflow warned";
+
+  g_overflow_warnings = 0;
+  overflow_for_over_a_second(RMW_QOS_POLICY_HISTORY_KEEP_ALL, "/overflow_keep_all");
+  EXPECT_GT(g_overflow_warnings.load(), 0) << "KEEP_ALL overflow did not warn";
 }
 
 // A take that fails to deserialize still hands its buffer back: the recycle
