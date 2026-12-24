@@ -261,8 +261,8 @@ SendResult send_to(
       // log every 5s with full size context.
       RMW_UDS_LOG_ERROR_THROTTLE(
         5000,
-        "UDS send to '%s' failed: message too big (%zu bytes incl. header). "
-        "Raise net.core.wmem_max or split the message.",
+        "UDS send to '%s' failed: message too big for a socket (%zu bytes incl. "
+        "header). Messages of this size go through /dev/shm: make room there.",
         dest_path.c_str(), total);
       result = SendResult::ConfigError;
       break;
@@ -574,24 +574,6 @@ void cleanup_orphan_socket_files(size_t domain_id)
   }
 
   closedir(dir);
-}
-
-// Debug, not warn: every ros2 CLI call printed these, which broke tools that
-// parse CLI output, and no datagram comes near the caps (payloads from
-// SHM_PAYLOAD_THRESHOLD up go through shm). send_to() logs a real EMSGSIZE.
-void warn_if_sysctl_buffers_undersized()
-{
-  static std::once_flag once;
-  std::call_once(once, []() {
-      const long wmax = read_proc_int("/proc/sys/net/core/wmem_max");
-      if (wmax > 0 && wmax < SEND_BUF_SIZE) {
-        RMW_UDS_LOG_DEBUG(
-          "net.core.wmem_max=%ld < requested SO_SNDBUF=%d. Large outbound "
-          "datagrams will fail with EMSGSIZE. Run: sudo sysctl -w "
-          "net.core.wmem_max=%d (or larger) and persist in /etc/sysctl.d/.",
-          wmax, SEND_BUF_SIZE, SEND_BUF_SIZE);
-      }
-    });
 }
 
 }  // namespace rmw_uds

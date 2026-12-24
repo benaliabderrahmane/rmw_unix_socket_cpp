@@ -359,8 +359,8 @@ static rmw_ret_t transient_local_publish(
   }
   if (config_error) {
     RMW_SET_ERROR_MSG(
-      "UDS send: TRANSIENT_LOCAL message too large for kernel send buffer "
-      "(EMSGSIZE). Raise net.core.wmem_max or reduce message size.");
+      "UDS send: TRANSIENT_LOCAL message too large for a socket (EMSGSIZE), "
+      "and /dev/shm had no room for it");
     return RMW_RET_ERROR;
   }
   return RMW_RET_OK;
@@ -457,8 +457,8 @@ try {
   }
   if (config_error) {
     RMW_SET_ERROR_MSG(
-      "UDS send: message too large for kernel send buffer (EMSGSIZE). "
-      "Raise net.core.wmem_max or reduce message size.");
+      "UDS send: message too large for a socket (EMSGSIZE), "
+      "and /dev/shm had no room for it");
     return RMW_RET_ERROR;
   }
 
@@ -532,8 +532,8 @@ try {
   }
   if (config_error) {
     RMW_SET_ERROR_MSG(
-      "UDS send: serialized message too large for kernel send buffer (EMSGSIZE). "
-      "Raise net.core.wmem_max or reduce message size.");
+      "UDS send: serialized message too large for a socket (EMSGSIZE), "
+      "and /dev/shm had no room for it");
     return RMW_RET_ERROR;
   }
 

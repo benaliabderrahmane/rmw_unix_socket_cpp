@@ -177,17 +177,11 @@ The kernel stores twice the clamped request, and an `AF_UNIX` datagram must fit 
 A message that exceeds the cap is not split or queued. `sendmsg()` fails immediately with `EMSGSIZE`, or with `ENOBUFS` from about 4 MB up where a raised `wmem_max` would allow the size. The transport treats this as a configuration error rather than transient backpressure, and the error message names the fix directly:
 
 ```
-UDS send to '%s' failed: message too big (%zu bytes incl. header).
-Raise net.core.wmem_max or split the message.
+UDS send to '%s' failed: message too big for a socket (%zu bytes incl. header).
+Messages of this size go through /dev/shm: make room there.
 ```
 
-This mostly stops mattering because point clouds, images, and other large payloads ride shared memory instead of the datagram — large topics, large TRANSIENT_LOCAL messages (staged into a durable per-cache-entry segment, see Large payloads below, whether published through `rmw_publish` or `rmw_publish_serialized_message`), and large service requests/responses (staged into the ephemeral ring) all bypass the cap. The cap now bites only the shm-failure inline fallback, when `/dev/shm` is unavailable. To raise it, increase the sysctl before the nodes start:
-
-```bash
-sysctl -w net.core.wmem_max=2097152
-```
-
-After the kernel's 2x this allows datagrams of about 4 MiB, the most the kernel can allocate for one. A larger value only lets peers that stop reading hold more of the sender's memory (see Send failure handling).
+This mostly stops mattering because point clouds, images, and other large payloads ride shared memory instead of the datagram — large topics, large TRANSIENT_LOCAL messages (staged into a durable per-cache-entry segment, see Large payloads below, whether published through `rmw_publish` or `rmw_publish_serialized_message`), and large service requests/responses (staged into the ephemeral ring) all bypass the cap. The cap now bites only the shm-failure inline fallback, when `/dev/shm` is full or missing. Raising `net.core.wmem_max` is not the cure: a larger value lets peers that stop reading hold more of the sender's memory (see Send failure handling), and the kernel cannot allocate a datagram above about 4 MiB in any case.
 
 ### Large payloads: the shared-memory ring
 
@@ -222,7 +216,7 @@ Every send goes through `send_to` in `transport.cpp`, which calls `sendmsg()` on
 
 Every category is reachable on the hot path, so the loud ones are rate-limited (`*_THROTTLE` with a per-category interval in milliseconds). A single persistently-failing peer cannot drown the log. The destination path in the message identifies the offending endpoint on its own: `make_socket_path` encodes the peer's prefix and PID into the filename, so the path alone is enough to find the subscriber without correlating against other state.
 
-**`EMSGSIZE` (logged as error, 5s throttle).** The message exceeds the kernel's per-datagram cap (see The per-message size cap above). This is a configuration-level fault, not transient backpressure: it will fail every time until the limits are raised or the message is split, and it indicates the system is set up wrong for the traffic it carries. So it is logged at error level with the full byte count (header plus payload) and an actionable message naming the sysctl to raise. The 5s throttle is looser than the slow-consumer case because this condition is steady, not bursty.
+**`EMSGSIZE` (logged as error, 5s throttle).** The message exceeds the kernel's per-datagram cap (see The per-message size cap above). This is a configuration-level fault, not transient backpressure: it will fail every time until `/dev/shm` has room for the message, and it indicates the system is set up wrong for the traffic it carries. So it is logged at error level with the full byte count (header plus payload) and an actionable message naming `/dev/shm`. The 5s throttle is looser than the slow-consumer case because this condition is steady, not bursty.
 
 **`EAGAIN` (logged as warning, 1s throttle).** This has two causes, and the kernel does not say which. Usually the destination's receive queue is full: the subscriber is not calling `rmw_take` often enough to drain its socket, so the datagram is dropped. It is a warning, not an error, because the system is wired correctly and may recover once the consumer catches up; silently dropping it would hide a real performance problem. The message names the peer and the queue length.
 
@@ -762,17 +756,23 @@ Because `UdsGid::generate()` embeds the owning context's id in the trailing 8 by
 
 ## Operational requirements
 
-Required system tuning for a production deployment. Without these, you will hit transient drops and silent buffer clamps under load.
+A host with systemd needs no tuning, a container usually does. `net.core.wmem_max` and `net.core.rmem_max` stay as they are: the first only decides how much memory unread messages can hold (see Send failure handling), the second has no effect on a Unix datagram socket.
 
 | Knob | Default | Recommended | Why |
 |---|--:|--:|---|
-| `net.unix.max_dgram_qlen` | 512 | 4096 | Per-Unix-dgram-socket pending-datagram cap. Bursty fan-out (e.g. a new node appearing on a 150-node fleet) overflows 512 with small messages. |
+| `/dev/shm` | half of the RAM, 64 MB in a container | see the text below | Holds the registry and every payload from 64 KiB up. |
+| `net.unix.max_dgram_qlen` | 512 with systemd, 10 in a container with a network namespace of its own | 512 | Per-Unix-dgram-socket pending-datagram cap, read when the socket is created. Bursty fan-out (e.g. a new node appearing on a 150-node fleet) can overflow 512 with small messages. But at 512 one subscription that stopped reading cannot hold `MAX_UNREAD_BYTES`, whatever it is sent, and at 4096 it can, with messages of 8 KB or more (a datagram of 7.8 KB takes 8.3 KB of kernel memory, one of 7.9 KB takes 16 KB). |
 | `ulimit -n` (`nofile`) | 1024 | 65536 (hard) | An empty node holds 9 fds in Python and 11 in C++ (seven of them for its services). Each subscription, service and client adds one, and so does a publisher once it has a ring or a latched cache. A process with a hundred nodes exceeds 1024. `rmw_init` raises the soft limit to the hard one, so only the hard limit matters. |
 
+`/dev/shm` needs, for each publisher of messages of 64 KiB or more, four times its largest message (see Large payloads: the shared-memory ring): 75 MB for three Full HD cameras, and twice that while they restart. A latched publisher keeps its samples there as well, and the last four it replaced. The registry adds the pages it uses, or all of its 38 MB (see Resource profile).
+
 Docker requirements:
-- `--ipc=host` — for `/dev/shm` sharing
+- `--ipc=host` — for `/dev/shm` sharing. Its size is then that of the host, and `--shm-size` has no effect.
 - `--pid=host` — for cross-container stale-PID cleanup correctness
 - `-v /tmp/ros2_uds:/tmp/ros2_uds` — for socket file sharing
+- `--sysctl net.unix.max_dgram_qlen=512` — unless the container uses the network of the host
+
+Containers can also share these with each other instead of with the host: the README has an example with `ipc: service:` and `pid: service:`.
 
 Files under `/tmp/ros2_uds/<domain>/` must not be removed while their owning processes are alive: they are live sockets (data and doorbell), not temp files, and an external cleaner deleting one silently severs delivery or wakeups to that process. Exempt the directory from tmpfile sweepers, e.g. a `tmpfiles.d` drop-in containing `x /tmp/ros2_uds`. (Ubuntu's default configuration cleans `/tmp` only at boot, and Docker containers run no cleaner, so this bites mainly on hosts with a cron-driven `tmpwatch`/`tmpreaper`.)
 
@@ -809,7 +809,7 @@ This RMW communicates only between processes on a single host. `AF_UNIX` sockets
 
 #### The single-datagram size cap (~400 KB)
 
-Each message must fit in a single datagram; the usable cap is roughly 400 KB on a stock kernel. See The per-message size cap (~400 KB) under Transport for the full derivation and the sysctl remedy.
+A message that finds no room in `/dev/shm` must fit in a single datagram; the usable cap is roughly 400 KB on a stock kernel. See The per-message size cap (~400 KB) under Transport for the full derivation.
 
 #### Notification requires a thread inside rmw_wait
 

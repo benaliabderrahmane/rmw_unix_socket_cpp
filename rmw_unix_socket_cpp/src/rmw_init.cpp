@@ -235,8 +235,6 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
       std::memory_order_relaxed);
   }
 
-  rmw_uds::warn_if_sysctl_buffers_undersized();
-
   // Create send socket
   ctx->send_socket.fd = rmw_uds::create_send_socket();
   if (ctx->send_socket.fd < 0) {
