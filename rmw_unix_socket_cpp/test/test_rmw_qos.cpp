@@ -622,6 +622,31 @@ TEST_F(QosTest, PublishReturnsErrorOnEMSGSIZE)
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
 }
 
+// With /dev/shm full, 5 MB cannot be sent at all: the socket refuses it with EMSGSIZE, or
+// with ENOBUFS on a host whose net.core.wmem_max was raised.
+TEST_F(QosTest, PublishReturnsErrorWhenOnlyShmCouldCarryTheMessage)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * pub = rmw_create_publisher(node, seq_ts, "/no_shm", &qos, &pub_opts);
+  auto * sub = rmw_create_subscription(node, seq_ts, "/no_shm", &qos, &sub_opts);
+  ASSERT_TRUE(pub && sub);
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(5 * 1024 * 1024);
+
+  setenv("RMW_UDS_TEST_FORCE_SHM_FAILURE", "1", 1);
+  EXPECT_EQ(RMW_RET_ERROR, rmw_publish(pub, &msg, nullptr));
+  unsetenv("RMW_UDS_TEST_FORCE_SHM_FAILURE");
+  rmw_reset_error();
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+}
+
 TEST_F(QosTest, LargePayloadBypassesSendBuffer)
 {
   // Same shrunken SO_SNDBUF, but a payload above SHM_PAYLOAD_THRESHOLD:
