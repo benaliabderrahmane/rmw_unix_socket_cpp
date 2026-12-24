@@ -127,6 +127,45 @@ bool ensure_doorbell_registered(UdsContext * ctx)
   return true;
 }
 
+// What a wait set's epoll reports for fd: the number, and in the upper half the
+// entity it was armed for, which tells a socket from a later one with its number.
+static uint64_t watch_id(int fd, uint64_t uid)
+{
+  return uid << 32 | static_cast<uint32_t>(fd);
+}
+
+static int watch(int epoll_fd, int fd, uint64_t uid)
+{
+  struct epoll_event ev = {};
+  ev.events = EPOLLIN;
+  ev.data.u64 = watch_id(fd, uid);
+  return epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev);
+}
+
+// Closing a socket takes it out of an epoll set, unless a fork()ed child still has it
+// open. EPOLL_CTL_DEL cannot either: the number is closed, or names another file. With a
+// message unread it stays ready for good, and every wait would spin. So go on with a
+// new set, which holds only what the present wait armed.
+static void replace_epoll(UdsWaitSet * ws, const std::unordered_set<int> & armed_this_call)
+{
+  const int fresh = epoll_create1(EPOLL_CLOEXEC);
+  if (fresh < 0) {
+    return;
+  }
+  for (auto it = ws->armed.begin(); it != ws->armed.end(); ) {
+    if (armed_this_call.count(it->first) == 0) {
+      it = ws->armed.erase(it);
+    } else if (watch(fresh, it->first, it->second.uid) == 0) {
+      ++it;
+    } else {
+      close(fresh);  // no room for a second set: keep the old one
+      return;
+    }
+  }
+  close(ws->epoll_fd);
+  ws->epoll_fd = fresh;
+}
+
 bool observe_generation(UdsContext * ctx)
 {
   if (!ctx || !ctx->registry_ptr) {
@@ -223,7 +262,7 @@ rmw_ret_t rmw_destroy_wait_set(rmw_wait_set_t * wait_set)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * ws_data = static_cast<rmw_uds::UdsWaitSet *>(wait_set->data);
-  if (ws_data) {
+  if (ws_data && ws_data->pid == getpid()) {
     // Deregister strictly BEFORE the close, under delivery_fds_mutex: the
     // other order lets a signal write 8 bytes into a recycled fd number.
     rmw_uds::listener_remove_delivery_fd(ws_data->context, ws_data->delivery_fd);
@@ -359,8 +398,6 @@ rmw_ret_t rmw_wait(
       }
     };
   {
-    struct epoll_event ev;
-    std::memset(&ev, 0, sizeof(ev));
     auto register_fd = [&](int fd, uint8_t kind, void * entity, uint64_t uid) {
         if (fd < 0) {return;}
         armed_this_call.insert(fd);
@@ -368,15 +405,11 @@ rmw_ret_t rmw_wait(
         if (it != ws_data->armed.end() && it->second.uid == uid) {
           return;  // Already armed for this entity.
         }
-        ev.events = EPOLLIN;
-        ev.data.fd = fd;
         // EEXIST means the fd is already armed in the kernel -> treat as
         // success so the entry still lands in `armed`. Returning here instead
         // would leave the fd armed but unmapped, and every event on it would
         // then be dropped by the lookup below.
-        if (epoll_ctl(ws_data->epoll_fd, EPOLL_CTL_ADD, fd, &ev) != 0 &&
-          errno != EEXIST)
-        {
+        if (rmw_uds::watch(ws_data->epoll_fd, fd, uid) != 0 && errno != EEXIST) {
           // Without a watch this entity is never reported ready, and there is
           // no unconditional pre-drain any more — a silent skip would leave it
           // permanently invisible. Surface the error (epoll watch exhaustion
@@ -649,9 +682,16 @@ rmw_ret_t rmw_wait(
       bool progressed = false;
       bool rang = false;
       bool delivered = false;
+      bool stuck = false;
       for (int e = 0; e < n; ++e) {
-        const int rfd = ready_events[e].data.fd;
+        const int rfd = static_cast<int32_t>(ready_events[e].data.u64);
         auto it = ws_data->armed.find(rfd);
+        if (it != ws_data->armed.end() &&
+          ready_events[e].data.u64 != rmw_uds::watch_id(rfd, it->second.uid))
+        {
+          stuck = true;  // left by a destroyed entity whose number is now another's
+          continue;
+        }
         if (it == ws_data->armed.end() ||
           armed_this_call.find(rfd) == armed_this_call.end())
         {
@@ -661,9 +701,11 @@ rmw_ret_t rmw_wait(
           // back, and dereferencing a destroyed entity is a use-after-free.
           // Withdraw the fd so a readable level-triggered fd cannot spin this
           // loop; a later call that waits on the entity re-arms it.
-          (void)epoll_ctl(ws_data->epoll_fd, EPOLL_CTL_DEL, rfd, nullptr);
           if (it != ws_data->armed.end()) {
             ws_data->armed.erase(it);
+          }
+          if (epoll_ctl(ws_data->epoll_fd, EPOLL_CTL_DEL, rfd, nullptr) != 0) {
+            stuck = true;
           }
           continue;  // Not progress: nothing the caller waits on changed.
         }
@@ -733,6 +775,9 @@ rmw_ret_t rmw_wait(
           default:
             break;
         }
+      }
+      if (stuck) {
+        rmw_uds::replace_epoll(ws_data, armed_this_call);
       }
       if (rang) {
         run_generation_check();  // Drains the doorbell, triggers graph GCs.

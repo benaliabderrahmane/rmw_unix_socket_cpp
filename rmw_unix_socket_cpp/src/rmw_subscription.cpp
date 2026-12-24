@@ -351,7 +351,7 @@ rmw_ret_t rmw_destroy_subscription(
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * sub_data = static_cast<rmw_uds::UdsSubscription *>(subscription->data);
-  if (sub_data) {
+  if (sub_data && sub_data->registry_index.is_ours()) {
     // Stop the listener watching this socket before anything is torn down.
     // listener_unwatch blocks until an in-flight drain of this subscription
     // has returned, so the delete below cannot race it.

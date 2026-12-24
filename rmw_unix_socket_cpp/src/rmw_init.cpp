@@ -355,6 +355,8 @@ rmw_ret_t rmw_context_fini(rmw_context_t * context)
     // Idempotent: rmw_shutdown normally joined it already, but a context
     // finalized without one must not delete ctx under a live thread.
     rmw_uds::listener_stop(ctx);
+  }
+  if (ctx && ctx->pid == getpid()) {  // not in a fork()ed child; see RegistryIndex::is_ours
     // Doorbell teardown before the registry unmaps: registry_remove's slot
     // teardown also unlinks the socket file. When the doorbell was never
     // lazily registered there is no slot, so unlink the socket file here.
@@ -369,8 +371,8 @@ rmw_ret_t rmw_context_fini(rmw_context_t * context)
     }
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
     delete ctx;
-    context->impl = nullptr;
   }
+  context->impl = nullptr;
 
   if (context->options.enclave) {
     context->options.allocator.deallocate(

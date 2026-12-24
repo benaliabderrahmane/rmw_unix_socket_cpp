@@ -284,6 +284,7 @@ static rmw_ret_t listener_start(UdsContext * ctx)
   // if the construction throws. std::thread throws std::system_error when the
   // process is out of threads, and this runs under an extern "C" entry point
   // where an escaping exception is undefined behavior.
+  ctx->listener_pid = getpid();
   ctx->listener_running.store(true, std::memory_order_release);
   try {
     ctx->listener_thread = std::thread(listener_loop, ctx);
@@ -297,10 +298,27 @@ static rmw_ret_t listener_start(UdsContext * ctx)
   return RMW_RET_OK;
 }
 
+bool listener_is_inherited(const UdsContext * ctx)
+{
+  return ctx->listener_running.load(std::memory_order_acquire) && ctx->listener_pid != getpid();
+}
+
+rmw_ret_t set_callback_without_listener(rmw_event_callback_t callback)
+{
+  if (!callback) {
+    return RMW_RET_OK;
+  }
+  RMW_SET_ERROR_MSG("a fork()ed child needs a context of its own to set callbacks");
+  return RMW_RET_ERROR;
+}
+
 rmw_ret_t listener_set_callback(
   UdsContext * ctx, const DrainTarget & t, uint8_t kind, void * entity,
   uint64_t uid, rmw_event_callback_t callback, const void * user_data)
 {
+  if (listener_is_inherited(ctx)) {
+    return set_callback_without_listener(callback);
+  }
   // rmw.h requires these setters to be thread-safe; see
   // listener_registration_mutex for the race this closes.
   std::lock_guard<std::recursive_mutex> registration(ctx->listener_registration_mutex);
@@ -470,7 +488,7 @@ rmw_ret_t listener_ensure_running(UdsContext * ctx)
 
 void listener_unwatch(UdsContext * ctx, int fd)
 {
-  if (!ctx || fd < 0) {
+  if (!ctx || fd < 0 || listener_is_inherited(ctx)) {
     return;
   }
   std::lock_guard<std::mutex> lock(ctx->listener_mutex);
@@ -484,7 +502,10 @@ void listener_unwatch(UdsContext * ctx, int fd)
 
 void listener_stop(UdsContext * ctx)
 {
-  if (!ctx) {
+  // A fork()ed child has only the listener it started itself, and a thread it does not
+  // have may hold listener_mutex.
+  const pid_t self = getpid();
+  if (!ctx || (ctx->pid != self && ctx->listener_pid != self)) {
     return;
   }
   // Clear the flag and wake the thread before joining: it blocks in

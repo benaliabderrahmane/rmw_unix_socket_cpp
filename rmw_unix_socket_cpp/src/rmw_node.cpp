@@ -136,7 +136,7 @@ rmw_ret_t rmw_destroy_node(rmw_node_t * node)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * node_data = static_cast<rmw_uds::UdsNode *>(node->data);
-  if (node_data) {
+  if (node_data && node_data->registry_index.is_ours()) {
     // Remove from registry
     if (node_data->context && node_data->registry_index >= 0) {
       auto * header = rmw_uds::registry_header(node_data->context->registry_ptr);

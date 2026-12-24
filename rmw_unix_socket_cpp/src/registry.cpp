@@ -703,7 +703,7 @@ static RegistryIndex try_add_once(RegistryHeader * header, const RegistryEntry &
       if (entry.type != ENTRY_DOORBELL) {
         ring_doorbells(header);
       }
-      return {static_cast<int32_t>(i), seq};
+      return {static_cast<int32_t>(i), seq, getpid()};
     }
   }
   return {};

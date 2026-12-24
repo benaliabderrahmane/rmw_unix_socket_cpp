@@ -211,6 +211,12 @@ if(BUILD_TESTING)
   target_include_directories(test_rmw_wait PRIVATE src)
   target_compile_definitions(test_rmw_wait PRIVATE RMW_TEST_DOMAIN_ID=104)
 
+  # RMW API: what a fork()ed child may do to its parent
+  ament_add_gtest(test_rmw_fork test/test_rmw_fork.cpp)
+  target_link_libraries(test_rmw_fork ${_rmw_test_libs} ${_test_msg_deps})
+  target_include_directories(test_rmw_fork PRIVATE src)
+  target_compile_definitions(test_rmw_fork PRIVATE RMW_TEST_DOMAIN_ID=153)
+
   # RMW API: graph introspection. registry.cpp is compiled in as well so the
   # test can seed the shared registry directly; the rmw library does not export
   # those internal symbols. Both copies act on the same shared memory; the only

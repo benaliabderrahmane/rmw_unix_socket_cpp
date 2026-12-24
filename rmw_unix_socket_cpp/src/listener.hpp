@@ -117,6 +117,13 @@ void listener_graph_changed(UdsContext * ctx);
 // the thread was never started.
 void listener_stop(UdsContext * ctx);
 
+// Whether the listener belongs to the process this one was fork()ed from. The child
+// has no such thread, shares its epoll set, and may find its mutexes locked for good.
+bool listener_is_inherited(const UdsContext * ctx);
+
+// What a callback setter then returns: there is nothing to clear, and setting fails.
+rmw_ret_t set_callback_without_listener(rmw_event_callback_t callback);
+
 }  // namespace rmw_uds
 
 #endif  // RMW_UNIX_SOCKET_CPP__LISTENER_HPP_

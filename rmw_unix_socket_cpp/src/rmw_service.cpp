@@ -161,7 +161,7 @@ rmw_ret_t rmw_destroy_service(rmw_node_t * node, rmw_service_t * service)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * srv_data = static_cast<rmw_uds::UdsService *>(service->data);
-  if (srv_data) {
+  if (srv_data && srv_data->registry_index.is_ours()) {
     // Stop the listener watching this socket first: listener_unwatch blocks
     // until an in-flight drain has returned, so the delete below cannot race it.
     rmw_uds::listener_unwatch(srv_data->context, srv_data->socket_fd);

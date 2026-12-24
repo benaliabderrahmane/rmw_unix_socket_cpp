@@ -192,7 +192,7 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * pub_data = static_cast<rmw_uds::UdsPublisher *>(publisher->data);
-  if (pub_data) {
+  if (pub_data && pub_data->registry_index.is_ours()) {
     // Releases this publisher's matched event state, and waits out a listener
     // recompute of it before the delete.
     rmw_uds::forget_graph_events(pub_data->context, pub_data, RMW_EVENT_PUBLICATION_MATCHED);

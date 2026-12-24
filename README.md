@@ -159,6 +159,10 @@ restart the whole domain, including the containers that share `/dev/shm`. A
 process that finds its domain in use by a version with another registry layout
 fails at start, with an error that names the processes to stop.
 
+A child made with `fork()` may exit, but it must not use the nodes it inherited:
+it needs a context of its own. End it with `_exit()` (`os._exit()` in Python). A
+normal exit can hang in spdlog, the logging library of ROS, whatever the RMW is.
+
 The full list and the reasoning behind each is in
 [DESIGN.md → Limitations and Unsupported Features](rmw_unix_socket_cpp/DESIGN.md#limitations-and-unsupported-features).
 

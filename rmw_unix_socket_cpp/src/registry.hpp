@@ -24,6 +24,7 @@
 
 #include <pthread.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include "rmw/types.h"
 
@@ -206,13 +207,19 @@ int registry_open(
 // Close the shared memory registry.
 void registry_close(int fd, void * ptr, size_t size);
 
-// What registry_add returns: the slot index (-1: none), and the seq that tells this
-// entry from a later one in the same slot.
+// What registry_add returns: the slot index (-1: none), the seq that tells this
+// entry from a later one in the same slot, and the process that added it.
 struct RegistryIndex
 {
   int32_t slot = -1;
   uint32_t seq = 0;
+  pid_t pid = 0;
   operator int32_t() const {return slot;}
+
+  // False for the copy of an endpoint that a fork()ed child inherits. Its slot,
+  // files, rings and epoll watch are the parent's, and threads the child does not
+  // have may hold its mutexes: the child must not tear it down.
+  bool is_ours() const {return pid == getpid();}
 };
 
 // Add an entry. Lock-free. Returns slot index or -1 if no slot is free (after
