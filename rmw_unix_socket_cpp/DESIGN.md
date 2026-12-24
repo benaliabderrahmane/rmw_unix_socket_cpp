@@ -765,7 +765,7 @@ Required system tuning for a production deployment. Without these, you will hit 
 | Knob | Default | Recommended | Why |
 |---|--:|--:|---|
 | `net.unix.max_dgram_qlen` | 512 | 4096 | Per-Unix-dgram-socket pending-datagram cap. Bursty fan-out (e.g. a new node appearing on a 150-node fleet) overflows 512 with small messages. |
-| `ulimit -n` (`nofile`) | 1024 | 65536 (hard) | Each pub/sub/service/client takes 1–2 fds. A 150-node fleet exceeds 1024 quickly. `rmw_init` raises the soft limit to the hard one, so only the hard limit matters. |
+| `ulimit -n` (`nofile`) | 1024 | 65536 (hard) | An empty node holds 9 fds in Python and 11 in C++ (seven of them for its services). Each subscription, service and client adds one, and so does a publisher once it has a ring or a latched cache. A process with a hundred nodes exceeds 1024. `rmw_init` raises the soft limit to the hard one, so only the hard limit matters. |
 
 Docker requirements:
 - `--ipc=host` — for `/dev/shm` sharing

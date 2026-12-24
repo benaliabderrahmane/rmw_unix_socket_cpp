@@ -221,8 +221,8 @@ rmw_wait_set_t * rmw_create_wait_set(rmw_context_t * context, size_t max_conditi
 
   ws_data->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
   if (ws_data->epoll_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("failed to create epoll fd: %s", std::strerror(errno));
     delete ws_data;
-    RMW_SET_ERROR_MSG("failed to create epoll fd");
     return nullptr;
   }
 
@@ -232,9 +232,10 @@ rmw_wait_set_t * rmw_create_wait_set(rmw_context_t * context, size_t max_conditi
   // listener-running flag that is still false and arm nothing at all.
   ws_data->delivery_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (ws_data->delivery_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "failed to create the wait set's delivery eventfd: %s", std::strerror(errno));
     close(ws_data->epoll_fd);
     delete ws_data;
-    RMW_SET_ERROR_MSG("failed to create the wait set's delivery eventfd");
     return nullptr;
   }
 

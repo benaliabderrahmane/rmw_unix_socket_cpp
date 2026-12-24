@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 
 #include <chrono>
+#include <cinttypes>
 
 #include "identifier.hpp"
 #include "listener.hpp"
@@ -160,8 +161,13 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
   // soft to hard, as Go's runtime does; on failure keep the old limit.
   struct rlimit fd_limit;
   if (getrlimit(RLIMIT_NOFILE, &fd_limit) == 0 && fd_limit.rlim_cur < fd_limit.rlim_max) {
+    const auto from = static_cast<uint64_t>(fd_limit.rlim_cur);
     fd_limit.rlim_cur = fd_limit.rlim_max;
-    (void)setrlimit(RLIMIT_NOFILE, &fd_limit);
+    if (setrlimit(RLIMIT_NOFILE, &fd_limit) == 0) {
+      RMW_UDS_LOG_DEBUG(
+        "raised the soft limit of open files from %" PRIu64 " to %" PRIu64,
+        from, static_cast<uint64_t>(fd_limit.rlim_max));
+    }
   }
 
   auto * ctx = new (std::nothrow) rmw_uds::UdsContext();

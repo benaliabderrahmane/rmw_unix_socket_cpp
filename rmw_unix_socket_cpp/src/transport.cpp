@@ -79,9 +79,11 @@ int create_bound_socket(const std::string & path)
 {
   int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
+    const int error = errno;
     RMW_UDS_LOG_ERROR(
       "socket(AF_UNIX, SOCK_DGRAM) failed: %s (errno=%d) — out of file descriptors?",
-      std::strerror(errno), errno);
+      std::strerror(error), error);
+    errno = error;
     return -1;
   }
 
@@ -94,10 +96,12 @@ int create_bound_socket(const std::string & path)
   std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
 
   if (bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+    const int error = errno;
     RMW_UDS_LOG_ERROR(
       "bind('%s') failed: %s (errno=%d)",
-      path.c_str(), std::strerror(errno), errno);
+      path.c_str(), std::strerror(error), error);
     close(fd);
+    errno = error;
     return -1;
   }
 

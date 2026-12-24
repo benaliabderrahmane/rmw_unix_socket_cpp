@@ -22,6 +22,7 @@
 #include "types.hpp"
 #include "validate.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 
@@ -107,8 +108,9 @@ rmw_client_t * rmw_create_client(
   cli_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "cli");
   cli_data->socket_fd = rmw_uds::create_bound_socket(cli_data->socket_path);
   if (cli_data->socket_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "failed to create client socket: %s", std::strerror(errno));
     delete cli_data;
-    RMW_SET_ERROR_MSG("failed to create client socket");
     return nullptr;
   }
 

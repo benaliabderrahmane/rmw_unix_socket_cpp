@@ -22,6 +22,7 @@
 #include "types.hpp"
 #include "validate.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 
@@ -105,8 +106,9 @@ rmw_service_t * rmw_create_service(
   srv_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "srv");
   srv_data->socket_fd = rmw_uds::create_bound_socket(srv_data->socket_path);
   if (srv_data->socket_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "failed to create service socket: %s", std::strerror(errno));
     delete srv_data;
-    RMW_SET_ERROR_MSG("failed to create service socket");
     return nullptr;
   }
 

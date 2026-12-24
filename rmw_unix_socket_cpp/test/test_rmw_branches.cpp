@@ -15,14 +15,15 @@
 // Branches of already-tested calls that no other test reaches: junk on an
 // endpoint's socket, endpoints epoll cannot watch, queued work found without a
 // new datagram, latched history deeper than the late joiner, a stale client
-// cache, C type support names, a peer socket of the wrong type, and the
-// endpoints a crashed process leaves behind.
+// cache, C type support names, a peer socket of the wrong type, no file
+// descriptor left, and the endpoints a crashed process leaves behind.
 
 #include "test_base.hpp"
 
 #include <dirent.h>
 #include <dlfcn.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -565,6 +566,40 @@ static bool leave_endpoints_behind()
 
 // rmw_init reclaims the registry slots and the latched cache of a process that
 // died without cleaning up. Forks before this process touches rmw.
+// The caller sees this text in an exception, and may never look at the log.
+TEST_F(BranchTest, WithoutADescriptorLeftTheErrorSaysSo)
+{
+  // Loads the type support libraries, which takes a descriptor too.
+  ASSERT_EQ(RMW_RET_OK, rmw_destroy_service(node, rmw_create_service(node, srv_ts, "/s", &qos)));
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_destroy_subscription(
+      node, rmw_create_subscription(node, msg_ts, "/t", &qos, &sub_opts)));
+
+  struct rlimit before;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &before));
+  const int next_fd = dup(STDERR_FILENO);
+  close(next_fd);
+  struct rlimit none_left = before;
+  none_left.rlim_cur = next_fd;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &none_left));
+
+  std::vector<std::string> errors;
+  auto expect_none = [&errors](const void * entity) {
+      EXPECT_EQ(nullptr, entity);
+      errors.push_back(rmw_get_error_string().str);
+      rmw_reset_error();
+    };
+  expect_none(rmw_create_service(node, srv_ts, "/s", &qos));
+  expect_none(rmw_create_client(node, srv_ts, "/s", &qos));
+  expect_none(rmw_create_subscription(node, msg_ts, "/t", &qos, &sub_opts));
+  expect_none(rmw_create_guard_condition(&context));
+  expect_none(rmw_create_wait_set(&context, 0));
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &before));
+  for (const std::string & error : errors) {
+    EXPECT_NE(std::string::npos, error.find(std::strerror(EMFILE))) << error;
+  }
+}
+
 TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
 {
   const pid_t pid = fork();

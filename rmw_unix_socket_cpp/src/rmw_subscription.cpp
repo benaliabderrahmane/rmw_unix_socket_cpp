@@ -25,6 +25,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -189,11 +190,12 @@ rmw_subscription_t * rmw_create_subscription(
   sub_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "sub");
   sub_data->socket_fd = rmw_uds::create_bound_socket(sub_data->socket_path);
   if (sub_data->socket_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "failed to create subscription socket: %s", std::strerror(errno));
     RMW_UDS_LOG_ERROR(
       "failed to create subscription socket for topic '%s' at '%s'",
       topic_name, sub_data->socket_path.c_str());
     delete sub_data;
-    RMW_SET_ERROR_MSG("failed to create subscription socket");
     return nullptr;
   }
 
