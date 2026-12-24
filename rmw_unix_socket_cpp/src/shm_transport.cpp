@@ -992,8 +992,8 @@ bool tl_ring_pull(
   }
   const size_t map_size = static_cast<size_t>(st.st_size);
   void * base = mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, 0);
-  close(fd);  // the mapping keeps the segment alive
   if (base == MAP_FAILED) {
+    close(fd);
     return false;
   }
 
@@ -1011,10 +1011,33 @@ bool tl_ring_pull(
     (map_size - SHM_RECORD_ALIGN) / stride;
   if (!ok) {
     munmap(base, map_size);
+    close(fd);
     return false;  // stale incarnation or malformed — skip silently
   }
   const uint32_t slots = header->slots;
   const auto * area = static_cast<const uint8_t *>(base) + SHM_RECORD_ALIGN;
+
+  // A slot's seq, or 0 in a page that was never written. The file is sparse, and
+  // reading such a page through the mapping would allocate it: 1 MiB for a /rosout
+  // cache, or a SIGBUS where /dev/shm is full.
+  off_t hole_end = 0;
+  off_t data_end = 0;
+  const auto slot_seq = [&](uint32_t i) -> uint32_t {
+      const off_t at = static_cast<off_t>(SHM_RECORD_ALIGN + i * stride);
+      if (at >= hole_end && at >= data_end) {
+        const off_t data = lseek(fd, at, SEEK_DATA);
+        if (data > at) {
+          hole_end = data;
+        } else if (data < 0 && errno == ENXIO) {
+          hole_end = st.st_size;  // no data from here on
+        } else {
+          data_end = lseek(fd, at, SEEK_HOLE);
+        }
+      }
+      return at < hole_end ? 0 :
+             reinterpret_cast<const ShmRecordHeader *>(area + i * stride)->seq.load(
+        std::memory_order_acquire);
+    };
 
   // Last seq the scan observed in EVERY slot, including the ones that yield
   // no record (never written, or given up on mid-write). A writer filling
@@ -1031,7 +1054,7 @@ bool tl_ring_pull(
     // slot's seq odd poisons that slot alone, and subscription creation
     // never spins on memory a dead writer owned.
     for (int retry = 0; retry < 16; ++retry) {
-      const uint32_t s1 = record->seq.load(std::memory_order_acquire);
+      const uint32_t s1 = slot_seq(i);
       observed[i] = s1;
       if (s1 == 0) {
         break;  // never written
@@ -1077,16 +1100,16 @@ bool tl_ring_pull(
   // writer latched during the scan — the result is not a point-in-time
   // snapshot, and a sequence gap in it may hide a sample the scan missed.
   if (overlapped_out) {
+    hole_end = data_end = 0;  // a slot in a hole may have been written since
     for (uint32_t i = 0; i < slots; ++i) {
-      const auto * rec_hdr =
-        reinterpret_cast<const ShmRecordHeader *>(area + i * stride);
-      if (rec_hdr->seq.load(std::memory_order_acquire) != observed[i]) {
+      if (slot_seq(i) != observed[i]) {
         *overlapped_out = true;
         break;
       }
     }
   }
   munmap(base, map_size);
+  close(fd);
 
   // Oldest-first in sequence order; keep only the newest max_records so the
   // subscriber's depth trim never fires (and never warns) on the backlog.

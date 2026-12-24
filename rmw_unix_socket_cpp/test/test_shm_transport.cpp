@@ -588,6 +588,34 @@ TEST_F(ShmTransportTest, TlRingDepthClampAndNewestSuffix)
   rmw_uds::tl_ring_close(ring);
 }
 
+// Reading a page of the sparse cache that was never written would allocate it: the
+// first late joiner on /rosout would commit 1 MiB per publisher, and die of SIGBUS
+// where /dev/shm is full.
+TEST_F(ShmTransportTest, TlRingPullAllocatesNothing)
+{
+  rmw_uds::TlRingWriter ring;
+  uint8_t gid[16] = {3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3};
+  ASSERT_TRUE(rmw_uds::tl_ring_create(ring, domain_id, gid, 1000));
+  std::unique_ptr<rmw_uds::DurableShmSegment> evicted;
+  const uint8_t byte = 7;
+  for (int64_t seq : {1, 2, 500}) {  // the last one far behind a hole
+    auto hdr = make_tl_header(seq);
+    hdr.payload_size = 1;
+    ring.next_index = static_cast<uint64_t>(seq);
+    ASSERT_TRUE(rmw_uds::tl_ring_latch(ring, hdr, &byte, 1, nullptr, nullptr, evicted));
+  }
+  struct stat before, after;
+  ASSERT_EQ(0, fstat(ring.fd, &before));
+  std::vector<rmw_uds::TlPulledRecord> records;
+  int64_t max_seq = 0;
+  ASSERT_TRUE(rmw_uds::tl_ring_pull(ring.shm_name, gid, 1000, records, max_seq, nullptr));
+  ASSERT_EQ(0, fstat(ring.fd, &after));
+  ASSERT_EQ(3u, records.size());
+  EXPECT_EQ(500, records[2].sequence_number);
+  EXPECT_EQ(before.st_blocks, after.st_blocks);
+  rmw_uds::tl_ring_close(ring);
+}
+
 TEST_F(ShmTransportTest, TlRingEmbedCapBoundary)
 {
   // Exactly TL_EMBED_CAP embeds; one byte over must be pre-staged durably by
