@@ -2,6 +2,16 @@
 Changelog for package rmw_unix_socket_cpp
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+
+**Fixed**
+
+* **Setting a new-message, request or response callback reports messages that
+  still sit unread in the socket.** The call counted only the in-process queue,
+  so the rest were reported a moment later by the listener thread. Messages that
+  another thread was queueing at that moment are no longer reported twice.
+
 0.7.0 (2026-12-11)
 ------------------
 

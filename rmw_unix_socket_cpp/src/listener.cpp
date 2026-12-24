@@ -304,6 +304,12 @@ rmw_ret_t listener_set_callback(
   // rmw.h requires these setters to be thread-safe; see
   // listener_registration_mutex for the race this closes.
   std::lock_guard<std::recursive_mutex> registration(ctx->listener_registration_mutex);
+  // The backlog includes what is still in the socket, so queue that first -
+  // silently, as no callback is set yet. Only setters write *t.callback, and
+  // registration excludes them.
+  if (callback && !*t.callback && drain_endpoint(t) > 0) {
+    signal_delivery_fds(ctx);  // a wait may be blocked on the emptied socket
+  }
   {
     std::lock_guard<std::recursive_mutex> lock(*t.callback_mutex);
     // Flush the backlog only when a callback is taking over from none. rclcpp
@@ -317,6 +323,10 @@ rmw_ret_t listener_set_callback(
     if (callback && taking_over) {
       size_t backlog = 0;
       {
+        // With no drain mid-loop, so each one either has all its entries
+        // counted here, and sees the flush, or starts after it.
+        std::lock_guard<std::mutex> drain_lock(*t.drain_mutex);
+        ++*t.callback_flushes;
         std::lock_guard<std::mutex> qlock(*t.queue_mutex);
         backlog = t.queue->size();
       }
@@ -335,9 +345,9 @@ rmw_ret_t listener_set_callback(
   // callback_mutex inside it, so acquiring them in the other order here would
   // deadlock against a drain already in flight.
   //
-  // The flush above covered the queue; the watch below covers the socket,
-  // which epoll reports level-triggered, so datagrams that arrived between the
-  // two are delivered rather than dropped or double-reported.
+  // The flush above covered what had arrived by then; the watch below covers
+  // the socket, which epoll reports level-triggered, so datagrams that arrived
+  // between the two are delivered rather than dropped or double-reported.
   if (!callback) {
     // Another callback on a subscription may still need the socket drained.
     if (!(kind == ARMED_SUBSCRIPTION &&

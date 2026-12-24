@@ -86,6 +86,10 @@ struct DrainTarget
   std::recursive_mutex * callback_mutex = nullptr;
   rmw_event_callback_t * callback = nullptr;
   const void ** callback_user_data = nullptr;
+  // Times a callback taking over was told of the whole queue. A drain that sees
+  // it move before notifying stays silent: its entries were in that count.
+  // Written under both *callback_mutex and *drain_mutex, read under either.
+  uint64_t * callback_flushes = nullptr;
   // Topic or service name, named in the queue-overflow warning.
   const char * log_name = nullptr;
 };

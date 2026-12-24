@@ -494,6 +494,7 @@ struct UdsSubscription
   std::recursive_mutex callback_mutex;
   rmw_event_callback_t on_new_message_cb = nullptr;
   const void * on_new_message_user_data = nullptr;
+  uint64_t callback_flushes = 0;  // see DrainTarget::callback_flushes
 
   // Large payloads: mapped publisher rings this subscription reads from
   // (internally locked; see ShmReaderCache).
@@ -561,6 +562,7 @@ struct UdsService
   std::recursive_mutex callback_mutex;
   rmw_event_callback_t on_new_request_cb = nullptr;
   const void * on_new_request_user_data = nullptr;
+  uint64_t callback_flushes = 0;  // see DrainTarget::callback_flushes
 };
 
 // Service client data
@@ -608,6 +610,7 @@ struct UdsClient
   std::recursive_mutex callback_mutex;
   rmw_event_callback_t on_new_response_cb = nullptr;
   const void * on_new_response_user_data = nullptr;
+  uint64_t callback_flushes = 0;  // see DrainTarget::callback_flushes
 };
 
 // Guard condition data
