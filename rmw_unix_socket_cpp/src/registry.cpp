@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "logging.hpp"
+#include "process.hpp"
 
 namespace rmw_uds
 {
@@ -600,9 +601,9 @@ static bool snapshot_slot(RegistryEntrySlot * slot, RegistryEntrySlot * out, uin
   return false;  // gave up after MAX_READ_RETRIES
 }
 
-// Write the entry's payload into the slot. Caller must already own the slot
-// (via successful CAS on state).
-static void write_slot_payload(RegistryEntrySlot * slot, const RegistryEntry & entry)
+// Write the entry's payload into the slot, and return the seq it is stable at.
+// Caller must already own the slot (via successful CAS on state).
+static uint32_t write_slot_payload(RegistryEntrySlot * slot, const RegistryEntry & entry)
 {
   // Begin write: seq -> odd. The release fence keeps the payload stores
   // below from becoming visible to a reader before the odd seq does.
@@ -612,7 +613,7 @@ static void write_slot_payload(RegistryEntrySlot * slot, const RegistryEntry & e
   shm_store_relaxed(&slot->pid, &entry.pid, PAYLOAD_SIZE);
 
   // End write: seq -> even.
-  slot->seq.fetch_add(1, std::memory_order_acq_rel);
+  return slot->seq.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 // Mark or unmark slot i as a doorbell in the header bitmap ring_doorbells
@@ -630,7 +631,7 @@ static void set_doorbell_bit(RegistryHeader * header, uint32_t i, bool on)
 
 // One pass: try to claim an empty slot and store the entry. Returns slot
 // index on success, -1 if no empty slot was found.
-static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry)
+static RegistryIndex try_add_once(RegistryHeader * header, const RegistryEntry & entry)
 {
   auto * slots = registry_slots(header);
   // Clamped: the header is shared 0666 memory, and slots and doorbell_bits
@@ -653,7 +654,7 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
       RMW_UDS_LOG_ERROR_THROTTLE(
         1000, "cannot commit a shared memory registry slot: %s (is /dev/shm full?)",
         strerror(err));
-      return -1;
+      return {};
     }
     uint8_t expected = ENTRY_EMPTY;
     // CAS state EMPTY -> RESERVED. Winner owns the slot, but readers still see
@@ -663,7 +664,7 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
         expected, static_cast<uint8_t>(ENTRY_RESERVED),
         std::memory_order_acq_rel, std::memory_order_relaxed))
     {
-      write_slot_payload(&slots[i], entry);
+      const uint32_t seq = write_slot_payload(&slots[i], entry);
       // Payload is committed (seq even). Publish the real type with release
       // ordering so any reader that now sees it also sees the payload.
       slots[i].state.store(static_cast<uint8_t>(entry.type), std::memory_order_release);
@@ -692,21 +693,40 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
       if (entry.type != ENTRY_DOORBELL) {
         ring_doorbells(header);
       }
-      return static_cast<int32_t>(i);
+      return {static_cast<int32_t>(i), seq};
     }
   }
-  return -1;
+  return {};
 }
 
-int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry)
+RegistryIndex registry_add(RegistryHeader * header, const RegistryEntry & entry)
 {
-  int32_t idx = try_add_once(header, entry);
+  const RegistryIndex idx = try_add_once(header, entry);
   if (idx >= 0) {
     return idx;
   }
   // No empty slots. Reclaim any whose owner PID is dead, then retry once.
   registry_cleanup_stale(header);
   return try_add_once(header, entry);
+}
+
+// Claim a slot for teardown if it still holds the entry of type `state` seen at `seq`.
+// One step for both: between a check of seq and a claim by state, another process
+// could free the slot and a live endpoint take it, which the teardown would wipe.
+// Builds up to 0.7.0 claim by state alone; this changes state too, so one of us wins.
+static bool claim_slot(RegistryEntrySlot * slot, uint32_t seq, uint8_t state)
+{
+  struct alignas(8) Head
+  {
+    uint32_t seq;
+    uint8_t state;
+    uint8_t pad[3];
+  };
+  static_assert(__atomic_always_lock_free(sizeof(Head), nullptr), "must work across processes");
+  Head seen = {seq, state, {}};
+  Head claimed = {seq, ENTRY_RESERVED, {}};
+  return __atomic_compare_exchange(
+    reinterpret_cast<Head *>(slot), &seen, &claimed, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
 // Best-effort tear-down of a slot we already claimed (state RESERVED). Zero out
@@ -746,24 +766,23 @@ static void unlink_torn_down_path(const char * path_copy)
   }
 }
 
-void registry_remove(RegistryHeader * header, int32_t index)
+void registry_remove(RegistryHeader * header, RegistryIndex index)
 {
   if (index < 0 || static_cast<uint32_t>(index) >= header->max_entries) {
     return;
   }
-  auto * slot = &registry_slots(header)[index];
+  auto * slot = &registry_slots(header)[index.slot];
 
-  uint8_t st = slot->state.load(std::memory_order_acquire);
-  if (st == ENTRY_EMPTY || st == ENTRY_RESERVED) {
-    return;  // already free, or another thread is mid-add/mid-teardown
-  }
-  // CAS state -> RESERVED. Winner owns the teardown; the slot stays unclaimable
-  // until the payload is zeroed.
-  if (!slot->state.compare_exchange_strong(
-      st, static_cast<uint8_t>(ENTRY_RESERVED),
-      std::memory_order_acq_rel, std::memory_order_relaxed))
-  {
-    return;  // someone else removed it
+  const uint8_t st = slot->state.load(std::memory_order_acquire);
+  if (st == ENTRY_EMPTY || st == ENTRY_RESERVED || !claim_slot(slot, index.seq, st)) {
+    RMW_UDS_LOG_WARN_THROTTLE(
+      1000,
+      "registry slot %d no longer holds the entry this process put there: another "
+      "process took this one for dead and removed it, so nobody could reach that "
+      "endpoint. Containers that share /dev/shm need one PID namespace "
+      "(docker run --pid=host, or pid: host in compose)",
+      index.slot);
+    return;
   }
   char path[sizeof(RegistryEntrySlot::socket_path)];
   teardown_slot(slot, path);
@@ -776,22 +795,6 @@ void registry_remove(RegistryHeader * header, int32_t index)
   if (st != ENTRY_DOORBELL) {  // doorbell slots have no wake consumers
     ring_doorbells(header);    // strictly after the bump — see ring_doorbells
   }
-}
-
-// Best-effort: stat /proc/<pid>. ENOENT means the PID is not in our
-// namespace (dead or in another container) and we treat it as reclaimable.
-static bool pid_is_alive_or_unreachable(pid_t pid)
-{
-  if (pid <= 0) {
-    return false;
-  }
-  char proc_path[32];
-  std::snprintf(proc_path, sizeof(proc_path), "/proc/%d", pid);
-  struct stat st;
-  if (stat(proc_path, &st) == 0) {
-    return true;
-  }
-  return errno != ENOENT;  // Other errors -> be conservative, treat as alive
 }
 
 // Human-readable name for a slot's type — used only in log lines.
@@ -903,6 +906,7 @@ void registry_cleanup_stale(RegistryHeader * header)
   uint32_t max = std::min(header->max_entries, REGISTRY_MAX_ENTRIES);
   if (hw < max) { max = hw; }
 
+  int32_t alive[256] = {};  // by pid % 256: a process is looked at once, or a few times
   for (uint32_t i = 0; i < max; ++i) {
     // Fast-skip empty slots without snapshotting, mirroring registry_query.
     // snapshot_slot would also bail on EMPTY, but only after loading seq; this
@@ -921,30 +925,24 @@ void registry_cleanup_stale(RegistryHeader * header)
       // whose payload is not yet written. Never reclaim it.
       continue;
     }
-    if (pid_is_alive_or_unreachable(snap.pid)) {
+    int32_t & known = alive[static_cast<uint32_t>(snap.pid) % 256];
+    if (known == snap.pid) {
       continue;
     }
-    // ABA guard: a remove + live re-add of the same type leaves the state
-    // value unchanged but advances seq. Confirm the slot has not been touched
-    // since the snapshot, otherwise we would tear down a live entry. The
-    // acquire load is ordered before the acq_rel CAS by the control dependency.
-    if (slots[i].seq.load(std::memory_order_acquire) != snap_seq) {
-      continue;  // slot was rewritten since snapshot — not the entry we vetted
+    if (process_is_alive(snap.pid)) {
+      known = snap.pid;
+      continue;
     }
-    // Try to claim the slot for removal. The CAS-expected value is the state
-    // we observed in the snapshot. RESERVED (not EMPTY) keeps adders out until
-    // teardown_slot has zeroed it; see teardown_slot.
-    uint8_t expected = snap.state.load(std::memory_order_relaxed);
-    if (!slots[i].state.compare_exchange_strong(
-        expected, static_cast<uint8_t>(ENTRY_RESERVED),
-        std::memory_order_acq_rel, std::memory_order_relaxed))
-    {
-      continue;  // raced with another remover / writer
+    // RESERVED (not EMPTY) keeps adders out until teardown_slot has zeroed it; see
+    // teardown_slot.
+    const uint8_t type = snap.state.load(std::memory_order_relaxed);
+    if (!claim_slot(&slots[i], snap_seq, type)) {
+      continue;  // not the entry we vetted any more
     }
 
     char path[sizeof(RegistryEntrySlot::socket_path)];
     teardown_slot(&slots[i], path);
-    if (expected == static_cast<uint8_t>(ENTRY_DOORBELL)) {
+    if (type == ENTRY_DOORBELL) {
       set_doorbell_bit(header, i, false);  // before a re-add can set it
     }
     slots[i].state.store(static_cast<uint8_t>(ENTRY_EMPTY), std::memory_order_release);
@@ -958,12 +956,12 @@ void registry_cleanup_stale(RegistryHeader * header)
     RMW_UDS_LOG_WARN(
       "reclaimed stale registry slot %u: %s pid=%d node=%s%s topic=%s — "
       "owning process is gone (ungraceful exit)",
-      i, entry_type_name(expected),
+      i, entry_type_name(type),
       static_cast<int>(snap.pid),
       snap.node_namespace[0] ? snap.node_namespace : "",
       snap.node_name,
       snap.topic_name[0] ? snap.topic_name : "(none)");
-    if (expected != static_cast<uint8_t>(ENTRY_DOORBELL)) {
+    if (type != ENTRY_DOORBELL) {
       reclaimed = true;  // doorbell-only reclaims ring nobody
     }
   }

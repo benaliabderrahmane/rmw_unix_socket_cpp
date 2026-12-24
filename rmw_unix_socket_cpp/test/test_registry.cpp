@@ -20,7 +20,9 @@
 #include <csignal>
 #include <cstddef>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <dirent.h>
 #include <fcntl.h>
@@ -36,6 +38,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 
+#include "../src/process.hpp"
 #include "../src/registry.hpp"
 
 #ifndef MADV_POPULATE_WRITE
@@ -137,7 +140,7 @@ TEST_F(RegistryTest, AddAndRemoveEntry)
   std::strncpy(entry.node_name, "test_node", sizeof(entry.node_name) - 1);
   std::strncpy(entry.node_namespace, "/test", sizeof(entry.node_namespace) - 1);
 
-  int32_t idx = rmw_uds::registry_add(header, entry);
+  auto idx = rmw_uds::registry_add(header, entry);
   ASSERT_GE(idx, 0);
 
   auto results = rmw_uds::registry_query(
@@ -162,7 +165,7 @@ TEST_F(RegistryTest, GenerationIncrementsOnChange)
   entry.pid = getpid();
   std::strncpy(entry.topic_name, "/gen_test", sizeof(entry.topic_name) - 1);
 
-  int32_t idx = rmw_uds::registry_add(header, entry);
+  auto idx = rmw_uds::registry_add(header, entry);
   ASSERT_GE(idx, 0);
   uint64_t gen1 = rmw_uds::registry_generation(header);
   EXPECT_GT(gen1, gen0);
@@ -180,7 +183,7 @@ TEST_F(RegistryTest, QueryReturnsNamesOfEveryLength)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
   const size_t path_cap = sizeof(rmw_uds::RegistryEntry::socket_path) - 1;
-  std::vector<int32_t> added;
+  std::vector<rmw_uds::RegistryIndex> added;
   for (size_t len = 0; len < sizeof(rmw_uds::RegistryEntry::node_name); ++len) {
     rmw_uds::RegistryEntry e;
     std::memset(&e, 0, sizeof(e));
@@ -192,7 +195,7 @@ TEST_F(RegistryTest, QueryReturnsNamesOfEveryLength)
     std::memset(e.topic_name, 't', len);
     std::memset(e.type_name, 'y', len);
     std::memset(e.socket_path, 'p', std::min(len, path_cap));
-    const int32_t idx = rmw_uds::registry_add(header, e);
+    const auto idx = rmw_uds::registry_add(header, e);
     ASSERT_GE(idx, 0) << "len " << len;
     added.push_back(idx);
   }
@@ -209,7 +212,7 @@ TEST_F(RegistryTest, QueryReturnsNamesOfEveryLength)
     EXPECT_EQ(std::string(std::min(len, path_cap), 'p'), r.socket_path) << "len " << len;
   }
 
-  for (const int32_t idx : added) {
+  for (const auto idx : added) {
     rmw_uds::registry_remove(header, idx);
   }
 }
@@ -230,8 +233,8 @@ TEST_F(RegistryTest, QueryFiltersByType)
   sub_entry.pid = getpid();
   std::strncpy(sub_entry.topic_name, "/topic_a", sizeof(sub_entry.topic_name) - 1);
 
-  int32_t idx1 = rmw_uds::registry_add(header, pub_entry);
-  int32_t idx2 = rmw_uds::registry_add(header, sub_entry);
+  auto idx1 = rmw_uds::registry_add(header, pub_entry);
+  auto idx2 = rmw_uds::registry_add(header, sub_entry);
   ASSERT_GE(idx1, 0);
   ASSERT_GE(idx2, 0);
 
@@ -276,9 +279,9 @@ TEST_F(RegistryTest, QueryTypeFilterExcludesOtherTypesSameTopic)
   srv_entry.pid = getpid();
   std::strncpy(srv_entry.topic_name, "/shared", sizeof(srv_entry.topic_name) - 1);
 
-  int32_t pub_idx = rmw_uds::registry_add(header, pub_entry);
-  int32_t sub_idx = rmw_uds::registry_add(header, sub_entry);
-  int32_t srv_idx = rmw_uds::registry_add(header, srv_entry);
+  auto pub_idx = rmw_uds::registry_add(header, pub_entry);
+  auto sub_idx = rmw_uds::registry_add(header, sub_entry);
+  auto srv_idx = rmw_uds::registry_add(header, srv_entry);
   ASSERT_GE(pub_idx, 0);
   ASSERT_GE(sub_idx, 0);
   ASSERT_GE(srv_idx, 0);
@@ -301,7 +304,7 @@ TEST_F(RegistryTest, QueryTypeFilterExcludesOtherTypesSameTopic)
 TEST_F(RegistryTest, MultipleEntriesSameType)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
-  std::vector<int32_t> indices;
+  std::vector<rmw_uds::RegistryIndex> indices;
 
   for (int i = 0; i < 50; ++i) {
     rmw_uds::RegistryEntry entry;
@@ -310,7 +313,7 @@ TEST_F(RegistryTest, MultipleEntriesSameType)
     entry.pid = getpid();
     std::snprintf(entry.node_name, sizeof(entry.node_name), "node_%d", i);
     std::strncpy(entry.node_namespace, "/", sizeof(entry.node_namespace) - 1);
-    int32_t idx = rmw_uds::registry_add(header, entry);
+    auto idx = rmw_uds::registry_add(header, entry);
     ASSERT_GE(idx, 0);
     indices.push_back(idx);
   }
@@ -318,7 +321,7 @@ TEST_F(RegistryTest, MultipleEntriesSameType)
   auto nodes = rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr);
   EXPECT_EQ(50u, nodes.size());
 
-  for (int32_t idx : indices) {
+  for (const auto idx : indices) {
     rmw_uds::registry_remove(header, idx);
   }
 }
@@ -331,14 +334,14 @@ TEST_F(RegistryTest, MultipleEntriesSameType)
 TEST_F(RegistryTest, HighWaterBoundsScanWithoutLosingTopEntry)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
-  std::vector<int32_t> idx;
+  std::vector<rmw_uds::RegistryIndex> idx;
   for (int i = 0; i < 5; ++i) {
     rmw_uds::RegistryEntry e;
     std::memset(&e, 0, sizeof(e));
     e.type = rmw_uds::ENTRY_NODE;
     e.pid = getpid();
     std::snprintf(e.node_name, sizeof(e.node_name), "hw_%d", i);
-    int32_t k = rmw_uds::registry_add(header, e);
+    auto k = rmw_uds::registry_add(header, e);
     ASSERT_GE(k, 0);
     idx.push_back(k);
   }
@@ -355,7 +358,7 @@ TEST_F(RegistryTest, HighWaterBoundsScanWithoutLosingTopEntry)
   auto all = rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr);
   EXPECT_EQ(5u, all.size());
 
-  for (int32_t k : idx) {
+  for (const auto k : idx) {
     rmw_uds::registry_remove(header, k);
   }
 }
@@ -380,8 +383,8 @@ TEST_F(RegistryTest, CleanupStaleRemovesDeadPidEntries)
   live_entry.pid = getpid();
   std::strncpy(live_entry.node_name, "alive", sizeof(live_entry.node_name) - 1);
 
-  int32_t dead_idx = rmw_uds::registry_add(header, dead_entry);
-  int32_t live_idx = rmw_uds::registry_add(header, live_entry);
+  auto dead_idx = rmw_uds::registry_add(header, dead_entry);
+  auto live_idx = rmw_uds::registry_add(header, live_entry);
   ASSERT_GE(dead_idx, 0);
   ASSERT_GE(live_idx, 0);
 
@@ -392,6 +395,82 @@ TEST_F(RegistryTest, CleanupStaleRemovesDeadPidEntries)
 
   ASSERT_EQ(1u, remaining.size());
   EXPECT_EQ("alive", remaining[0].node_name);
+}
+
+// A process that has exited is dead even before its parent collects it, and one whose
+// main thread has ended while another thread runs is not. /proc calls both zombies. It
+// also has an entry for a number that has come back as that of a thread.
+TEST_F(RegistryTest, CleanupTellsAnExitedProcessFromOneWithoutItsMainThread)
+{
+  const int own = static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0));
+  if (own < 0) {
+    GTEST_SKIP() << "no pidfd_open here (" << std::strerror(errno) << "): zombies count as alive";
+  }
+  close(own);
+  std::thread([] {
+      EXPECT_FALSE(rmw_uds::process_is_alive(static_cast<pid_t>(syscall(SYS_gettid))));
+    }).join();
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  const pid_t exited = fork();
+  ASSERT_GE(exited, 0);
+  if (exited == 0) {_exit(0);}
+  const pid_t running = fork();
+  ASSERT_GE(running, 0);
+  if (running == 0) {
+    std::thread([] {for (;;) {pause();}}).detach();
+    syscall(SYS_exit, 0);  // ends this thread only
+  }
+  for (const pid_t pid : {exited, running}) {
+    std::string stat;
+    for (int i = 0; i < 5000 && stat.find(") Z ") == std::string::npos; ++i) {
+      usleep(1000);
+      std::getline(std::ifstream("/proc/" + std::to_string(pid) + "/stat"), stat);
+    }
+    ASSERT_NE(std::string::npos, stat.find(") Z ")) << stat;
+    rmw_uds::RegistryEntry e;
+    std::memset(&e, 0, sizeof(e));
+    e.type = rmw_uds::ENTRY_NODE;
+    e.pid = pid;
+    std::snprintf(e.node_name, sizeof(e.node_name), pid == exited ? "exited" : "running");
+    ASSERT_GE(rmw_uds::registry_add(header, e), 0);
+  }
+
+  rmw_uds::registry_cleanup_stale(header);
+  const auto left = rmw_uds::registry_query(
+    header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr);
+  kill(running, SIGKILL);
+  waitpid(running, nullptr, 0);
+  waitpid(exited, nullptr, 0);
+  rmw_uds::registry_cleanup_stale(header);
+  EXPECT_TRUE(
+    rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr).empty());
+
+  ASSERT_EQ(1u, left.size());
+  EXPECT_EQ("running", left[0].node_name);
+}
+
+// A slot that was reaped and reused belongs to its new owner: the remove of the old
+// one, which comes when that endpoint is destroyed, must not touch it.
+TEST_F(RegistryTest, RemoveLeavesAReusedSlotAlone)
+{
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  rmw_uds::RegistryEntry e;
+  std::memset(&e, 0, sizeof(e));
+  e.type = rmw_uds::ENTRY_NODE;
+  e.pid = getpid();
+  std::snprintf(e.node_name, sizeof(e.node_name), "old");
+  const auto old_entry = rmw_uds::registry_add(header, e);
+  rmw_uds::registry_remove(header, old_entry);  // as a process that took it for dead does
+  std::snprintf(e.node_name, sizeof(e.node_name), "new");
+  const auto new_entry = rmw_uds::registry_add(header, e);
+  ASSERT_EQ(static_cast<int32_t>(old_entry), static_cast<int32_t>(new_entry));
+
+  rmw_uds::registry_remove(header, old_entry);
+  EXPECT_EQ(
+    1u, rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, "new", nullptr).size());
+  rmw_uds::registry_remove(header, new_entry);
+  EXPECT_TRUE(
+    rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr).empty());
 }
 
 // Fill the registry, then call registry_add again: the overflow path must
@@ -428,16 +507,14 @@ TEST_F(RegistryTest, AddReclaimsStaleSlotsOnOverflow)
   live.type = rmw_uds::ENTRY_NODE;
   live.pid = getpid();
   std::strncpy(live.node_name, "survivor", sizeof(live.node_name) - 1);
-  int32_t live_idx = rmw_uds::registry_add(header, live);
+  auto live_idx = rmw_uds::registry_add(header, live);
   EXPECT_GE(live_idx, 0);
 
   auto results = rmw_uds::registry_query(
     header, rmw_uds::ENTRY_NODE, nullptr, "survivor", nullptr);
   EXPECT_EQ(1u, results.size());
 
-  for (uint32_t i = 0; i < header->max_entries; ++i) {
-    rmw_uds::registry_remove(header, static_cast<int32_t>(i));
-  }
+  rmw_uds::registry_remove(header, live_idx);
   header->max_entries = original_max;
 }
 
@@ -481,7 +558,7 @@ TEST_F(RegistryTest, OpenReplacesShmWithWrongSize)
   e.type = rmw_uds::ENTRY_NODE;
   e.pid = getpid();
   std::strncpy(e.node_name, "post_recovery", sizeof(e.node_name) - 1);
-  int32_t idx = rmw_uds::registry_add(header, e);
+  auto idx = rmw_uds::registry_add(header, e);
   ASSERT_GE(idx, 0);
   rmw_uds::registry_remove(header, idx);
 }
@@ -706,21 +783,21 @@ TEST_F(RegistryTest, RegistryCommitsOnlyThePagesInUse)
     GTEST_SKIP() << "kernel before 5.14: the registry is zero-filled at creation, as before";
   }
   auto * header = rmw_uds::registry_header(registry_ptr);
-  std::vector<int32_t> indices;
+  std::vector<rmw_uds::RegistryIndex> indices;
   for (int i = 0; i < 10; ++i) {
     rmw_uds::RegistryEntry e;
     std::memset(&e, 0, sizeof(e));
     e.type = rmw_uds::ENTRY_NODE;
     e.pid = getpid();
     std::snprintf(e.node_name, sizeof(e.node_name), "sparse_%d", i);
-    int32_t idx = rmw_uds::registry_add(header, e);
+    auto idx = rmw_uds::registry_add(header, e);
     ASSERT_GE(idx, 0);
     indices.push_back(idx);
   }
   struct stat st;
   ASSERT_EQ(0, fstat(registry_fd, &st));
   EXPECT_LT(static_cast<int64_t>(st.st_blocks) * 512, 4 * 1024 * 1024);
-  for (int32_t idx : indices) {
+  for (const auto idx : indices) {
     rmw_uds::registry_remove(header, idx);
   }
 }
@@ -1121,7 +1198,7 @@ TEST_F(RegistryTest, AddOverflowKeepsLivePidEntries)
   extra.type = rmw_uds::ENTRY_NODE;
   extra.pid = getpid();
   std::strncpy(extra.node_name, "extra", sizeof(extra.node_name) - 1);
-  int32_t extra_idx = rmw_uds::registry_add(header, extra);
+  auto extra_idx = rmw_uds::registry_add(header, extra);
   EXPECT_GE(extra_idx, 0);
 
   auto all = rmw_uds::registry_query(
@@ -1134,9 +1211,6 @@ TEST_F(RegistryTest, AddOverflowKeepsLivePidEntries)
       << "dead-PID entry '" << r.node_name << "' survived overflow cleanup";
   }
 
-  for (uint32_t i = 0; i < header->max_entries; ++i) {
-    rmw_uds::registry_remove(header, static_cast<int32_t>(i));
-  }
   header->max_entries = original_max;
 }
 
@@ -1155,30 +1229,30 @@ TEST_F(RegistryTest, DoorbellBitTracksDoorbellSlots)
   rmw_uds::RegistryEntry e;
   std::memset(&e, 0, sizeof(e));
   e.pid = getpid();
-  std::vector<int32_t> nodes;
+  std::vector<rmw_uds::RegistryIndex> nodes;
   e.type = rmw_uds::ENTRY_NODE;
   for (int i = 0; i < 70; ++i) {  // push the doorbell into the second word
     nodes.push_back(rmw_uds::registry_add(header, e));
     ASSERT_GE(nodes.back(), 0);
   }
   e.type = rmw_uds::ENTRY_DOORBELL;
-  const int32_t bell = rmw_uds::registry_add(header, e);
+  const auto bell = rmw_uds::registry_add(header, e);
   ASSERT_EQ(70, bell);
   EXPECT_TRUE(doorbell_bit(header, bell));
-  for (int32_t n : nodes) {
+  for (const auto n : nodes) {
     EXPECT_FALSE(doorbell_bit(header, n)) << "node slot " << n;
   }
   rmw_uds::registry_remove(header, bell);
   EXPECT_FALSE(doorbell_bit(header, bell)) << "remove left the bit set";
 
   e.pid = DEAD_PID;  // a crashed process's doorbell
-  const int32_t ghost = rmw_uds::registry_add(header, e);
+  const auto ghost = rmw_uds::registry_add(header, e);
   ASSERT_GE(ghost, 0);
   EXPECT_TRUE(doorbell_bit(header, ghost));
   rmw_uds::registry_cleanup_stale(header);
   EXPECT_FALSE(doorbell_bit(header, ghost)) << "stale reclaim left the bit set";
 
-  for (int32_t n : nodes) {
+  for (const auto n : nodes) {
     rmw_uds::registry_remove(header, n);
   }
 }
@@ -1224,21 +1298,21 @@ TEST_F(RegistryTest, MutationRingsOnlyDoorbellSlots)
   std::memset(&e, 0, sizeof(e));
   e.pid = getpid();
   e.type = rmw_uds::ENTRY_NODE;
-  std::vector<int32_t> fill;
+  std::vector<rmw_uds::RegistryIndex> fill;
   for (int i = 0; i < 130; ++i) {
     fill.push_back(rmw_uds::registry_add(header, e));
   }
   e.type = rmw_uds::ENTRY_DOORBELL;
   std::strncpy(e.socket_path, bind_socket("high").c_str(), sizeof(e.socket_path) - 1);
-  const int32_t high = rmw_uds::registry_add(header, e);  // word 2
+  const auto high = rmw_uds::registry_add(header, e);  // word 2
   rmw_uds::registry_remove(header, fill[5]);
   std::strncpy(e.socket_path, bind_socket("low").c_str(), sizeof(e.socket_path) - 1);
-  const int32_t low = rmw_uds::registry_add(header, e);  // reuses slot 5, word 0
+  const auto low = rmw_uds::registry_add(header, e);  // reuses slot 5, word 0
   ASSERT_EQ(130, high);
   ASSERT_EQ(5, low);
   e.type = rmw_uds::ENTRY_SUBSCRIPTION;
   std::strncpy(e.socket_path, bind_socket("data").c_str(), sizeof(e.socket_path) - 1);
-  const int32_t data = rmw_uds::registry_add(header, e);
+  const auto data = rmw_uds::registry_add(header, e);
   ASSERT_GE(data, 0);
   header->doorbell_bits[data / 64].fetch_or(uint64_t{1} << (data % 64));
   pending(socks[0]);
@@ -1246,16 +1320,16 @@ TEST_F(RegistryTest, MutationRingsOnlyDoorbellSlots)
 
   e.type = rmw_uds::ENTRY_NODE;
   e.socket_path[0] = '\0';
-  const int32_t node = rmw_uds::registry_add(header, e);
+  const auto node = rmw_uds::registry_add(header, e);
   EXPECT_EQ(1, pending(socks[0])) << "doorbell in slot " << high << " not rung";
   EXPECT_EQ(1, pending(socks[1])) << "doorbell in slot " << low << " not rung";
   EXPECT_EQ(0, pending(socks[2])) << "a stale bit sent the wake octet to a data socket";
 
   header->doorbell_bits[data / 64].fetch_and(~(uint64_t{1} << (data % 64)));
-  for (int32_t idx : {node, data, high, low}) {
+  for (const auto idx : {node, data, high, low}) {
     rmw_uds::registry_remove(header, idx);
   }
-  for (int32_t idx : fill) {
+  for (const auto idx : fill) {
     rmw_uds::registry_remove(header, idx);
   }
   for (size_t i = 0; i < socks.size(); ++i) {
@@ -1276,23 +1350,23 @@ TEST_F(RegistryTest, MutationRingsDoorbellsAtWordBoundary)
   std::memset(&e, 0, sizeof(e));
   e.pid = getpid();
   e.type = rmw_uds::ENTRY_NODE;
-  std::vector<int32_t> fill;
+  std::vector<rmw_uds::RegistryIndex> fill;
   for (int i = 0; i < 63; ++i) {
     fill.push_back(rmw_uds::registry_add(header, e));
   }
   e.type = rmw_uds::ENTRY_DOORBELL;
   std::strncpy(e.socket_path, bind_test_socket("b63", socks, paths).c_str(),
     sizeof(e.socket_path) - 1);
-  const int32_t b63 = rmw_uds::registry_add(header, e);
+  const auto b63 = rmw_uds::registry_add(header, e);
   std::strncpy(e.socket_path, bind_test_socket("b64", socks, paths).c_str(),
     sizeof(e.socket_path) - 1);
-  const int32_t b64 = rmw_uds::registry_add(header, e);
+  const auto b64 = rmw_uds::registry_add(header, e);
   ASSERT_EQ(63, b63);
   ASSERT_EQ(64, b64);
 
   e.type = rmw_uds::ENTRY_NODE;
   e.socket_path[0] = '\0';
-  const int32_t node = rmw_uds::registry_add(header, e);  // slot 65: one ring
+  const auto node = rmw_uds::registry_add(header, e);  // slot 65: one ring
   ASSERT_EQ(65, node);
   EXPECT_EQ(1, pending(socks[0])) << "doorbell in slot 63 not rung exactly once";
   EXPECT_EQ(1, pending(socks[1])) << "doorbell in slot 64 not rung exactly once";
@@ -1300,10 +1374,10 @@ TEST_F(RegistryTest, MutationRingsDoorbellsAtWordBoundary)
   EXPECT_EQ(1, pending(socks[0]));
   EXPECT_EQ(1, pending(socks[1]));
 
-  for (int32_t idx : {b63, b64}) {
+  for (const auto idx : {b63, b64}) {
     rmw_uds::registry_remove(header, idx);
   }
-  for (int32_t idx : fill) {
+  for (const auto idx : fill) {
     rmw_uds::registry_remove(header, idx);
   }
   for (size_t i = 0; i < socks.size(); ++i) {
@@ -1327,7 +1401,7 @@ TEST_F(RegistryTest, CorruptHeaderBoundsStayInsideTheRegistry)
   e.type = rmw_uds::ENTRY_DOORBELL;
   std::strncpy(e.socket_path, bind_test_socket("corrupt", socks, paths).c_str(),
     sizeof(e.socket_path) - 1);
-  const int32_t bell = rmw_uds::registry_add(header, e);
+  const auto bell = rmw_uds::registry_add(header, e);
   ASSERT_GE(bell, 0);
 
   const uint32_t original_max = header->max_entries;
@@ -1338,7 +1412,7 @@ TEST_F(RegistryTest, CorruptHeaderBoundsStayInsideTheRegistry)
   e.type = rmw_uds::ENTRY_NODE;
   e.socket_path[0] = '\0';
   std::strncpy(e.node_name, "corrupt_bounds", sizeof(e.node_name) - 1);
-  const int32_t node = rmw_uds::registry_add(header, e);
+  const auto node = rmw_uds::registry_add(header, e);
   ASSERT_GE(node, 0);
   EXPECT_EQ(1, pending(socks[0])) << "the doorbell was not rung";
   EXPECT_EQ(1u, rmw_uds::registry_query(

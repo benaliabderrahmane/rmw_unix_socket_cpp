@@ -37,6 +37,7 @@
 #include "rmw/types.h"
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
 
+#include "registry.hpp"
 #include "shm_transport.hpp"
 
 namespace rmw_uds
@@ -310,7 +311,7 @@ struct UdsContext
   std::string doorbell_path;
   std::mutex doorbell_reg_mutex;
   std::atomic<bool> doorbell_registered{false};
-  int32_t doorbell_registry_index = -1;
+  RegistryIndex doorbell_registry_index;
 
   // Per-node graph guard conditions (see rmw_node_get_graph_guard_condition),
   // triggered from rmw_wait when the registry generation changes. Guarded by
@@ -405,7 +406,7 @@ struct UdsNode
   std::string ns;
   UdsContext * context = nullptr;
   rmw_guard_condition_t * graph_guard_condition = nullptr;
-  int32_t registry_index = -1;
+  RegistryIndex registry_index;
 };
 
 // A matched subscriber cached on the publisher. `label` is a pre-formatted
@@ -427,7 +428,7 @@ struct UdsPublisher
   const rosidl_message_type_support_t * type_support = nullptr;
   const message_type_support_callbacks_t * callbacks = nullptr;
   std::atomic<int64_t> sequence_number{1};
-  int32_t registry_index = -1;
+  RegistryIndex registry_index;
   UdsContext * context = nullptr;
   UdsNode * node = nullptr;
 
@@ -495,7 +496,7 @@ struct UdsSubscription
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   size_t queue_depth = 10;
   std::atomic<uint64_t> reception_seq{1};
-  int32_t registry_index = -1;
+  RegistryIndex registry_index;
   UdsContext * context = nullptr;
   UdsNode * node = nullptr;
   // rmw_subscription_options_t::ignore_local_publications, copied at creation
@@ -564,7 +565,7 @@ struct UdsService
   std::deque<ReceivedMessage> request_queue;
   SparePayloads spare_payloads;       // guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
-  int32_t registry_index = -1;
+  RegistryIndex registry_index;
   UdsContext * context = nullptr;
   UdsNode * node = nullptr;
 
@@ -611,7 +612,7 @@ struct UdsClient
   SparePayloads spare_payloads;       // guarded by queue_mutex
   std::vector<uint8_t> recv_payload;  // the drain's receive buffer; guarded by drain_mutex
   std::atomic<int64_t> sequence_number{1};
-  int32_t registry_index = -1;
+  RegistryIndex registry_index;
   UdsContext * context = nullptr;
   UdsNode * node = nullptr;
 

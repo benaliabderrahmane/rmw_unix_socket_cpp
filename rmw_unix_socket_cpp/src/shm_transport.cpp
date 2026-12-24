@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "logging.hpp"
+#include "process.hpp"
 #include "types.hpp"  // WireHeader (blitted into latched-cache slots)
 
 namespace rmw_uds
@@ -723,9 +724,7 @@ void shm_cleanup_orphan_segments(size_t domain_id)
   // Name formats (without the leading '/'):
   //   ros2_uds_data_<domain>_<pid>_<owner>_<segment>   (payload rings)
   //   ros2_uds_tl_<domain>_<pid>_<owner>               (latched caches)
-  // Same dead-PID test as registry_cleanup_stale / cleanup_orphan_socket_files:
-  // /proc only shows PIDs visible in our namespace, and a PID we cannot see
-  // cannot be reached by our sockets either, so unlinking is safe.
+  // Same dead-PID test as registry_cleanup_stale / cleanup_orphan_socket_files.
   char data_prefix[64];
   std::snprintf(data_prefix, sizeof(data_prefix), "ros2_uds_data_%zu_", domain_id);
   const size_t data_len = std::strlen(data_prefix);
@@ -752,10 +751,7 @@ void shm_cleanup_orphan_segments(size_t domain_id)
     if (end == ent->d_name + prefix_len || *end != '_' || pid <= 0) {
       continue;
     }
-    char proc_path[32];
-    std::snprintf(proc_path, sizeof(proc_path), "/proc/%ld", pid);
-    struct stat st;
-    if (stat(proc_path, &st) == -1 && errno == ENOENT) {
+    if (!process_is_alive(static_cast<pid_t>(pid))) {
       char shm_name[NAME_MAX + 2];
       std::snprintf(shm_name, sizeof(shm_name), "/%s", ent->d_name);
       shm_unlink(shm_name);

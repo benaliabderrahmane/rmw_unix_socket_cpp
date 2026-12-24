@@ -95,8 +95,11 @@ int main(int argc, char ** argv)
   }
   auto * header = rmw_uds::registry_header(ptr);
 
+  rmw_uds::RegistryIndex churn;  // slot 0
   for (int i = 0; i < slots; ++i) {
-    rmw_uds::registry_add(header, make_entry(rmw_uds::ENTRY_NODE, "fill" + std::to_string(i)));
+    const auto idx =
+      rmw_uds::registry_add(header, make_entry(rmw_uds::ENTRY_NODE, "fill" + std::to_string(i)));
+    if (idx == 0) {churn = idx;}
   }
   std::vector<int> bells;
   std::vector<std::string> bell_paths;
@@ -115,7 +118,7 @@ int main(int argc, char ** argv)
     bell_paths.push_back(path);
     rmw_uds::registry_add(header, make_entry(rmw_uds::ENTRY_DOORBELL, path));
   }
-  rmw_uds::registry_remove(header, 0);  // the churned slot: the add claims it at once
+  rmw_uds::registry_remove(header, churn);  // the add claims its slot at once
   for (int s : bells) {  // that remove rang them: start from empty queues
     uint8_t b;
     while (recv(s, &b, 1, MSG_DONTWAIT) == 1) {}
@@ -133,12 +136,13 @@ int main(int argc, char ** argv)
         }
         const auto t0 = std::chrono::steady_clock::now();
         if (pass == 0) {
-          if (rmw_uds::registry_add(header, make_entry(rmw_uds::ENTRY_NODE, "churn")) != 0) {
+          churn = rmw_uds::registry_add(header, make_entry(rmw_uds::ENTRY_NODE, "churn"));
+          if (churn != 0) {
             std::fprintf(stderr, "churn entry did not land in slot 0\n");
             return 1;
           }
         } else {
-          rmw_uds::registry_remove(header, 0);
+          rmw_uds::registry_remove(header, churn);
         }
         const auto t1 = std::chrono::steady_clock::now();
         ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());

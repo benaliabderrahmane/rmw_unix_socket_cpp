@@ -62,7 +62,7 @@ nodes that need to communicate must select the same RMW — there is no DDS brid
 | **Wait** | `epoll` over socket fds + `eventfd` guard conditions. I/O happens inside `rmw_wait`, so a waiting executor gets **no background threads**. |
 | **Callbacks** | An endpoint that registers a listener callback is drained by one per-context listener thread, started on that first registration — what `EventsExecutor` needs, since it never calls `rmw_wait`. |
 | **Serialization** | CDR via `fastcdr` + `rosidl_typesupport_fastrtps` (the same path as the DDS RMWs). |
-| **Stale cleanup** | Dead processes are detected via `/proc/<pid>`; their registry entries and socket files are reclaimed on init and on every discovery query. |
+| **Stale cleanup** | Dead processes are detected by their pid; their registry entries and socket files are reclaimed on init and on every discovery query. |
 | **Tracing** | Emits the standard `tracetools` rmw tracepoints (`rmw_publish`, `rmw_take`, `rmw_publisher_init`, `rmw_subscription_init`), so `ros2 trace`, Trace Compass and CARET follow a message across processes on this RMW exactly as they do on the DDS RMWs. |
 
 Every choice — including the ones that were tried and abandoned — is written up
@@ -80,7 +80,7 @@ Required per container:
 |---|---|
 | `RMW_IMPLEMENTATION=rmw_unix_socket_cpp` | Selects this middleware. |
 | `--ipc=host` | All containers share `/dev/shm` → the same discovery registry. |
-| `--pid=host` | Stale-PID cleanup uses `/proc/<pid>`; without a shared PID namespace one container reclaims another's live entries and corrupts the registry. |
+| `--pid=host` | Cleanup looks up the pid that owns each entry; without a shared PID namespace one container takes another's live endpoints for dead and removes them. |
 | `-v /tmp/ros2_uds:/tmp/ros2_uds` | All containers share the socket files data actually flows over. |
 | same `ROS_DOMAIN_ID` | The registry file and socket directory are per-domain. |
 

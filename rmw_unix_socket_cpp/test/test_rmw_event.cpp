@@ -1674,12 +1674,12 @@ protected:
     filler.pid = getpid();
     std::strncpy(filler.node_name, "filler", sizeof(filler.node_name) - 1);
     for (int i = 0; i < 2; ++i) {
-      const int32_t idx = rmw_uds::registry_add(header(), filler);
+      const auto idx = rmw_uds::registry_add(header(), filler);
       ASSERT_GE(idx, 0);
       fillers.push_back(idx);
     }
     header()->max_entries = header()->high_water_slot.load();
-    for (int32_t idx; (idx = rmw_uds::registry_add(header(), filler)) >= 0; ) {
+    for (rmw_uds::RegistryIndex idx; (idx = rmw_uds::registry_add(header(), filler)) >= 0; ) {
       fillers.push_back(idx);
     }
   }
@@ -1708,7 +1708,7 @@ protected:
     return false;
   }
 
-  std::vector<int32_t> fillers;
+  std::vector<rmw_uds::RegistryIndex> fillers;
 };
 
 // A matched callback registered while the registry is full gets no doorbell.

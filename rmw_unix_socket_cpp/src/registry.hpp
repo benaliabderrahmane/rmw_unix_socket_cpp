@@ -115,7 +115,8 @@ static_assert(offsetof(RegistryEntry, qos_depth) == 1160, "RegistryEntry layout 
 // torn copy. Relaxed is enough; the fences and seq give the ordering.
 //
 // Protocol (remove):
-//   1. CAS state <current> -> RESERVED   (claims removal; loses race => abort)
+//   1. CAS (seq, state) -> (seq, RESERVED), one 64-bit step (claims removal;
+//      loses race => abort)
 //   2. seq.fetch_add(1)                  -> begin payload teardown
 //   3. copy out socket_path; zero the payload with relaxed atomic stores
 //   4. seq.fetch_add(1)                  -> end teardown
@@ -128,6 +129,10 @@ static_assert(offsetof(RegistryEntry, qos_depth) == 1160, "RegistryEntry layout 
 // add, whose fresh payload the teardown then zeroes and whose live socket it
 // unlinks — leaving a slot with a valid type but an empty node_name that
 // cleanup_stale can never reclaim (it skips pid == 0).
+//
+// Step 1 must compare seq as well as state: every add and remove advances seq, so
+// the pair names one entry. State alone also matches a live endpoint that took the
+// slot over since the remover looked at it.
 //
 // All atomics are lock-free + address-free (std::atomic<u8/u32>::is_always_lock_free
 // is true on every Linux target we support), so they work across process
@@ -200,18 +205,28 @@ int registry_open(
 // Close the shared memory registry.
 void registry_close(int fd, void * ptr, size_t size);
 
+// What registry_add returns: the slot index (-1: none), and the seq that tells this
+// entry from a later one in the same slot.
+struct RegistryIndex
+{
+  int32_t slot = -1;
+  uint32_t seq = 0;
+  operator int32_t() const {return slot;}
+};
+
 // Add an entry. Lock-free. Returns slot index or -1 if no slot is free (after
 // attempting to reclaim stale slots) or its pages cannot be committed: a full
 // /dev/shm, or MADV_POPULATE_WRITE refused in a mapping the open did not commit
 // whole.
-int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry);
+RegistryIndex registry_add(RegistryHeader * header, const RegistryEntry & entry);
 
-// Remove an entry by index. Lock-free. No-op if index is out of range or
-// the slot is already empty.
-void registry_remove(RegistryHeader * header, int32_t index);
+// Remove the entry that registry_add returned `index` for. Lock-free. No-op if index
+// is out of range. If the slot holds another entry by now, or none, another process
+// took this one for dead: nothing is touched, and a warning says so.
+void registry_remove(RegistryHeader * header, RegistryIndex index);
 
-// Sweep the registry, removing slots whose owning PID is no longer alive
-// (per /proc/<pid>). Lock-free; safe to call concurrently with add/remove.
+// Sweep the registry, removing slots whose owning process has exited (see
+// process_is_alive). Lock-free; safe to call concurrently with add/remove.
 void registry_cleanup_stale(RegistryHeader * header);
 
 // Current generation counter. Bumped on every successful add/remove.

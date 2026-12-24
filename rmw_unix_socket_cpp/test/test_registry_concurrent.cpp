@@ -92,7 +92,7 @@ TEST_F(RegistryConcurrentTest, ConcurrentAddRemoveLeavesRegistryEmpty)
         e.pid = getpid();
         std::snprintf(e.node_name, sizeof(e.node_name), "t%d_i%d", tid, iter);
         std::strncpy(e.node_namespace, "/concurrent", sizeof(e.node_namespace) - 1);
-        int32_t idx = rmw_uds::registry_add(header, e);
+        auto idx = rmw_uds::registry_add(header, e);
         ASSERT_GE(idx, 0) << "add failed at tid=" << tid << " iter=" << iter;
         rmw_uds::registry_remove(header, idx);
       }
@@ -150,7 +150,7 @@ TEST_F(RegistryConcurrentTest, ReadersNeverSeeTornEntries)
           std::snprintf(e.node_name, sizeof(e.node_name), "beta_%d", counter);
           std::snprintf(e.topic_name, sizeof(e.topic_name), "/torn_test/B");
         }
-        int32_t idx = rmw_uds::registry_add(header, e);
+        auto idx = rmw_uds::registry_add(header, e);
         if (idx >= 0) {
           // Yield so the entry is visible for at least one scheduling slice;
           // otherwise on a heavily contended 2-core CI runner readers can
@@ -233,7 +233,7 @@ TEST_F(RegistryConcurrentTest, ConcurrentWritersNeverCorruptEachOthersSlots)
           std::snprintf(e.node_name, sizeof(e.node_name), "beta_%d_%d", tid, counter);
           std::snprintf(e.topic_name, sizeof(e.topic_name), "/multi_writer/B");
         }
-        int32_t idx = rmw_uds::registry_add(header, e);
+        auto idx = rmw_uds::registry_add(header, e);
         if (idx >= 0) {
           rmw_uds::registry_remove(header, idx);
         }
@@ -299,7 +299,7 @@ TEST_F(RegistryConcurrentTest, OwnedSlotIsNotWrittenByOtherThreads)
         e.pid = getpid();
         std::snprintf(e.node_name, sizeof(e.node_name), "owner_%d_%d", tid, n);
         std::strncpy(e.node_namespace, "/owned", sizeof(e.node_namespace) - 1);
-        int32_t idx = rmw_uds::registry_add(header, e);
+        auto idx = rmw_uds::registry_add(header, e);
         if (idx < 0) {
           continue;
         }
@@ -332,7 +332,7 @@ TEST_F(RegistryConcurrentTest, ConcurrentAllocateDistinctSlots)
   const int num_threads = 32;
   const int adds_per_thread = 50;
 
-  std::vector<std::vector<int32_t>> per_thread_indices(num_threads);
+  std::vector<std::vector<rmw_uds::RegistryIndex>> per_thread_indices(num_threads);
 
   auto worker = [&](int tid) {
       for (int i = 0; i < adds_per_thread; ++i) {
@@ -341,7 +341,7 @@ TEST_F(RegistryConcurrentTest, ConcurrentAllocateDistinctSlots)
         e.type = rmw_uds::ENTRY_PUBLISHER;
         e.pid = getpid();
         std::snprintf(e.topic_name, sizeof(e.topic_name), "/alloc_%d_%d", tid, i);
-        int32_t idx = rmw_uds::registry_add(header, e);
+        auto idx = rmw_uds::registry_add(header, e);
         ASSERT_GE(idx, 0);
         per_thread_indices[tid].push_back(idx);
       }
@@ -356,7 +356,7 @@ TEST_F(RegistryConcurrentTest, ConcurrentAllocateDistinctSlots)
   // Verify all returned indices are unique across all threads.
   std::set<int32_t> seen;
   for (const auto & v : per_thread_indices) {
-    for (int32_t idx : v) {
+    for (const auto idx : v) {
       EXPECT_TRUE(seen.insert(idx).second)
         << "slot index " << idx << " was handed out twice";
     }
@@ -370,7 +370,7 @@ TEST_F(RegistryConcurrentTest, ConcurrentAllocateDistinctSlots)
 
   // Clean up.
   for (const auto & v : per_thread_indices) {
-    for (int32_t idx : v) {
+    for (const auto idx : v) {
       rmw_uds::registry_remove(header, idx);
     }
   }
@@ -389,7 +389,7 @@ TEST_F(RegistryConcurrentTest, ConcurrentRemoveOfSameSlotIsIdempotent)
     e.type = rmw_uds::ENTRY_NODE;
     e.pid = getpid();
     std::snprintf(e.node_name, sizeof(e.node_name), "race_%d", trial);
-    int32_t idx = rmw_uds::registry_add(header, e);
+    auto idx = rmw_uds::registry_add(header, e);
     ASSERT_GE(idx, 0);
 
     uint64_t gen_before = rmw_uds::registry_generation(header);
@@ -435,7 +435,7 @@ TEST_F(RegistryConcurrentTest, GenerationCounterMonotonicUnderChaos)
         e.type = rmw_uds::ENTRY_SUBSCRIPTION;
         e.pid = getpid();
         std::snprintf(e.topic_name, sizeof(e.topic_name), "/chaos_%d_%d", tid, n++);
-        int32_t idx = rmw_uds::registry_add(header, e);
+        auto idx = rmw_uds::registry_add(header, e);
         if (idx >= 0) {
           rmw_uds::registry_remove(header, idx);
         }
@@ -470,6 +470,8 @@ TEST_F(RegistryConcurrentTest, GenerationCounterMonotonicUnderChaos)
 // slot (state -> EMPTY) before zeroing it, so a concurrent add could take the
 // slot and have its payload wiped: the live entry vanished and a nameless
 // "ghost" stayed behind (seen as an empty service name in a 10-robot fleet).
+// Several sweeps run at once, as they do after a crash: between the moment one
+// has checked a slot and the moment it claims it, another can free that slot.
 TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
@@ -484,7 +486,7 @@ TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
 
   // Mimics a launch spawner that exits uncleanly: its entry keeps landing in
   // the lowest free slot and a sweep keeps reaping it.
-  std::thread reaper([&]() {
+  auto reap = [&]() {
       while (!stop.load()) {
         rmw_uds::RegistryEntry e;
         std::memset(&e, 0, sizeof(e));
@@ -495,7 +497,9 @@ TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
         rmw_uds::registry_add(header, e);
         rmw_uds::registry_cleanup_stale(header);
       }
-    });
+    };
+  std::vector<std::thread> reapers;
+  for (int t = 0; t < 40; ++t) {reapers.emplace_back(reap);}
 
   std::thread detector([&]() {
       while (!stop.load()) {
@@ -508,7 +512,7 @@ TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
     });
 
   std::vector<std::thread> writers;
-  for (int t = 0; t < 4; ++t) {
+  for (int t = 0; t < 40; ++t) {
     writers.emplace_back([&, t]() {
         for (int k = 0; k < 5000; ++k) {
           rmw_uds::RegistryEntry e;
@@ -517,7 +521,7 @@ TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
           e.pid = getpid();
           std::snprintf(e.topic_name, sizeof(e.topic_name), "/live_%d_%d", t, k);
           std::snprintf(e.type_name, sizeof(e.type_name), "T");
-          int32_t idx = rmw_uds::registry_add(header, e);
+          auto idx = rmw_uds::registry_add(header, e);
           ASSERT_GE(idx, 0);
           // Give an in-flight reap of this slot time to finish its teardown.
           std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -532,7 +536,7 @@ TEST_F(RegistryConcurrentTest, StaleReapNeverClobbersConcurrentAdd)
   }
   for (auto & w : writers) {w.join();}
   stop.store(true);
-  reaper.join();
+  for (auto & r : reapers) {r.join();}
   detector.join();
 
   EXPECT_EQ(0, lost.load()) << "live entries wiped by a concurrent stale reap";

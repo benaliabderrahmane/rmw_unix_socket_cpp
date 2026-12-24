@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "logging.hpp"
+#include "process.hpp"
 #include "serialization.hpp"
 
 namespace rmw_uds
@@ -528,11 +529,9 @@ void close_socket(int fd, const std::string & path)
 void cleanup_orphan_socket_files(size_t domain_id)
 {
   // File name format (see make_socket_path): <prefix>_<pid>_<unique>.sock
-  // Parse the PID out of the filename and check /proc/<pid>. If the PID is
-  // not alive in our namespace, the file is an orphan from a dead process
-  // and we unlink it. Docker-safe for the same reason as registry_cleanup_stale:
-  // /proc only shows PIDs visible in our PID namespace; invisible PIDs can't
-  // reach this socket anyway, so unlinking is safe.
+  // Parse the PID out of the filename. If that process is not alive in our PID
+  // namespace, the file is an orphan and we unlink it, as registry_cleanup_stale
+  // does with its slots.
   char dir_path[128];
   std::snprintf(dir_path, sizeof(dir_path), "/tmp/ros2_uds/%zu", domain_id);
 
@@ -558,10 +557,7 @@ void cleanup_orphan_socket_files(size_t domain_id)
       continue;
     }
 
-    char proc_path[32];
-    std::snprintf(proc_path, sizeof(proc_path), "/proc/%ld", pid);
-    struct stat st;
-    if (stat(proc_path, &st) == -1 && errno == ENOENT) {
+    if (!process_is_alive(static_cast<pid_t>(pid))) {
       char full_path[sizeof(dir_path) + sizeof(ent->d_name) + 2];
       std::snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, ent->d_name);
       unlink(full_path);

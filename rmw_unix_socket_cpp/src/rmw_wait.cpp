@@ -105,7 +105,7 @@ bool ensure_doorbell_registered(UdsContext * ctx)
     dentry.type = ENTRY_DOORBELL;
     dentry.pid = getpid();
     std::strncpy(dentry.socket_path, ctx->doorbell_path.c_str(), sizeof(dentry.socket_path) - 1);
-    const int32_t idx = registry_add(reg_header, dentry);
+    const RegistryIndex idx = registry_add(reg_header, dentry);
     if (idx < 0) {
       // No slot, or no tmpfs page for one. The flag stays unlatched, so the
       // next call retries.
