@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -290,6 +291,47 @@ TEST_F(ShmTransportTest, ReservedUncommittedSlotFailsStaleDescriptor)
   EXPECT_FALSE(rmw_uds::shm_fetch_payload(cache, domain_id, first_wire))
     << "a descriptor into a reserved-but-uncommitted slot must drop cleanly";
   rmw_uds::shm_stage_abort(ring);
+}
+
+// A record longer than the one it replaces also covers the records after it,
+// and memcpy need not write front to back: their payload can already hold new
+// bytes while their header still looks valid. So every record a reservation
+// overlaps must be invalid before its first byte is written.
+TEST_F(ShmTransportTest, AReservationInvalidatesEveryRecordItOverlaps)
+{
+  constexpr size_t kMin = 64 * 1024;
+  constexpr size_t kMax = 1024 * 1024;
+  struct Staged {uint64_t begin; uint64_t end; std::vector<uint8_t> wire;};
+  std::vector<Staged> valid;
+  stage(pattern(kMax, 0));  // sizes the ring once for all
+  std::minstd_rand rng(1);
+  int overlapped = 0;
+  for (int i = 0; i < 400; ++i) {
+    const size_t size = kMin + rng() % (kMax - kMin);
+    ASSERT_NE(nullptr, rmw_uds::shm_stage_reserve(ring, domain_id, size));
+    const uint64_t begin = ring.next_offset;
+    const uint64_t end = begin + sizeof(rmw_uds::ShmRecordHeader) + size;
+    for (auto it = valid.begin(); it != valid.end(); ) {
+      if (it->begin >= end || begin >= it->end) {
+        ++it;
+        continue;
+      }
+      ASSERT_FALSE(rmw_uds::shm_fetch_payload(cache, domain_id, it->wire))
+        << "record " << i << " overlaps one that still looks valid";
+      it = valid.erase(it);
+      ++overlapped;
+    }
+    // Not more than that: the ring holds four records of the largest size.
+    for (size_t back = 1; back <= 2 && back <= valid.size(); ++back) {
+      auto wire = valid[valid.size() - back].wire;
+      ASSERT_TRUE(rmw_uds::shm_fetch_payload(cache, domain_id, wire)) << "record " << i;
+    }
+    rmw_uds::ShmPayloadDescriptor desc{};
+    ASSERT_TRUE(rmw_uds::shm_stage_commit(ring, size, desc));
+    const auto * bytes = reinterpret_cast<const uint8_t *>(&desc);
+    valid.push_back({begin, end, std::vector<uint8_t>(bytes, bytes + sizeof(desc))});
+  }
+  EXPECT_GT(overlapped, 300);
 }
 
 TEST_F(ShmTransportTest, CommitOverReservationIsRejected)

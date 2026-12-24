@@ -135,6 +135,7 @@ static bool create_segment(
   ring.ring_bytes = record_area_bytes;
   ring.segment_id = new_segment_id;
   ring.next_offset = 0;
+  ring.live.clear();
   ring.shm_name = std::move(name);
   return true;
 }
@@ -152,6 +153,21 @@ bool shm_stage_payload(
   }
   std::memcpy(dst, payload, payload_size);
   return shm_stage_commit(ring, payload_size, desc_out);
+}
+
+static ShmRecordHeader * record_at(const ShmRingWriter & ring, uint64_t offset)
+{
+  return reinterpret_cast<ShmRecordHeader *>(ring.base + sizeof(ShmRingHeader) + offset);
+}
+
+// Invalidate the oldest records, up to the ring offset `end`.
+static void retire_records(ShmRingWriter & ring, uint64_t end)
+{
+  while (!ring.live.empty() && ring.live.front() >= ring.next_offset && ring.live.front() < end) {
+    // Odd, so no descriptor carries it.
+    record_at(ring, ring.live.front())->seq.store(1, std::memory_order_relaxed);
+    ring.live.pop_front();
+  }
 }
 
 uint8_t * shm_stage_reserve(
@@ -188,22 +204,26 @@ uint8_t * shm_stage_reserve(
   }
 
   // Records never straddle the end of the ring: wrap the cursor instead so a
-  // record is always one contiguous span readers can bounds-check.
+  // record is always one contiguous span readers can bounds-check. The records
+  // in the skipped tail go too: they are the oldest, and `live` stays in order.
   if (ring.next_offset + record_bytes > ring.ring_bytes) {
+    retire_records(ring, ring.ring_bytes);
     ring.next_offset = 0;
   }
-
-  auto * record = reinterpret_cast<ShmRecordHeader *>(
-    ring.base + sizeof(ShmRingHeader) + ring.next_offset);
+  // Every record this one covers, not only the first: memcpy need not write
+  // front to back, so new bytes can land in a payload before its header.
+  retire_records(ring, ring.next_offset + record_bytes);
 
   // Seqlock write, same protocol as the registry slots: odd while the bytes
-  // are in flux, even (and equal to the descriptor) once committed. exchange
-  // is an acq_rel RMW so the payload write cannot be reordered ahead of it;
-  // the slot may hold a stale record's seq or raw payload bytes, hence an
-  // absolute exchange rather than the registry's fetch_add.
-  record->seq.exchange(ring.next_index * 2 - 1, std::memory_order_acq_rel);
+  // are in flux, even (and equal to the descriptor) once committed. The slot
+  // may hold a stale record's seq or raw payload bytes, hence an absolute
+  // exchange rather than the registry's fetch_add. The release fence orders it
+  // and the marks above before the payload write (as in write_slot_payload).
+  record_at(ring, ring.next_offset)->seq.exchange(
+    ring.next_index * 2 - 1, std::memory_order_acq_rel);
+  std::atomic_thread_fence(std::memory_order_release);
   ring.reserved_cap = max_payload_size;
-  return reinterpret_cast<uint8_t *>(record + 1);
+  return reinterpret_cast<uint8_t *>(record_at(ring, ring.next_offset) + 1);
 }
 
 bool shm_stage_commit(
@@ -218,8 +238,7 @@ bool shm_stage_commit(
   }
   ring.reserved_cap = 0;
 
-  auto * record = reinterpret_cast<ShmRecordHeader *>(
-    ring.base + sizeof(ShmRingHeader) + ring.next_offset);
+  auto * record = record_at(ring, ring.next_offset);
   const uint32_t seq_stable = ring.next_index * 2;
 
   record->payload_len = static_cast<uint32_t>(payload_size);
@@ -232,6 +251,7 @@ bool shm_stage_commit(
   desc_out.owner_pid = ring.owner_pid;
   desc_out.owner_id = ring.owner_id;
 
+  ring.live.push_back(ring.next_offset);
   // Advance by the actual size, not the reservation, so an overestimating
   // size walk wastes no ring capacity.
   ring.next_offset += align_up(sizeof(ShmRecordHeader) + payload_size, SHM_RECORD_ALIGN);
@@ -917,10 +937,12 @@ bool tl_ring_latch(
 
   auto * record = reinterpret_cast<ShmRecordHeader *>(slot_base);
   // Per-record seqlock, absolute-index protocol shared with the payload ring:
-  // odd while the bytes are in flux, even once committed. exchange is an
-  // acq_rel RMW so the payload write cannot be reordered ahead of it.
+  // odd while the bytes are in flux, even once committed. The release fence
+  // keeps the payload write from becoming visible ahead of the odd seq: an
+  // acq_rel exchange alone does not on ARMv8.0 (see write_slot_payload).
   record->seq.exchange(
     static_cast<uint32_t>(index * 2 - 1), std::memory_order_acq_rel);
+  std::atomic_thread_fence(std::memory_order_release);
   record->payload_len = static_cast<uint32_t>(slot_payload_size);
   std::memcpy(slot_base + sizeof(ShmRecordHeader), &slot_hdr, sizeof(WireHeader));
   std::memcpy(

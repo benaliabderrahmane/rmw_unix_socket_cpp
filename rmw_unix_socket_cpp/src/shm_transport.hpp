@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -43,7 +44,8 @@ struct WireHeader;
 // SHM_PAYLOAD_FLAG bit). Receivers map the ring on first use and copy the
 // payload out under a per-record seqlock — the same odd/even protocol the
 // discovery registry uses — so a sender that laps the ring is detected as a
-// clean drop, never delivered corrupt. This removes the two kernel copies
+// clean drop, never delivered corrupt: it invalidates every record it is about
+// to overwrite before it writes. This removes the two kernel copies
 // (and the net.core.wmem_max datagram cap) from the large-message path; the
 // datagram itself stays tiny.
 
@@ -128,6 +130,7 @@ struct ShmRingWriter
   uint32_t owner_id = 0;      // assigned from a process-global counter
   std::string shm_name;
   size_t reserved_cap = 0;    // capacity of the reserved-but-uncommitted record
+  std::deque<uint64_t> live;  // offsets of the records still valid, oldest first
 };
 
 // Subscriber-side cache of mapped publisher rings, keyed by the segment's
