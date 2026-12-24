@@ -894,12 +894,6 @@ bool tl_ring_latch(
   if (!ring.base) {
     return false;  // ring-less publisher (creation failed) — no replay
   }
-  if (!staged_desc && payload_size > TL_EMBED_CAP) {
-    // Over-cap payload whose caller-side staging failed: it cannot fit the
-    // fixed slot, and writing it anyway would run past the slot (and the
-    // mapping). The sample is simply not latched; live sends are unaffected.
-    return false;
-  }
 
   // Over-cap payloads arrive pre-staged by the caller (outside cache_mutex —
   // staging is ms-scale syscalls); the slot then carries the 32-byte
@@ -918,21 +912,36 @@ bool tl_ring_latch(
     slot_payload_size = sizeof(*staged_desc);
   }
 
-  const uint64_t index = ring.next_index;
+  const uint64_t index = ring.next_index++;
   const uint32_t slot = static_cast<uint32_t>((index - 1) % ring.slots);
   uint8_t * slot_base = tl_slot_at(ring, slot);
+  // The segment of the record this one replaces is kept for a while, and the one
+  // kept longest goes back to the caller, so its munmap + shm_unlink run after
+  // cache_mutex is released.
+  if (ring.durable_segs[slot]) {
+    evicted_out = std::move(ring.durable_segs[slot]);
+    std::swap(evicted_out, ring.replaced[ring.next_replaced++ % ring.replaced.size()]);
+  }
 
   // Commit this slot's pages before writing: on a full tmpfs the deferred
-  // allocation would otherwise SIGBUS inside the memcpy below.
+  // allocation would otherwise SIGBUS inside the memcpy below. An over-cap
+  // payload whose caller-side staging failed does not fit the slot at all.
   const off_t slot_off = static_cast<off_t>(slot_base - ring.base);
   const size_t record_bytes =
     sizeof(ShmRecordHeader) + sizeof(WireHeader) + slot_payload_size;
-  const int alloc_err = posix_fallocate(ring.fd, slot_off,
-    static_cast<off_t>(record_bytes));
+  const int alloc_err = slot_payload_size > TL_EMBED_CAP ? ENOSPC :
+    posix_fallocate(ring.fd, slot_off, static_cast<off_t>(record_bytes));
   if (alloc_err != 0) {
     RMW_UDS_LOG_WARN_THROTTLE(
-      5000, "posix_fallocate(latched slot) failed: %s — sample not latched",
-      std::strerror(alloc_err));
+      5000, "latched sample (%zu bytes) could not be stored in shared memory (%s) — "
+      "a late joiner does not get it",
+      payload_size, std::strerror(alloc_err));
+    // Empty the slot (seq 0, never written): the older sample in it would reach a
+    // late joiner as if it were current. Not a plain store, which would SIGBUS if
+    // the slot has no page yet; a pwrite that fails left nothing there to empty.
+    const uint32_t never_written = 0;
+    [[maybe_unused]] const ssize_t n =
+      pwrite(ring.fd, &never_written, sizeof(never_written), slot_off);
     return false;
   }
 
@@ -952,13 +961,7 @@ bool tl_ring_latch(
   record->seq.store(
     static_cast<uint32_t>(index * 2), std::memory_order_release);
 
-  // Evict the overwritten slot's durable segment only AFTER the new record is
-  // committed: until then a puller could still legitimately read the old one.
-  // The evicted handle goes back to the caller so its munmap + shm_unlink
-  // run after cache_mutex is released.
-  evicted_out = std::move(ring.durable_segs[slot]);
   ring.durable_segs[slot] = std::move(staged_seg);
-  ring.next_index = index + 1;
   return true;
 }
 
@@ -1140,6 +1143,7 @@ void tl_ring_close(TlRingWriter & ring)
     ring.shm_name.clear();
   }
   ring.durable_segs.clear();  // dtors unlink the staged large payloads
+  ring.replaced = {};
   ring.slots = 0;
   ring.map_size = 0;
 }

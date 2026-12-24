@@ -28,6 +28,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -1430,6 +1431,79 @@ TEST_F(QosTest, TransientLocalConcurrentPublishChurnStress)
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
 }
 
+// A subscription that joins while its publisher is latching gets what a late joiner
+// is owed, the last `depth` samples, and then every later one: no hole where the
+// publisher overtook the copy. Both threads share one CPU, so that happens each time
+// the joining one loses it in the middle of the copy. Small samples sit in the cache's
+// slots, the others in segments of their own.
+TEST_F(QosTest, TransientLocalJoinDuringABurstLeavesNoHole)
+{
+  auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  constexpr int32_t depth = 8;
+  constexpr int32_t burst = 10;  // what a stopped reader's socket holds at the least
+  const auto pub_qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, depth);
+  const auto sub_qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 100);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+
+  struct Affinity
+  {
+    cpu_set_t set;
+    ~Affinity() {sched_setaffinity(0, sizeof(set), &set);}
+  } original;
+  ASSERT_EQ(0, sched_getaffinity(0, sizeof(original.set), &original.set));
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(sched_getcpu(), &one);
+  ASSERT_EQ(0, sched_setaffinity(0, sizeof(one), &one));
+
+  for (const size_t bytes : {size_t{4}, size_t{4096}}) {
+    auto * pub = rmw_create_publisher(node, seq_ts, "/burst", &pub_qos, &pub_opts);
+    ASSERT_NE(nullptr, pub);
+    int32_t value = 0;
+    auto publish = [&](int32_t count) {
+        test_msgs::msg::UnboundedSequences m;
+        m.uint8_values.resize(bytes);
+        for (int32_t i = 0; i < count; ++i) {
+          m.int32_values = {++value};
+          EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &m, nullptr));
+        }
+      };
+    publish(depth);
+    int holes = 0;
+    int shorter = 0;
+    for (int round = 0; round < 400; ++round) {
+      std::atomic<bool> go{false};
+      std::thread publisher([&] {
+          while (!go.load()) {sched_yield();}
+          publish(burst);
+        });
+      go.store(true);
+      auto * sub = rmw_create_subscription(node, seq_ts, "/burst", &sub_qos, &sub_opts);
+      publisher.join();
+      ASSERT_NE(nullptr, sub);
+      std::vector<int32_t> got;
+      for (;;) {
+        test_msgs::msg::UnboundedSequences m;
+        bool taken = false;
+        ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &m, &taken, nullptr));
+        if (!taken) {break;}
+        got.push_back(m.int32_values.at(0));
+      }
+      ASSERT_FALSE(got.empty());
+      holes += got.back() != value || got.back() - got.front() + 1 != static_cast<int32_t>(got.size());
+      shorter += got.size() < static_cast<size_t>(depth);
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+    }
+    EXPECT_EQ(0, holes) << bytes << " byte samples";
+    EXPECT_EQ(0, shorter) << bytes << " byte samples";
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  }
+}
+
 TEST_F(QosTest, TransientLocalWatermarkDropsForgedDuplicate)
 {
   // Deterministic dedup coverage: after the pull sets the watermark, a
@@ -1817,4 +1891,112 @@ TEST_F(QosTest, PublishReportsBadAlloc)
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
   EXPECT_EQ(segments_before, segments());
   EXPECT_EQ(mapped_before, uds_mappings());
+}
+
+// Replaces posix_fallocate for the library too, so a test can make the next calls fail
+// as they do when /dev/shm is full.
+static int fail_fallocate = 0;
+
+extern "C" int posix_fallocate(int fd, off_t offset, off_t len)
+{
+  if (fail_fallocate > 0) {
+    --fail_fallocate;
+    return ENOSPC;
+  }
+  return fallocate(fd, 0, offset, len) == 0 ? 0 : errno;
+}
+
+static std::vector<int32_t> take_values(rmw_subscription_t * sub)
+{
+  std::vector<int32_t> got;
+  for (;;) {
+    test_msgs::msg::UnboundedSequences m;
+    bool taken = false;
+    EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &m, &taken, nullptr));
+    if (!taken) {return got;}
+    got.push_back(m.int32_values.at(0));
+  }
+}
+
+// A busy subscriber still has the descriptors of large samples queued when newer ones
+// replace them in the latched cache: the last four of those stay in shared memory, and
+// go when that memory is needed for a new sample.
+TEST_F(QosTest, TransientLocalBusySubscriberGetsReplacedLargeSamples)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto depth_1 = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 1);
+  const auto depth_10 = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 10);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * pub = rmw_create_publisher(node, seq_ts, "/busy", &depth_1, &pub_opts);
+  ASSERT_NE(nullptr, pub);
+  auto * sub = rmw_create_subscription(node, seq_ts, "/busy", &depth_10, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+  const std::string segments = "ros2_uds_data_" +
+    std::to_string(node->context->actual_domain_id) + "_" + std::to_string(getpid()) + "_";
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(100 * 1024);
+  int32_t value = 0;
+  auto publish = [&] {
+      msg.int32_values = {++value};
+      EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    };
+
+  for (int i = 0; i < 5; ++i) {publish();}
+  EXPECT_EQ((std::vector<int32_t>{1, 2, 3, 4, 5}), take_values(sub));
+  for (int i = 0; i < 5; ++i) {publish();}
+  EXPECT_EQ(5u, shm_objects(segments));
+
+  fail_fallocate = 1;
+  publish();
+  EXPECT_EQ(2u, shm_objects(segments)) << "sample 11, and 10, which it replaced";
+  auto * late = rmw_create_subscription(node, seq_ts, "/busy", &depth_1, &sub_opts);
+  ASSERT_NE(nullptr, late);
+  EXPECT_EQ(std::vector<int32_t>{11}, take_values(late));
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, late));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  EXPECT_EQ(0u, shm_objects(segments));
+}
+
+// A sample that cannot be stored leaves its place in the cache empty: a late joiner
+// waits for the next one, and does not take the sample before it for the current one.
+TEST_F(QosTest, TransientLocalSampleThatIsNotLatchedHidesTheOneBefore)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 1);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  for (const size_t bytes : {size_t{4}, size_t{100 * 1024}}) {
+    auto * pub = rmw_create_publisher(node, seq_ts, "/unlatched", &qos, &pub_opts);
+    ASSERT_NE(nullptr, pub);
+    auto joiner_gets = [&] {
+        auto * sub = rmw_create_subscription(node, seq_ts, "/unlatched", &qos, &sub_opts);
+        const auto got = take_values(sub);
+        EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+        return got;
+      };
+    test_msgs::msg::UnboundedSequences msg;
+    msg.uint8_values.resize(bytes);
+    msg.int32_values = {1};
+    EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    EXPECT_EQ(std::vector<int32_t>{1}, joiner_gets());
+
+    msg.int32_values = {2};
+    fail_fallocate = 2;  // a large sample is tried twice
+    EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    fail_fallocate = 0;
+    EXPECT_EQ(std::vector<int32_t>{}, joiner_gets()) << bytes;
+
+    msg.int32_values = {3};
+    EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    EXPECT_EQ(std::vector<int32_t>{3}, joiner_gets()) << bytes;
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  }
 }

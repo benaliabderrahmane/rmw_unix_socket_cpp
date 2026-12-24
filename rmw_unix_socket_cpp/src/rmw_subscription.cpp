@@ -277,57 +277,47 @@ rmw_subscription_t * rmw_create_subscription(
           continue;  // same-context history is filtered exactly like live
         }
       }
-      std::vector<rmw_uds::TlPulledRecord> records;
+      // A publisher that latches during the copy can overtake it: a record that was
+      // copied has lost its segment, or a record is missing between two others. The
+      // publisher saw our registration, so what it latched meanwhile also comes as a
+      // datagram, but the older records behind the hole are only in the cache: copy
+      // again. The last try keeps what is before the hole, and the watermark stops
+      // there too, or it would drop the datagram of the missing sample.
+      std::vector<rmw_uds::ReceivedMessage> history;
       int64_t max_seq = 0;
-      bool overlapped = false;
-      if (!rmw_uds::tl_ring_pull(
-          p.socket_path, p.gid, sub_data->queue_depth, records, max_seq,
-          &overlapped))
-      {
-        continue;  // stale incarnation, empty cache, or poisoned writer: skip
-      }
-      if (overlapped) {
-        // A writer latched during the scan, so the snapshot is not
-        // point-in-time: a sequence gap may hide a sample the scan missed
-        // whose datagram is in flight to us (our slot was already visible).
-        // Keep only the contiguous prefix and let everything above the first
-        // gap arrive as datagrams — extending the watermark across the gap
-        // would silently drop the missed sample. Without overlap, a gap can
-        // only be a dead writer's poisoned slot, where the datagrams will
-        // never come: keep everything (partial history, documented).
-        size_t keep = records.size();
-        for (size_t i = 1; i < records.size(); ++i) {
-          if (records[i].sequence_number != records[i - 1].sequence_number + 1) {
-            keep = i;
-            break;
-          }
-        }
-        if (keep < records.size()) {
-          records.resize(keep);
-        }
-        max_seq = records.empty() ? 0 : records.back().sequence_number;
-        if (records.empty()) {
-          continue;  // nothing safely claimable; datagrams will deliver
-        }
-      }
-      const int64_t now_ns = system_now_ns();
-      {
-        std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
+      bool pulled = false;
+      bool hole = true;
+      for (int tries = 0; hole && tries < 5; ++tries) {
+        std::vector<rmw_uds::TlPulledRecord> records;
+        bool overlapped = false;
+        pulled = rmw_uds::tl_ring_pull(
+          p.socket_path, p.gid, sub_data->queue_depth, records, max_seq, &overlapped);
+        history.clear();
+        hole = false;
         for (auto & rec : records) {
           rmw_uds::ReceivedMessage msg;
           std::memcpy(&msg.header, rec.wire_header, sizeof(msg.header));
           msg.payload = std::move(rec.payload);
-          if (!rmw_uds::shm_resolve_incoming(
-              pull_cache, ctx->domain_id, msg.header, msg.payload))
-          {
-            // The slot was overwritten and its segment unlinked between the
-            // scan and this resolve, so the sample is not delivered here. A
-            // watermark cannot express a hole: it stops below this sequence
-            // and the rest arrives as datagrams — claiming the sequence would
-            // drop the in-flight datagram carrying that very sample.
-            max_seq = rec.sequence_number - 1;
+          // With no writer during the scan, a missing number is a sample that was
+          // never latched, or a dead writer's slot: not a hole to wait for.
+          hole = (overlapped && !history.empty() &&
+            rec.sequence_number != history.back().header.sequence_number + 1) ||
+            !rmw_uds::shm_resolve_incoming(pull_cache, ctx->domain_id, msg.header, msg.payload);
+          if (hole) {
+            max_seq = history.empty() ?
+              rec.sequence_number - 1 : int64_t{history.back().header.sequence_number};
             break;
           }
+          history.push_back(std::move(msg));
+        }
+      }
+      if (!pulled) {
+        continue;  // stale incarnation, empty cache, or poisoned writer: skip
+      }
+      const int64_t now_ns = system_now_ns();
+      {
+        std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
+        for (auto & msg : history) {
           msg.received_timestamp_ns = now_ns;
           sub_data->message_queue.push_back(std::move(msg));
           while (sub_data->message_queue.size() > sub_data->queue_depth) {

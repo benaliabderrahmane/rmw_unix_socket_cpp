@@ -285,23 +285,26 @@ static rmw_ret_t transient_local_publish(
   rmw_uds::ShmPayloadDescriptor staged_desc;
   std::unique_ptr<rmw_uds::DurableShmSegment> staged_seg;
   if (payload.size() > rmw_uds::TL_EMBED_CAP) {
-    staged_seg = rmw_uds::shm_stage_durable(
-      pub_data->context->domain_id, payload.data(), payload.size(),
-      staged_desc);
+    auto stage = [&] {
+        return rmw_uds::shm_stage_durable(
+          pub_data->context->domain_id, payload.data(), payload.size(), staged_desc);
+      };
+    staged_seg = stage();
     if (!staged_seg) {
-      RMW_UDS_LOG_WARN_THROTTLE(
-        5000,
-        "latched sample (%zu bytes) could not be staged in shared memory — "
-        "not replayable to late joiners",
-        payload.size());
+      {
+        // Shared memory may be full: give up the samples kept for busy subscribers.
+        std::lock_guard<std::mutex> lock(pub_data->cache_mutex);
+        pub_data->tl_ring.replaced = {};
+      }
+      staged_seg = stage();
     }
   }
   const bool staged = static_cast<bool>(staged_seg);
 
   // Latch, fence, refresh, and fan out under cache_mutex, so concurrent
   // publishes on this publisher hit the wire in sequence order (the deleted
-  // push code held the same lock across its sends). The evicted slot's
-  // durable segment destructs (munmap + shm_unlink) after the lock drops.
+  // push code held the same lock across its sends). The evicted durable
+  // segment destructs (munmap + shm_unlink) after the lock drops.
   std::unique_ptr<rmw_uds::DurableShmSegment> evicted;
   bool latched = false;
   bool config_error = false;
