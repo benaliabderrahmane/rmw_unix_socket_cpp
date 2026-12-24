@@ -131,7 +131,7 @@ messages, but images and point clouds will be dropped.
 | `net.core.rmem_max` | ~212 KB | 48 MB+ | Caps `SO_RCVBUF`; large messages drop below this. |
 | `net.core.wmem_max` | ~212 KB | 48 MB+ | Caps `SO_SNDBUF`; `EMSGSIZE` on send below this. |
 | `net.unix.max_dgram_qlen` | 512 | 4096 | Per-socket pending-datagram cap; bursty fan-out overflows 512. |
-| `ulimit -n` (`nofile`) | 1024 | 65536 | Each pub/sub/service/client uses 1–2 fds. |
+| `ulimit -n` (`nofile`) | 1024 | 65536 (hard) | Each pub/sub/service/client uses 1–2 fds; one Nav2 container holds about 1,300. `rmw_init` raises the soft limit to the hard one, so only the hard limit matters. |
 
 ```bash
 sudo sysctl -w net.core.rmem_max=50331648 net.core.wmem_max=50331648 \
