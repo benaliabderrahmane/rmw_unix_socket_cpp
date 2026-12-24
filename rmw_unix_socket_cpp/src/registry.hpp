@@ -197,7 +197,8 @@ static_assert(offsetof(RegistryHeader, max_entries) == 4, "RegistryHeader layout
 static_assert(offsetof(RegistryHeader, generation) == 8, "RegistryHeader layout changed");
 static_assert(offsetof(RegistryHeader, init_mutex) == 16, "RegistryHeader layout changed");
 
-// Open or create the shared memory registry for the given domain_id.
+// Open or create the shared memory registry for the given domain_id, and share
+// its flock until registry_close, so that no build with another layout deletes it.
 // Returns fd >= 0 on success, sets *out_ptr and *out_size.
 int registry_open(
   size_t domain_id, void ** out_ptr, size_t * out_size);

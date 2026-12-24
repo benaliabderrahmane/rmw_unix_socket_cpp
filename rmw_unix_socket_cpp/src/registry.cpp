@@ -19,6 +19,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
 #include <sched.h>
 
 #include <fcntl.h>
@@ -26,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -314,44 +319,52 @@ static void initialize_header(RegistryHeader * header)
   header->version.store(REGISTRY_VERSION, std::memory_order_release);
 }
 
-// How long an opener waits for another to finish initializing, which takes
-// microseconds. A holder that keeps the lock longer is stuck (a debugger) or
-// hostile, and must not hang every rmw_init in the domain.
+// How long an opener waits for the registry's lock. Another that prepares the
+// registry holds it for microseconds; a stuck or hostile holder must not hang
+// every rmw_init in the domain, and after an upgrade the last processes of the
+// old version may still be on their way out.
 static constexpr int REGISTRY_LOCK_TIMEOUT_MS = 2000;
 // How long an opener waits for a version-0 registry that another process
 // sized to be finished by a build that takes no lock (0.6.0 zero-fills it
 // first, which takes tens of milliseconds) before initializing it itself.
 static constexpr int REGISTRY_UNLOCKED_INIT_GRACE_MS = 100;
 
-enum class RegistryLock { Locked, Unavailable, TimedOut };
+enum class RegistryLock { Locked, Unavailable, Busy };
 
-// deadline is per registry_open, not per call: an open that reclaims a stale
-// object and then waits on its replacement still gives up after
-// REGISTRY_LOCK_TIMEOUT_MS in all.
-static RegistryLock lock_registry(
-  int fd, const char * name, std::chrono::steady_clock::time_point deadline)
+// op is LOCK_SH or LOCK_EX.
+static RegistryLock lock_registry(int fd, int op, const char * name)
 {
-  for (;;) {
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-      return RegistryLock::Locked;
-    }
-    const int lock_err = errno;
-    if (lock_err != EWOULDBLOCK && lock_err != EINTR) {
-      // Locking refused (no lock permission in an AppArmor profile, a kernel
-      // without file locking): open it unlocked, as builds before the lock did.
-      RMW_UDS_LOG_WARN(
-        "cannot lock shared memory registry /dev/shm%s (%s); opening it unlocked",
-        name, strerror(lock_err));
-      return RegistryLock::Unavailable;
-    }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      RMW_UDS_LOG_ERROR(
-        "shared memory registry /dev/shm%s stayed locked for %d ms: another process "
-        "holds its flock", name, REGISTRY_LOCK_TIMEOUT_MS);
-      return RegistryLock::TimedOut;
-    }
-    usleep(1000);
+  if (flock(fd, op | LOCK_NB) == 0) {
+    return RegistryLock::Locked;
   }
+  if (errno == EWOULDBLOCK || errno == EINTR) {
+    return RegistryLock::Busy;
+  }
+  // Locking refused (no lock permission in an AppArmor profile, a kernel
+  // without file locking): open it unlocked, as builds before the lock did.
+  RMW_UDS_LOG_WARN_THROTTLE(
+    1000, "cannot lock shared memory registry /dev/shm%s (%s); opening it unlocked",
+    name, strerror(errno));
+  return RegistryLock::Unavailable;
+}
+
+// The processes that hold the file's flock, for a message: " 12 34".
+static std::string lock_holders(const struct stat & st)
+{
+  std::ostringstream file;
+  file << std::hex << std::setfill('0') << std::setw(2) << major(st.st_dev) << ':' <<
+    std::setw(2) << minor(st.st_dev) << ':' << std::dec << st.st_ino;
+  std::string pids, line;
+  // 2: FLOCK  ADVISORY  READ 1234 00:1a:567 0 EOF
+  for (std::ifstream locks("/proc/locks"); std::getline(locks, line); ) {
+    std::string id, kind, mode, access, pid, locked;
+    std::istringstream(line) >> id >> kind >> mode >> access >> pid >> locked;
+    if (kind == "FLOCK" && locked == file.str()) {
+      pids += " " + pid;
+    }
+  }
+  // A child holds the lock too, but only the process that took it is listed.
+  return pids.empty() ? " unknown (in another PID namespace)" : pids + " or a child of it";
 }
 
 int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
@@ -360,20 +373,22 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
 
   size_t total_size = compute_registry_size();
-  const auto lock_deadline =
+  const auto deadline =
     std::chrono::steady_clock::now() + std::chrono::milliseconds(REGISTRY_LOCK_TIMEOUT_MS);
 
-  // An opener that finds the registry sized and initialized maps it without a
-  // lock. Otherwise it holds an exclusive flock on the object while it sizes
-  // it and, if the version is still 0, initializes it. The kernel releases the
-  // lock when its holder dies, so a creator that crashes mid-init leaves the
-  // object to the next opener, and no two processes initialize it at once.
-  // But a child the creator forked while holding the lock keeps it until the
-  // child closes the file or exits; until then openers give up after
-  // REGISTRY_LOCK_TIMEOUT_MS.
-  // Retries cover a stale object from an incompatible build (unlinked, then
-  // recreated) and an object another opener unlinked meanwhile.
-  for (int attempt = 0; attempt < 4; ++attempt) {
+  // Every process shares a flock on the registry from open to close, and takes
+  // it exclusively to size, initialize or delete one. So nobody deletes a
+  // registry that others use, and no two processes initialize it at once. The
+  // kernel releases the lock when its holder dies, so a creator that crashes
+  // mid-init leaves the object to the next opener. A child the holder forked
+  // keeps the lock too, until it closes the file or exits.
+  // Each round starts from the name: whoever held the lock before may have
+  // finished the object, or deleted it. An opener that prepared the registry
+  // opens it in the next round as any other does, since flock cannot turn an
+  // exclusive lock into a shared one in one step. attempt counts the rounds
+  // that did not end in waiting: two for a new registry, three for a stale one,
+  // and more if other openers get in between.
+  for (int attempt = 0; attempt < 8; ) {
     // O_EXCL first, then without O_CREAT: fs.protected_regular refuses
     // O_CREAT on another user's existing file in /dev/shm, root included.
     bool created = true;
@@ -382,6 +397,7 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       created = false;
       fd = shm_open(name, O_RDWR, 0666);
       if (fd < 0 && errno == ENOENT) {
+        ++attempt;
         continue;  // unlinked in between
       }
     }
@@ -394,37 +410,15 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
 
-    if (!created && static_cast<size_t>(st.st_size) == total_size &&
-      read_version(fd) == REGISTRY_VERSION)
-    {
-      void * ptr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-      if (ptr == MAP_FAILED) {
-        close(fd);
-        return -1;
-      }
-      bool whole = false;
-      const int err = commit_header(fd, ptr, &whole);
-      if (err != 0) {
-        RMW_UDS_LOG_ERROR(
-          "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
-          strerror(err));
-        munmap(ptr, total_size);
-        close(fd);
-        return -1;
-      }
-      if (static_cast<RegistryHeader *>(ptr)->version.load(std::memory_order_acquire) ==
-        REGISTRY_VERSION)
-      {
-        return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
-      }
-      munmap(ptr, total_size);
-    }
-
-    const RegistryLock lock = lock_registry(fd, name, lock_deadline);
-    if (lock == RegistryLock::TimedOut) {
+    const bool ready = !created && static_cast<size_t>(st.st_size) == total_size &&
+      read_version(fd) == REGISTRY_VERSION;
+    const RegistryLock lock = lock_registry(fd, ready ? LOCK_SH : LOCK_EX, name);
+    if (lock == RegistryLock::Busy && std::chrono::steady_clock::now() < deadline) {
+      usleep(1000);
       close(fd);
-      return -1;
+      continue;
     }
+    ++attempt;
     // Unlock before every close: a child forked meanwhile would keep the lock.
     auto unlock_close = [fd, lock]() {
         if (lock == RegistryLock::Locked) {
@@ -437,15 +431,35 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
     if (st.st_nlink == 0) {
-      // Another opener reclaimed this stale object while we waited for the
-      // lock; unlinking the name now would delete the fresh one it created.
+      // Another opener deleted this stale object before we had the lock;
+      // unlinking the name now would delete the fresh one it created.
       unlock_close();
       continue;
     }
-    // Without the lock, reclaiming by name could delete the fresh registry
-    // another opener just created: report the stale object instead.
+
+    if (lock == RegistryLock::Busy && ready) {
+      RMW_UDS_LOG_WARN(
+        "shared memory registry /dev/shm%s stayed locked for %d ms by pid%s; opening it unlocked",
+        name, REGISTRY_LOCK_TIMEOUT_MS, lock_holders(st).c_str());
+    } else if (lock == RegistryLock::Busy) {
+      const uint32_t v = read_version(fd);
+      if (v != 0) {
+        RMW_UDS_LOG_ERROR(
+          "ROS domain %zu is in use by another version of rmw_unix_socket_cpp (registry layout "
+          "%u, this one needs %u), in pid%s. Stop those processes, or set another ROS_DOMAIN_ID",
+          domain_id, v, REGISTRY_VERSION, lock_holders(st).c_str());
+      } else {
+        RMW_UDS_LOG_ERROR(
+          "shared memory registry /dev/shm%s stayed locked for %d ms by pid%s", name,
+          REGISTRY_LOCK_TIMEOUT_MS, lock_holders(st).c_str());
+      }
+      close(fd);
+      return -1;
+    }
+    // Without the exclusive lock, reclaiming by name could delete the fresh
+    // registry another opener just created: report the stale object instead.
     auto reclaim = [&]() {
-        if (lock != RegistryLock::Locked) {
+        if (ready || lock != RegistryLock::Locked) {
           RMW_UDS_LOG_ERROR(
             "shared memory registry /dev/shm%s is from an incompatible build; remove it",
             name);
@@ -524,16 +538,12 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       }
       continue;
     }
-    // The mapping keeps the lock alive: if the unlock is refused, only the
-    // munmap and close release it for the next opener.
-    if (lock == RegistryLock::Locked && flock(fd, LOCK_UN) != 0) {
-      RMW_UDS_LOG_ERROR(
-        "cannot unlock shared memory registry /dev/shm%s: %s", name, strerror(errno));
-      munmap(ptr, total_size);
-      close(fd);
-      return -1;
+    if (ready) {
+      return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
     }
-    return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
+    // Unmapped before the unlock: if that is refused, the mapping keeps the lock.
+    munmap(ptr, total_size);
+    unlock_close();
   }
   return -1;
 }

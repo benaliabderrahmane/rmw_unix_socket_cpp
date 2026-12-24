@@ -152,7 +152,14 @@ would report a failure that does not happen (#92 plans QoS- and type-aware
 matching). `rclcpp` catches the refusal for
 the handlers it installs by default (with a warning per handler on kilted and
 later); on jazzy, a handler for a refused type that the application registers
-itself throws. The listener callbacks an `EventsExecutor` needs are supported. The full list and the reasoning behind each is in
+itself throws. The listener callbacks an `EventsExecutor` needs are supported.
+
+Only 0.7.x releases mix with each other on one domain. For any other upgrade,
+restart the whole domain, including the containers that share `/dev/shm`. A
+process that finds its domain in use by a version with another registry layout
+fails at start, with an error that names the processes to stop.
+
+The full list and the reasoning behind each is in
 [DESIGN.md → Limitations and Unsupported Features](rmw_unix_socket_cpp/DESIGN.md#limitations-and-unsupported-features).
 
 ## Documentation
