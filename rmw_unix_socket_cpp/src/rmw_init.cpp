@@ -232,8 +232,8 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
   rmw_uds::warn_if_sysctl_buffers_undersized();
 
   // Create send socket
-  ctx->send_socket_fd = rmw_uds::create_send_socket();
-  if (ctx->send_socket_fd < 0) {
+  ctx->send_socket.fd = rmw_uds::create_send_socket();
+  if (ctx->send_socket.fd < 0) {
     RMW_UDS_LOG_ERROR(
       "rmw_init: failed to create send socket (domain_id=%zu)", domain_id);
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
@@ -261,7 +261,6 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     if (ctx->doorbell_fd < 0) {
       RMW_UDS_LOG_ERROR(
         "rmw_init: failed to create doorbell socket (domain_id=%zu)", domain_id);
-      close(ctx->send_socket_fd);
       rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
       delete ctx;
       RMW_SET_ERROR_MSG("failed to create doorbell socket");
@@ -281,7 +280,6 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     if (!enclave_copy) {
       unlink(ctx->doorbell_path.c_str());  // doorbell not yet registered
       close(ctx->doorbell_fd);
-      close(ctx->send_socket_fd);
       rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
       delete ctx;
       RMW_SET_ERROR_MSG("failed to copy enclave string");
@@ -308,7 +306,6 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     }
     unlink(ctx->doorbell_path.c_str());  // doorbell not yet registered
     close(ctx->doorbell_fd);
-    close(ctx->send_socket_fd);
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
     delete ctx;
     *context = rmw_get_zero_initialized_context();
@@ -369,9 +366,6 @@ rmw_ret_t rmw_context_fini(rmw_context_t * context)
     }
     if (ctx->doorbell_fd >= 0) {
       close(ctx->doorbell_fd);
-    }
-    if (ctx->send_socket_fd >= 0) {
-      close(ctx->send_socket_fd);
     }
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
     delete ctx;

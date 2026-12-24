@@ -249,7 +249,7 @@ rmw_ret_t rmw_send_request(
 
   if (!service_path.empty()) {
     rmw_uds::send_to(
-      cli_data->context->send_socket_fd,
+      cli_data->context->send_socket,
       service_path, hdr, wire.data, wire.size);
   }
   // No service found yet — still return OK (request will be sent on retry)

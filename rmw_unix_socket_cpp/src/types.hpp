@@ -255,6 +255,28 @@ struct UdsMessageLostState
   bool has_event = false;
 };
 
+// The one socket a context sends everything with. A datagram stays charged to
+// its sender's buffer until the receiver reads it, so one peer that stops
+// reading could use up the budget for every other. send_to() then puts another
+// socket on the same descriptor and keeps the old one in `replaced`, to know how
+// much is still unread. Closing a socket does not lose datagrams already sent.
+struct SendSocket
+{
+  int fd = -1;
+  std::mutex mutex;           // guards replaced
+  std::vector<int> replaced;
+
+  ~SendSocket()
+  {
+    if (fd >= 0) {
+      close(fd);
+    }
+    for (int old : replaced) {
+      close(old);
+    }
+  }
+};
+
 // Per-context implementation data
 struct UdsContext
 {
@@ -265,7 +287,7 @@ struct UdsContext
   int registry_fd = -1;
   void * registry_ptr = nullptr;
   size_t registry_size = 0;
-  int send_socket_fd = -1;
+  SendSocket send_socket;
   std::atomic<bool> is_shutdown{false};
   std::atomic<uint64_t> last_registry_generation{0};
 

@@ -108,11 +108,11 @@ The domain id appears in the directory name (`/tmp/ros2_uds/0/`, `/tmp/ros2_uds/
 
 Receiving needs a bound, addressable socket; sending does not. A sender only ever names a destination, so it needs no address of its own.
 
-Each process therefore creates exactly one send socket, in `rmw_init()`, stored on the context as `send_socket_fd`. It is an unbound, anonymous `SOCK_DGRAM` socket. Every publisher, service, and client in that process shares it: they all call `sendmsg()` on the same descriptor, naming the destination path per call. The send socket never receives anything and never binds to a path. Because the descriptor is shared, concurrent senders rely on a single `sendmsg()` being atomic at the datagram level, which the kernel guarantees for `SOCK_DGRAM`: two threads each sending one datagram cannot interleave their bytes.
+Each process therefore creates exactly one send socket, in `rmw_init()`, stored on the context as `send_socket`. It is an unbound, anonymous `SOCK_DGRAM` socket. Every publisher, service, and client in that process shares it: they all call `sendmsg()` on the same descriptor, naming the destination path per call. The send socket never receives anything and never binds to a path. Because the descriptor is shared, concurrent senders rely on a single `sendmsg()` being atomic at the datagram level, which the kernel guarantees for `SOCK_DGRAM`: two threads each sending one datagram cannot interleave their bytes.
 
-This keeps the file-descriptor count low: a process pays one fd per receiving endpoint plus a single shared send fd, regardless of how many publishers it hosts or how many peers they talk to.
+This keeps the file-descriptor count low: a process pays one fd per receiving endpoint plus a single shared send fd, regardless of how many publishers it hosts or how many peers they talk to. Only while some peer has stopped reading are there more, see Send failure handling.
 
-Both socket types request a large buffer (`SO_RCVBUF` on the bound socket, `SO_SNDBUF` on the send socket). The kernel silently clamps these requests to `net.core.rmem_max` / `net.core.wmem_max`, which bounds the largest message a single datagram can carry; see The per-message size cap below.
+The send socket requests a large buffer (`SO_SNDBUF`). The kernel silently clamps the request to `net.core.wmem_max`, which bounds the largest message a single datagram can carry; see The per-message size cap below.
 
 ### The send path
 
@@ -168,32 +168,26 @@ Everything in this section applies to the inline path: topic payloads under 64 K
 
 Each inline message travels as exactly one `SOCK_DGRAM` datagram. A datagram is atomic: the kernel either accepts the whole thing or rejects it. So one ROS message, after the 37-byte wire header and the CDR payload are added together, must fit inside a single datagram. The ceiling on that datagram size is the socket buffer, and the socket buffer is not whatever the code asks for.
 
-`create_bound_socket()` and `create_send_socket()` both request a 48 MiB buffer:
+`create_send_socket()` requests a 48 MiB buffer (`SEND_BUF_SIZE`).
 
-```c
-static constexpr int RECV_BUF_SIZE = 48 * 1024 * 1024;  // source comment loosely labels this 48 MB; the value is 48 MiB
-static constexpr int SEND_BUF_SIZE = 48 * 1024 * 1024;
-```
+That request is not honored as written. The kernel clamps the value to the system-wide limit `net.core.wmem_max`, and `setsockopt` still returns 0, so the clamp is silent: the buffer is just smaller than asked for. `create_send_socket()` does not read the effective size back; it warns only on an outright `setsockopt` failure.
 
-That request is not honored as written. When `setsockopt(SO_SNDBUF)` or `setsockopt(SO_RCVBUF)` is called, the kernel clamps the value to the system-wide limits `net.core.wmem_max` (send) and `net.core.rmem_max` (receive). `setsockopt` still returns 0 on a clamp, so the clamp is silent: there is no error to catch, the buffer is just smaller than asked for. Neither call site reads the effective size back with `getsockopt`; the warning at `transport.cpp:66-68` / `86-88` fires only on an outright `setsockopt` failure and logs the requested constant, not the effective size. So a clamp is invisible to the process.
-
-The kernel stores twice the requested `SO_SNDBUF`/`SO_RCVBUF` value (`sk_sndbuf = 2 x request`, itself clamped to `wmem_max`), and an `AF_UNIX` datagram must fit within that doubled buffer minus per-`skb` overhead. On a stock kernel both `wmem_max` and `rmem_max` default to `212992` bytes (about 208 KiB), so the doubled buffer is about 416 KiB and the usable single-datagram payload is somewhat less after overhead, on the order of a few hundred KB. The 48 MiB request is far above this and gets clamped on any untuned system.
+The kernel stores twice the clamped request, and an `AF_UNIX` datagram must fit within that doubled buffer minus 32 bytes. On a stock kernel `wmem_max` is `212992` bytes (208 KiB), so the usable single-datagram payload is about 416 KiB, more than six times what the inline path ever carries. The receiving socket sets no size: `SO_RCVBUF`, and with it `net.core.rmem_max`, has no effect on a Unix datagram socket (unix(7)). Its queue is limited in datagrams, by `net.unix.max_dgram_qlen`.
 
 A message that exceeds the cap is not split or queued. `sendmsg()` fails immediately with `EMSGSIZE`. The transport treats this as a configuration error rather than transient backpressure, and the error message names the fix directly:
 
 ```
 UDS send to '%s' failed: message too big (%zu bytes incl. header).
-Raise net.core.{wmem_max,rmem_max} or split the message.
+Raise net.core.wmem_max or split the message.
 ```
 
-This mostly stops mattering because point clouds, images, and other large payloads ride shared memory instead of the datagram — large topics, large TRANSIENT_LOCAL messages (staged into a durable per-cache-entry segment, see Large payloads below, whether published through `rmw_publish` or `rmw_publish_serialized_message`), and large service requests/responses (staged into the ephemeral ring) all bypass the cap. The cap now bites only the shm-failure inline fallback, when `/dev/shm` is unavailable. To raise it, increase both sysctls (the send side is bounded by `wmem_max`, the receive side by `rmem_max`, so both must be raised) before the nodes start:
+This mostly stops mattering because point clouds, images, and other large payloads ride shared memory instead of the datagram — large topics, large TRANSIENT_LOCAL messages (staged into a durable per-cache-entry segment, see Large payloads below, whether published through `rmw_publish` or `rmw_publish_serialized_message`), and large service requests/responses (staged into the ephemeral ring) all bypass the cap. The cap now bites only the shm-failure inline fallback, when `/dev/shm` is unavailable. To raise it, increase the sysctl before the nodes start:
 
 ```bash
-sysctl -w net.core.wmem_max=8388608
-sysctl -w net.core.rmem_max=8388608
+sysctl -w net.core.wmem_max=2097152
 ```
 
-These values are 8 MiB; after the kernel's 2x they yield a usable single-datagram ceiling of roughly 16 MiB. The 48 MiB request in the code is deliberately well above any reasonable sysctl value so that raising the limits is the only thing a user has to do; the code never has to be rebuilt to use a larger buffer.
+After the kernel's 2x this allows datagrams of about 4 MiB, the most the kernel can allocate for one. A larger value only lets peers that stop reading hold more of the sender's memory (see Send failure handling).
 
 ### Large payloads: the shared-memory ring
 
@@ -226,9 +220,11 @@ Every send goes through `send_to` in `transport.cpp`, which calls `sendmsg()` on
 
 Every category is reachable on the hot path, so the loud ones are rate-limited (`*_THROTTLE` with a per-category interval in milliseconds). A single persistently-failing peer cannot drown the log. The destination path in the message identifies the offending endpoint on its own: `make_socket_path` encodes the peer's prefix and PID into the filename, so the path alone is enough to find the subscriber without correlating against other state.
 
-**`EMSGSIZE` (logged as error, 5s throttle).** The message exceeds the kernel's per-datagram cap (see The per-message size cap above). This is a configuration-level fault, not transient backpressure: it will fail every time until the limits are raised or the message is split, and it indicates the system is set up wrong for the traffic it carries. So it is logged at error level with the full byte count (header plus payload) and an actionable message naming the two sysctls to raise. The 5s throttle is looser than the slow-consumer case because this condition is steady, not bursty.
+**`EMSGSIZE` (logged as error, 5s throttle).** The message exceeds the kernel's per-datagram cap (see The per-message size cap above). This is a configuration-level fault, not transient backpressure: it will fail every time until the limits are raised or the message is split, and it indicates the system is set up wrong for the traffic it carries. So it is logged at error level with the full byte count (header plus payload) and an actionable message naming the sysctl to raise. The 5s throttle is looser than the slow-consumer case because this condition is steady, not bursty.
 
-**`EAGAIN` / `EWOULDBLOCK` / `ENOBUFS` (logged as warning, 1s throttle).** These mean the destination socket's receive queue is full (or, briefly, the local send queue). This is the classic slow-subscriber symptom: the subscriber is not calling `rmw_take` fast enough to drain its socket, so the kernel has nowhere to put the new datagram and the message is dropped. It is a warning, not an error, because the system is wired correctly and may recover once the consumer catches up; it is also not routine teardown, so silently dropping it would hide a real performance problem. The message reports the byte count and points at the two likely causes (a slow subscriber or an undersized `SO_RCVBUF`). The 1s throttle is tighter than `EMSGSIZE` because a backed-up consumer can fail on every publish.
+**`EAGAIN` (logged as warning, 1s throttle).** This has two causes, and the kernel does not say which. Usually the destination's receive queue is full: the subscriber is not calling `rmw_take` often enough to drain its socket, so the datagram is dropped. It is a warning, not an error, because the system is wired correctly and may recover once the consumer catches up; silently dropping it would hide a real performance problem. The message names the peer and the queue length.
+
+The other cause is the sender's own budget. A datagram stays charged to the socket that sent it (`SO_SNDBUF`) until the receiver reads it, and a context sends everything through one socket. So a single peer that stops reading would fill that budget, about 180 messages of 1 KB on a stock kernel, and every send to every other peer would then fail. `renew_spent_budget` prevents this: after an `EAGAIN` it asks the kernel how much is unread (`SIOCOUTQ`), and if the budget is spent it puts another socket on the same descriptor with `dup3`. Then the send is tried once more. The replaced socket stays open in `SendSocket::replaced`, to know how much is still unread. It is used again once half its budget is free, so the number of descriptors stays in proportion to the unread bytes, and closed when a later renewal finds it read empty. The unread datagrams count against the sending process's own memory limit, so above 40 MB of them (`MAX_UNREAD_BYTES`, 100 to 200 sockets on a stock kernel; with a raised `wmem_max` one socket may hold more than that) nothing is renewed any more: until some are read, datagrams to every peer are dropped, with a warning that says so. One stopped subscription cannot reach that limit at a queue length of 512, whatever its messages, because a datagram holds at most 70 KB. A stopped node can, with two or more subscriptions to messages of tens of KB. `ring_doorbells` does the same for its own socket.
 
 **`ENOENT` / `ECONNREFUSED` (logged as debug).** `ENOENT` means the destination socket file no longer exists; `ECONNREFUSED` means it exists but is no longer bound. Both happen routinely during graceful shutdown. A publisher caches its subscriber socket paths and only re-reads the registry when the generation counter moves, so its cached list can lag one topology change behind reality: a subscriber may have unbound and unlinked its socket while the publisher still holds the path. This is the cache catching up, not a fault, so it is demoted to debug. Logging it as a warning would alarm users at every node teardown for something that is expected and harmless. These two cases are not throttled because they are already silent at the default log level.
 
@@ -762,8 +758,6 @@ Required system tuning for a production deployment. Without these, you will hit 
 
 | Knob | Default | Recommended | Why |
 |---|--:|--:|---|
-| `net.core.rmem_max` | ~212 KB | 48 MB+ | Caps `SO_RCVBUF`. We request 48 MB; without this we get ~212 KB and large messages drop. |
-| `net.core.wmem_max` | ~212 KB | 48 MB+ | Same for `SO_SNDBUF`. Especially relevant for `EMSGSIZE` on point clouds. |
 | `net.unix.max_dgram_qlen` | 512 | 4096 | Per-Unix-dgram-socket pending-datagram cap. Bursty fan-out (e.g. a new node appearing on a 150-node fleet) overflows 512 with small messages. |
 | `ulimit -n` (`nofile`) | 1024 | 65536 (hard) | Each pub/sub/service/client takes 1–2 fds. A 150-node fleet exceeds 1024 quickly. `rmw_init` raises the soft limit to the hard one, so only the hard limit matters. |
 

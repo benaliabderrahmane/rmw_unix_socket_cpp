@@ -14,6 +14,7 @@
 
 #include "transport.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -23,6 +24,9 @@
 #include <mutex>
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -34,8 +38,29 @@
 namespace rmw_uds
 {
 
-static constexpr int RECV_BUF_SIZE = 48 * 1024 * 1024;  // 48 MB
 static constexpr int SEND_BUF_SIZE = 48 * 1024 * 1024;  // 48 MB
+
+// How much a context may leave unread before send_to() stops renewing its
+// budget: the kernel charges these datagrams to this process's memory limit.
+// More than one stopped subscription can hold at the usual queue length (512
+// datagrams of at most 70 KB), so a single one never silences the others.
+// shortcut: a stopped node can, with several subscriptions to messages of tens of
+// KB; count per peer, and drop only what goes to that one, when that happens.
+static constexpr int64_t MAX_UNREAD_BYTES = 40 * 1024 * 1024;
+
+static long read_proc_int(const char * path)
+{
+  FILE * f = std::fopen(path, "r");
+  if (!f) {
+    return -1;
+  }
+  long v = -1;
+  if (std::fscanf(f, "%ld", &v) != 1) {
+    v = -1;
+  }
+  std::fclose(f);
+  return v;
+}
 
 std::string ensure_socket_dir(size_t domain_id)
 {
@@ -75,16 +100,6 @@ int create_bound_socket(const std::string & path)
     return -1;
   }
 
-  // Set large receive buffer. Kernel may silently cap at net.core.rmem_max;
-  // log the effective size when it falls short so a slow-subscriber drop
-  // later in the day can be traced back to an undersized recv buffer.
-  int buf = RECV_BUF_SIZE;
-  if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf)) != 0) {
-    RMW_UDS_LOG_WARN(
-      "setsockopt(SO_RCVBUF=%d) on '%s' failed: %s — recv buffer left at kernel default",
-      RECV_BUF_SIZE, path.c_str(), std::strerror(errno));
-  }
-
   return fd;
 }
 
@@ -92,8 +107,8 @@ int create_send_socket()
 {
   int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
-    RMW_UDS_LOG_ERROR(
-      "send socket(AF_UNIX, SOCK_DGRAM) failed: %s (errno=%d)",
+    RMW_UDS_LOG_ERROR_THROTTLE(
+      5000, "send socket(AF_UNIX, SOCK_DGRAM) failed: %s (errno=%d)",
       std::strerror(errno), errno);
     return -1;
   }
@@ -106,6 +121,64 @@ int create_send_socket()
   }
 
   return fd;
+}
+
+static int unread_bytes(int fd)
+{
+  int bytes = 0;
+  (void)ioctl(fd, SIOCOUTQ, &bytes);
+  return bytes;
+}
+
+// After an EAGAIN: if our own budget is spent, renew it with another socket.
+// Returns the bytes still unread when it is spent but too much is unread (or no
+// descriptor is left) to renew it, else 0: then a second try either succeeds or
+// means that the peer's own queue is full.
+static int64_t renew_spent_budget(SendSocket & socket)
+{
+  std::lock_guard<std::mutex> lock(socket.mutex);
+  int budget = 0;
+  socklen_t len = sizeof(budget);
+  int64_t unread = unread_bytes(socket.fd);
+  if (getsockopt(socket.fd, SOL_SOCKET, SO_SNDBUF, &budget, &len) != 0 || unread < budget) {
+    return 0;
+  }
+  // Close the sockets that were read empty, add up the others, and find one that
+  // is half free: a new socket each time could leave one descriptor open per
+  // unread datagram.
+  int next = -1;
+  auto drained = [&](int fd) {
+      const int bytes = unread_bytes(fd);
+      unread += bytes;
+      if (bytes == 0) {
+        close(fd);
+      } else if (bytes <= budget / 2) {
+        next = fd;
+      }
+      return bytes == 0;
+    };
+  auto & replaced = socket.replaced;
+  replaced.erase(std::remove_if(replaced.begin(), replaced.end(), drained), replaced.end());
+  if (unread > MAX_UNREAD_BYTES) {
+    return unread;
+  }
+  if (next >= 0) {
+    replaced.erase(std::find(replaced.begin(), replaced.end(), next));
+  } else {
+    next = create_send_socket();
+  }
+  const int spent = fcntl(socket.fd, F_DUPFD_CLOEXEC, 0);
+  // dup3 swaps the socket under the descriptor, which other threads may be using.
+  const bool renewed = spent >= 0 && next >= 0 && dup3(next, socket.fd, O_CLOEXEC) >= 0;
+  if (next >= 0) {
+    close(next);
+  }
+  if (renewed) {
+    replaced.push_back(spent);
+  } else if (spent >= 0) {
+    close(spent);
+  }
+  return renewed ? 0 : unread;
 }
 
 std::string make_peer_label(
@@ -129,7 +202,7 @@ std::string make_peer_label(
 }
 
 SendResult send_to(
-  int send_fd,
+  SendSocket & socket,
   const std::string & dest_path,
   const WireHeader & header,
   const uint8_t * payload,
@@ -154,7 +227,12 @@ SendResult send_to(
   msg.msg_iov = iov;
   msg.msg_iovlen = (payload_size > 0) ? 2 : 1;
 
-  ssize_t sent = sendmsg(send_fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+  ssize_t sent = sendmsg(socket.fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+  int64_t unread = 0;
+  if (sent < 0 && errno == EAGAIN) {
+    unread = renew_spent_budget(socket);
+    sent = sendmsg(socket.fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+  }
   if (sent >= 0) {
     return SendResult::Ok;
   }
@@ -168,13 +246,13 @@ SendResult send_to(
   SendResult result = SendResult::SoftDrop;
   switch (err) {
     case EMSGSIZE:
-      // Message exceeds the kernel's per-datagram cap (typically the send
-      // or recv buffer size). This is a configuration-level problem, not
-      // transient backpressure — log every 5s with full size context.
+      // Message exceeds the kernel's per-datagram cap (the send buffer size).
+      // This is a configuration-level problem, not transient backpressure —
+      // log every 5s with full size context.
       RMW_UDS_LOG_ERROR_THROTTLE(
         5000,
         "UDS send to '%s' failed: message too big (%zu bytes incl. header). "
-        "Raise net.core.{wmem_max,rmem_max} or split the message.",
+        "Raise net.core.wmem_max or split the message.",
         dest_path.c_str(), total);
       result = SendResult::ConfigError;
       break;
@@ -182,19 +260,26 @@ SendResult send_to(
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
     case EWOULDBLOCK:
 #endif
-    case ENOBUFS:
-      // Peer's receive queue is full (or our send queue, briefly). This
-      // is the classic "slow subscriber" symptom — the subscriber isn't
-      // calling rmw_take fast enough to drain its socket. The byte count is
-      // the dropped datagram's size, not the buffer's fill level - and for a
-      // payload routed through shm the datagram is only its descriptor.
-      RMW_UDS_LOG_WARN_THROTTLE(
-        1000,
-        "UDS send to %s (socket '%s') dropped: subscriber recv queue full — "
-        "dropped a %zu-byte datagram (errno=%s). "
-        "Slow subscriber or undersized SO_RCVBUF.",
-        peer_label ? peer_label : "peer", dest_path.c_str(), total,
-        std::strerror(err));
+      // The byte count is the dropped datagram's size, not a fill level - and
+      // for a payload routed through shm the datagram is only its descriptor.
+      if (unread > 0) {
+        RMW_UDS_LOG_WARN_THROTTLE(
+          1000,
+          "UDS send to %s (socket '%s') dropped a %zu-byte datagram: %lld bytes sent by "
+          "this process are still unread, so it can send nothing more. A peer has "
+          "stopped reading, perhaps this one.",
+          peer_label ? peer_label : "peer", dest_path.c_str(), total,
+          static_cast<long long>(unread));
+      } else {
+        // The classic "slow subscriber" symptom: it does not call rmw_take
+        // often enough to drain its socket.
+        RMW_UDS_LOG_WARN_THROTTLE(
+          1000,
+          "UDS send to %s (socket '%s') dropped a %zu-byte datagram: its receive queue is "
+          "full (net.unix.max_dgram_qlen=%ld datagrams). It reads too slowly.",
+          peer_label ? peer_label : "peer", dest_path.c_str(), total,
+          read_proc_int("/proc/sys/net/unix/max_dgram_qlen"));
+      }
       break;
     case ENOENT:
     case ECONNREFUSED:
@@ -495,35 +580,13 @@ void warn_if_sysctl_buffers_undersized()
 {
   static std::once_flag once;
   std::call_once(once, []() {
-      auto read_proc_int = [](const char * path) -> long {
-          FILE * f = std::fopen(path, "r");
-          if (!f) {
-            return -1;
-          }
-          long v = -1;
-          if (std::fscanf(f, "%ld", &v) != 1) {
-            v = -1;
-          }
-          std::fclose(f);
-          return v;
-        };
-
       const long wmax = read_proc_int("/proc/sys/net/core/wmem_max");
-      const long rmax = read_proc_int("/proc/sys/net/core/rmem_max");
-
       if (wmax > 0 && wmax < SEND_BUF_SIZE) {
         RMW_UDS_LOG_DEBUG(
           "net.core.wmem_max=%ld < requested SO_SNDBUF=%d. Large outbound "
           "datagrams will fail with EMSGSIZE. Run: sudo sysctl -w "
           "net.core.wmem_max=%d (or larger) and persist in /etc/sysctl.d/.",
           wmax, SEND_BUF_SIZE, SEND_BUF_SIZE);
-      }
-      if (rmax > 0 && rmax < RECV_BUF_SIZE) {
-        RMW_UDS_LOG_DEBUG(
-          "net.core.rmem_max=%ld < requested SO_RCVBUF=%d. Subscribers may "
-          "drop large datagrams. Run: sudo sysctl -w net.core.rmem_max=%d "
-          "(or larger) and persist in /etc/sysctl.d/.",
-          rmax, RECV_BUF_SIZE, RECV_BUF_SIZE);
       }
     });
 }

@@ -303,7 +303,7 @@ rmw_ret_t rmw_send_response(
   for (const auto & c : clients_local) {
     if (std::memcmp(c.gid, request_header->writer_guid, sizeof(c.gid)) == 0) {
       rmw_uds::send_to(
-        srv_data->context->send_socket_fd,
+        srv_data->context->send_socket,
         c.socket_path, hdr, wire.data, wire.size);
       return RMW_RET_OK;
     }
@@ -318,7 +318,7 @@ rmw_ret_t rmw_send_response(
     if (c.socket_path.empty()) {continue;}
     if (std::memcmp(c.gid, request_header->writer_guid, sizeof(c.gid)) == 0) {
       rmw_uds::send_to(
-        srv_data->context->send_socket_fd,
+        srv_data->context->send_socket,
         c.socket_path, hdr, wire.data, wire.size);
       return RMW_RET_OK;
     }

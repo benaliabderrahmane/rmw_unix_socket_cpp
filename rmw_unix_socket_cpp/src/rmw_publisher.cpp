@@ -334,7 +334,7 @@ static rmw_ret_t transient_local_publish(
     if (targets) {
       for (const auto & t : *targets) {
         if (rmw_uds::send_to(
-            pub_data->context->send_socket_fd,
+            pub_data->context->send_socket,
             t.socket_path, hdr, wire_data, wire_size,
             t.label.c_str()) == rmw_uds::SendResult::ConfigError)
         {
@@ -430,7 +430,7 @@ rmw_ret_t rmw_publish(
   if (targets) {
     for (const auto & t : *targets) {
       if (rmw_uds::send_to(
-          pub_data->context->send_socket_fd,
+          pub_data->context->send_socket,
           t.socket_path, hdr, wire.data, wire.size,
           t.label.c_str()) == rmw_uds::SendResult::ConfigError)
       {
@@ -501,7 +501,7 @@ rmw_ret_t rmw_publish_serialized_message(
   if (targets) {
     for (const auto & t : *targets) {
       if (rmw_uds::send_to(
-          pub_data->context->send_socket_fd,
+          pub_data->context->send_socket,
           t.socket_path, hdr, wire.data, wire.size,
           t.label.c_str()) == rmw_uds::SendResult::ConfigError)
       {

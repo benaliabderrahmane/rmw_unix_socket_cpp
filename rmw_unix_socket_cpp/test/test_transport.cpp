@@ -19,7 +19,10 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -77,8 +80,9 @@ TEST_F(TransportTest, SendAndReceive)
   int recv_fd = rmw_uds::create_bound_socket(recv_path);
   ASSERT_GE(recv_fd, 0);
 
-  int send_fd = rmw_uds::create_send_socket();
-  ASSERT_GE(send_fd, 0);
+  rmw_uds::SendSocket sender;
+  sender.fd = rmw_uds::create_send_socket();
+  ASSERT_GE(sender.fd, 0);
 
   // Build a message
   rmw_uds::WireHeader send_hdr;
@@ -93,7 +97,7 @@ TEST_F(TransportTest, SendAndReceive)
   ASSERT_EQ(
     rmw_uds::SendResult::Ok,
     rmw_uds::send_to(
-      send_fd, recv_path, send_hdr, payload.data(), payload.size()));
+      sender, recv_path, send_hdr, payload.data(), payload.size()));
 
   // Receive
   rmw_uds::WireHeader recv_hdr;
@@ -105,7 +109,6 @@ TEST_F(TransportTest, SendAndReceive)
   EXPECT_EQ(0, recv_hdr.msg_type);
   EXPECT_EQ(payload, recv_payload);
 
-  close(send_fd);
   rmw_uds::close_socket(recv_fd, recv_path);
 }
 
@@ -168,8 +171,9 @@ TEST_F(TransportTest, RecvFromSkipsZeroLengthDatagramToRealMessage)
   int recv_fd = rmw_uds::create_bound_socket(path);
   ASSERT_GE(recv_fd, 0);
 
-  int send_fd = rmw_uds::create_send_socket();
-  ASSERT_GE(send_fd, 0);
+  rmw_uds::SendSocket sender;
+  sender.fd = rmw_uds::create_send_socket();
+  ASSERT_GE(sender.fd, 0);
 
   struct sockaddr_un addr;
   std::memset(&addr, 0, sizeof(addr));
@@ -177,7 +181,7 @@ TEST_F(TransportTest, RecvFromSkipsZeroLengthDatagramToRealMessage)
   std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
   ASSERT_EQ(
     0, sendto(
-      send_fd, nullptr, 0, 0,
+      sender.fd, nullptr, 0, 0,
       reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)));
 
   rmw_uds::WireHeader send_hdr;
@@ -187,7 +191,7 @@ TEST_F(TransportTest, RecvFromSkipsZeroLengthDatagramToRealMessage)
   send_hdr.payload_size = static_cast<uint32_t>(payload.size());
   ASSERT_EQ(
     rmw_uds::SendResult::Ok,
-    rmw_uds::send_to(send_fd, path, send_hdr, payload.data(), payload.size()));
+    rmw_uds::send_to(sender, path, send_hdr, payload.data(), payload.size()));
 
   rmw_uds::WireHeader hdr;
   std::vector<uint8_t> recv_payload;
@@ -199,7 +203,6 @@ TEST_F(TransportTest, RecvFromSkipsZeroLengthDatagramToRealMessage)
   // Nothing left: the junk was consumed, not skipped over.
   EXPECT_FALSE(rmw_uds::recv_from(recv_fd, hdr, recv_payload));
 
-  close(send_fd);
   rmw_uds::close_socket(recv_fd, path);
 }
 
@@ -207,9 +210,10 @@ TEST_F(TransportTest, MultipleMessages)
 {
   auto path = rmw_uds::make_socket_path(domain_id, "multi");
   int recv_fd = rmw_uds::create_bound_socket(path);
-  int send_fd = rmw_uds::create_send_socket();
+  rmw_uds::SendSocket sender;
+  sender.fd = rmw_uds::create_send_socket();
   ASSERT_GE(recv_fd, 0);
-  ASSERT_GE(send_fd, 0);
+  ASSERT_GE(sender.fd, 0);
 
   constexpr int N = 10;
   for (int i = 0; i < N; ++i) {
@@ -221,7 +225,7 @@ TEST_F(TransportTest, MultipleMessages)
     ASSERT_EQ(
       rmw_uds::SendResult::Ok,
       rmw_uds::send_to(
-        send_fd, path, hdr, reinterpret_cast<const uint8_t *>(&i), sizeof(i)));
+        sender, path, hdr, reinterpret_cast<const uint8_t *>(&i), sizeof(i)));
   }
 
   for (int i = 0; i < N; ++i) {
@@ -234,8 +238,150 @@ TEST_F(TransportTest, MultipleMessages)
     EXPECT_EQ(i, val);
   }
 
-  close(send_fd);
   rmw_uds::close_socket(recv_fd, path);
+}
+
+static void set_send_budget(const rmw_uds::SendSocket & sender, int bytes)
+{
+  ASSERT_EQ(0, setsockopt(sender.fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)));
+}
+
+// A peer that stops reading holds the sender's budget, whatever the queue length
+// and buffer limits of the host. It must not cost any other peer a datagram.
+TEST_F(TransportTest, APeerThatStopsReadingDoesNotSilenceTheOthers)
+{
+  const auto stopped_path = rmw_uds::make_socket_path(domain_id, "stopped");
+  const auto healthy_path = rmw_uds::make_socket_path(domain_id, "healthy");
+  const int stopped = rmw_uds::create_bound_socket(stopped_path);
+  const int healthy = rmw_uds::create_bound_socket(healthy_path);
+  rmw_uds::SendSocket sender;
+  sender.fd = rmw_uds::create_send_socket();
+  ASSERT_GE(stopped, 0);
+  ASSERT_GE(healthy, 0);
+  ASSERT_GE(sender.fd, 0);
+
+  std::vector<uint8_t> payload(1000);
+  rmw_uds::WireHeader hdr;
+  std::memset(&hdr, 0, sizeof(hdr));
+  hdr.payload_size = static_cast<uint32_t>(payload.size());
+  for (int i = 0; i < 100; ++i) {
+    set_send_budget(sender, 2304);  // room for two of these datagrams
+    hdr.sequence_number = i;
+    (void)rmw_uds::send_to(sender, stopped_path, hdr, payload.data(), payload.size());
+    ASSERT_EQ(
+      rmw_uds::SendResult::Ok,
+      rmw_uds::send_to(sender, healthy_path, hdr, payload.data(), payload.size())) << i;
+    rmw_uds::WireHeader got;
+    std::vector<uint8_t> got_payload;
+    ASSERT_TRUE(rmw_uds::recv_from(healthy, got, got_payload));
+    ASSERT_EQ(i, got.sequence_number);
+  }
+  // Datagrams sent through a replaced socket arrive like any other, in order.
+  rmw_uds::WireHeader got;
+  std::vector<uint8_t> got_payload;
+  int arrived = 0;
+  while (rmw_uds::recv_from(stopped, got, got_payload)) {
+    ASSERT_EQ(arrived++, got.sequence_number);
+  }
+  EXPECT_GT(arrived, 5) << "the peer never held more than one budget: nothing was tested";
+
+  rmw_uds::close_socket(stopped, stopped_path);
+  rmw_uds::close_socket(healthy, healthy_path);
+}
+
+// Bursts to healthy peers spend the budget too. A replaced socket on which only
+// a few datagrams are still unread is used again, or every burst would leave one
+// more descriptor open for as long as the stopped peer does not read.
+TEST_F(TransportTest, AReplacedSocketWithRoomIsUsedAgain)
+{
+  const auto stopped_path = rmw_uds::make_socket_path(domain_id, "stopped");
+  const auto healthy_path = rmw_uds::make_socket_path(domain_id, "healthy");
+  const int stopped = rmw_uds::create_bound_socket(stopped_path);
+  const int healthy = rmw_uds::create_bound_socket(healthy_path);
+  rmw_uds::SendSocket sender;
+  sender.fd = rmw_uds::create_send_socket();
+  ASSERT_GE(stopped, 0);
+  ASSERT_GE(healthy, 0);
+  ASSERT_GE(sender.fd, 0);
+
+  std::vector<uint8_t> payload(1000);
+  rmw_uds::WireHeader hdr;
+  std::memset(&hdr, 0, sizeof(hdr));
+  hdr.payload_size = static_cast<uint32_t>(payload.size());
+  auto send = [&](const std::string & path) {
+      set_send_budget(sender, 8 * 2304 / 2);  // room for eight of these datagrams
+      return rmw_uds::send_to(sender, path, hdr, payload.data(), payload.size());
+    };
+  for (int burst = 0; burst < 11; ++burst) {
+    ASSERT_EQ(rmw_uds::SendResult::Ok, send(stopped_path));
+    for (int i = 0; i < 9; ++i) {
+      ASSERT_EQ(rmw_uds::SendResult::Ok, send(healthy_path)) << burst << " " << i;
+    }
+    rmw_uds::WireHeader got;
+    std::vector<uint8_t> got_payload;
+    while (rmw_uds::recv_from(healthy, got, got_payload)) {}
+  }
+  EXPECT_LE(sender.replaced.size(), 4u);  // eleven when none is used again
+
+  rmw_uds::close_socket(stopped, stopped_path);
+  rmw_uds::close_socket(healthy, healthy_path);
+}
+
+// The unread datagrams are charged to the sending process, so there is a limit.
+TEST_F(TransportTest, WhatStoppedPeersHoldIsBounded)
+{
+  rmw_uds::SendSocket sender;
+  sender.fd = rmw_uds::create_send_socket();
+  ASSERT_GE(sender.fd, 0);
+  std::vector<uint8_t> payload(60000);
+  rmw_uds::WireHeader hdr;
+  std::memset(&hdr, 0, sizeof(hdr));
+  hdr.payload_size = static_cast<uint32_t>(payload.size());
+
+  // Enough peers to pass 40 MB with a queue length of 10, the default in a container.
+  std::vector<std::pair<int, std::string>> peers;
+  for (int i = 0; i < 100; ++i) {
+    const auto path = rmw_uds::make_socket_path(domain_id, "holder");
+    peers.emplace_back(rmw_uds::create_bound_socket(path), path);
+    ASSERT_GE(peers.back().first, 0);
+    do {
+      set_send_budget(sender, 212992);  // a stock kernel's, also on a tuned host
+    } while (rmw_uds::send_to(sender, path, hdr, payload.data(), payload.size()) ==
+      rmw_uds::SendResult::Ok);
+  }
+  auto unread = [&sender]() {
+      int64_t total = 0;
+      sender.replaced.push_back(sender.fd);
+      for (int fd : sender.replaced) {
+        int bytes = 0;
+        EXPECT_EQ(0, ioctl(fd, SIOCOUTQ, &bytes));
+        total += bytes;
+      }
+      sender.replaced.pop_back();
+      return total;
+    };
+  EXPECT_GT(unread(), 40 * 1024 * 1024);
+  EXPECT_LT(unread(), 41 * 1024 * 1024);
+
+  // Once they are read, sending works again and the old sockets are closed.
+  for (const auto & peer : peers) {
+    rmw_uds::WireHeader got;
+    std::vector<uint8_t> got_payload;
+    while (rmw_uds::recv_from(peer.first, got, got_payload)) {}
+  }
+  EXPECT_EQ(0, unread());
+  set_send_budget(sender, 2304);
+  payload.resize(1000);
+  hdr.payload_size = static_cast<uint32_t>(payload.size());
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(
+      rmw_uds::SendResult::Ok,
+      rmw_uds::send_to(sender, peers[0].second, hdr, payload.data(), payload.size()));
+  }
+  EXPECT_EQ(1u, sender.replaced.size());
+  for (const auto & peer : peers) {
+    rmw_uds::close_socket(peer.first, peer.second);
+  }
 }
 
 // Helper: write an empty file with a specific name under the test domain dir.
@@ -342,20 +488,19 @@ long read_sysctl(const char * path)
 }
 }  // namespace
 
-// rmw_init warned once per process when net.core.wmem_max or rmem_max sat
-// below the 48 MiB socket buffers transport.cpp asks for. Every ros2 CLI call
+// rmw_init warned once per process when net.core.wmem_max sat below the 48 MiB
+// socket buffer transport.cpp asks for. Every ros2 CLI call
 // then printed it, and tests that parse CLI output (ros2doctor, ros2param)
 // failed on that line. No datagram comes near those caps, as payloads from
 // SHM_PAYLOAD_THRESHOLD up go through shm, and a real EMSGSIZE is logged where
 // it happens: the check must not warn.
 TEST_F(TransportTest, SocketBufferSysctlCheckDoesNotWarn)
 {
-  constexpr long kRequested = 48 * 1024 * 1024;  // RECV_BUF_SIZE, SEND_BUF_SIZE
+  constexpr long kRequested = 48 * 1024 * 1024;  // SEND_BUF_SIZE
   const long wmax = read_sysctl("/proc/sys/net/core/wmem_max");
-  const long rmax = read_sysctl("/proc/sys/net/core/rmem_max");
-  if ((wmax < 0 || wmax >= kRequested) && (rmax < 0 || rmax >= kRequested)) {
-    GTEST_SKIP() << "net.core.wmem_max=" << wmax << " and rmem_max=" << rmax <<
-      " leave the check nothing to report on this host";
+  if (wmax < 0 || wmax >= kRequested) {
+    GTEST_SKIP() << "net.core.wmem_max=" << wmax <<
+      " leaves the check nothing to report on this host";
   }
   ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize());
   const rcutils_logging_output_handler_t previous = rcutils_logging_get_output_handler();

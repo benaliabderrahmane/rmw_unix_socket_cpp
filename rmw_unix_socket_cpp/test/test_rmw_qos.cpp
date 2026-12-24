@@ -233,7 +233,7 @@ TEST_F(QosTest, TransientLocalPublishReturnsErrorOnEMSGSIZE)
   ASSERT_EQ(
     0,
     setsockopt(
-      ctx_impl->send_socket_fd, SOL_SOCKET, SO_SNDBUF,
+      ctx_impl->send_socket.fd, SOL_SOCKET, SO_SNDBUF,
       &small_buf, sizeof(small_buf)));
 
   auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
@@ -465,7 +465,7 @@ TEST_F(QosTest, PublishReturnsErrorOnEMSGSIZE)
   ASSERT_EQ(
     0,
     setsockopt(
-      ctx_impl->send_socket_fd, SOL_SOCKET, SO_SNDBUF,
+      ctx_impl->send_socket.fd, SOL_SOCKET, SO_SNDBUF,
       &small_buf, sizeof(small_buf)));
 
   auto qos = make_qos(
@@ -512,7 +512,7 @@ TEST_F(QosTest, LargePayloadBypassesSendBuffer)
   ASSERT_EQ(
     0,
     setsockopt(
-      ctx_impl->send_socket_fd, SOL_SOCKET, SO_SNDBUF,
+      ctx_impl->send_socket.fd, SOL_SOCKET, SO_SNDBUF,
       &small_buf, sizeof(small_buf)));
 
   auto qos = make_qos(
@@ -1364,7 +1364,7 @@ TEST_F(QosTest, TransientLocalWatermarkDropsForgedDuplicate)
     std::memcpy(dgram.data(), &forged, sizeof(forged));
     std::memcpy(dgram.data() + sizeof(forged), junk, sizeof(junk));
     ASSERT_EQ(static_cast<ssize_t>(dgram.size()),
-      sendto(sub_data->context->send_socket_fd, dgram.data(), dgram.size(),
+      sendto(sub_data->context->send_socket.fd, dgram.data(), dgram.size(),
         0, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)));
   }
 

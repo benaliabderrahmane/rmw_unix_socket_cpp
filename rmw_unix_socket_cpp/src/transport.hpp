@@ -44,7 +44,7 @@ enum class SendResult { Ok, SoftDrop, ConfigError };
 // if non-null, is a human-readable peer identity (see make_peer_label) shown
 // in the drop/failure diagnostics; pass null when no identity is available.
 SendResult send_to(
-  int send_fd,
+  SendSocket & socket,
   const std::string & dest_path,
   const WireHeader & header,
   const uint8_t * payload,
