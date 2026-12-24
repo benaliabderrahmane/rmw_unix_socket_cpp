@@ -267,6 +267,13 @@ void shm_stage_abort(ShmRingWriter & ring)
   ring.reserved_cap = 0;
 }
 
+// The record area of a segment that holds one record and never another.
+static size_t single_record_area(size_t payload_size)
+{
+  return align_up(
+    sizeof(ShmRecordHeader) + payload_size, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+}
+
 std::unique_ptr<DurableShmSegment> shm_stage_durable(
   size_t domain_id,
   const uint8_t * payload,
@@ -286,16 +293,12 @@ std::unique_ptr<DurableShmSegment> shm_stage_durable(
   }
 
   // One record at offset 0; the segment holds nothing else and never grows.
-  const size_t record_bytes =
-    align_up(sizeof(ShmRecordHeader) + payload_size, SHM_RECORD_ALIGN);
-  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-  const size_t record_area = align_up(record_bytes, page);
+  const size_t record_area = single_record_area(payload_size);
   const size_t total = sizeof(ShmRingHeader) + record_area;
 
   // Each durable segment gets its own owner_id, so its name never collides
-  // with the publisher's ring or another cached message (and the reader's
-  // per-owner stale-mapping sweep treats each as a distinct ring). Mix in a
-  // time component for the same recycled-PID reason as create_segment.
+  // with the publisher's ring or another cached message. Mix in a time
+  // component for the same recycled-PID reason as create_segment.
   const int32_t pid = getpid();
   auto now = std::chrono::steady_clock::now().time_since_epoch();
   uint32_t time_component = static_cast<uint32_t>(
@@ -380,6 +383,17 @@ DurableShmSegment::~DurableShmSegment()
   }
 }
 
+// Caller holds cache.mutex. Unmaps a segment that nothing more comes from, once no
+// queued message reads it.
+static void unmap_if_done(
+  ShmReaderCache & cache, decltype(ShmReaderCache::mappings)::iterator it)
+{
+  if (it->second.superseded && it->second.pins == 0) {
+    munmap(it->second.base, it->second.size);
+    cache.mappings.erase(it);
+  }
+}
+
 // Map (or find the cached mapping of) the segment a descriptor names.
 // Returns nullptr when the segment is gone or fails validation.
 static ShmReaderCache::Mapping * map_segment(
@@ -392,28 +406,23 @@ static ShmReaderCache::Mapping * map_segment(
     return &it->second;  // hot path: integer-keyed lookup, no string work
   }
 
-  // Publisher churn accumulates mappings of rings whose names are gone
-  // (each incarnation gets a fresh name). Sweep them out when the cache has
-  // grown past a handful of publishers, so steady state pays nothing.
-  if (cache.mappings.size() >= 8) {
-    for (auto stale = cache.mappings.begin(); stale != cache.mappings.end(); ) {
-      int probe = shm_open(stale->second.shm_name.c_str(), O_RDONLY, 0);
-      if (probe < 0 && errno == ENOENT && stale->second.pins > 0) {
-        stale->second.superseded = true;  // queued messages still read it
-        ++stale;
-      } else if (probe < 0 && errno == ENOENT) {
-        munmap(stale->second.base, stale->second.size);
-        stale = cache.mappings.erase(stale);
-      } else {
-        if (probe >= 0) {
-          close(probe);
-        }
-        ++stale;
+  // A miss: its publisher is new, or has outgrown its ring. A mapping keeps the memory
+  // of a segment allocated after its publisher unlinked it, so let go of those now.
+  for (auto old = cache.mappings.begin(); old != cache.mappings.end(); ) {
+    const auto current = old++;
+    ShmReaderCache::Mapping & mapping = current->second;
+    if (!mapping.superseded) {
+      const int probe = shm_open(mapping.shm_name.c_str(), O_RDONLY, 0);
+      if (probe >= 0) {
+        close(probe);
+      } else if (errno == ENOENT) {
+        mapping.superseded = true;
       }
     }
+    unmap_if_done(cache, current);
   }
 
-  // Miss: build the segment name (only here, never on the hot hit path).
+  // Build the segment name only here, never on the hot hit path.
   std::string name = make_segment_name(
     domain_id, desc.owner_pid, desc.owner_id, desc.segment_id);
   int fd = shm_open(name.c_str(), O_RDONLY, 0);
@@ -457,29 +466,6 @@ static ShmReaderCache::Mapping * map_segment(
     return nullptr;
   }
 
-  // A new segment generation supersedes older ones from the same ring: same
-  // (owner_pid, owner_id), different segment_id. Drop those stale mappings so a
-  // long-lived subscription doesn't accumulate one mapping per growth step of
-  // every publisher it ever listened to.
-  for (auto stale = cache.mappings.begin(); stale != cache.mappings.end(); ) {
-    if (stale->first.owner_pid == desc.owner_pid &&
-      stale->first.owner_id == desc.owner_id &&
-      stale->first.segment_id != desc.segment_id)
-    {
-      if (stale->second.pins > 0) {
-        // Queued messages still read it. The publisher never writes an old
-        // generation again, so their records stay intact; the last unpin unmaps.
-        stale->second.superseded = true;
-        ++stale;
-        continue;
-      }
-      munmap(stale->second.base, stale->second.size);
-      stale = cache.mappings.erase(stale);
-    } else {
-      ++stale;
-    }
-  }
-
   ShmReaderCache::Mapping mapping;
   mapping.base = static_cast<uint8_t *>(base);
   mapping.size = static_cast<size_t>(st.st_size);
@@ -487,6 +473,7 @@ static ShmReaderCache::Mapping * map_segment(
   // copy, never the live header, which the segment's owner keeps writable.
   mapping.ring_bytes = static_cast<size_t>(header->ring_bytes);
   mapping.shm_name = std::move(name);  // kept for the liveness-probe sweep
+  mapping.superseded = mapping.ring_bytes == single_record_area(desc.payload_size);
   return &cache.mappings.emplace(key, std::move(mapping)).first->second;
 }
 
@@ -571,7 +558,9 @@ bool shm_fetch_payload(
   payload_io.assign(
     reinterpret_cast<const uint8_t *>(record + 1),
     reinterpret_cast<const uint8_t *>(record + 1) + desc.payload_size);
-  return record_unchanged(record, desc);  // false: payload_io holds torn bytes
+  const bool intact = record_unchanged(record, desc);  // false: payload_io holds torn bytes
+  unmap_if_done(cache, cache.mappings.find({desc.owner_pid, desc.owner_id, desc.segment_id}));
+  return intact;
 }
 
 bool shm_pin_payload(
@@ -597,17 +586,15 @@ bool shm_pin_payload(
   return true;
 }
 
-// Caller holds cache.mutex. The last pin of a superseded mapping unmaps it.
+// Caller holds cache.mutex.
 static void unpin_locked(ShmReaderCache & cache, const ShmPayloadDescriptor & desc)
 {
   auto it = cache.mappings.find({desc.owner_pid, desc.owner_id, desc.segment_id});
   if (it == cache.mappings.end() || it->second.pins == 0) {
     return;
   }
-  if (--it->second.pins == 0 && it->second.superseded) {
-    munmap(it->second.base, it->second.size);
-    cache.mappings.erase(it);
-  }
+  --it->second.pins;
+  unmap_if_done(cache, it);
 }
 
 bool shm_pinned_lapped(ShmReaderCache & cache, const ShmPayloadDescriptor & desc)

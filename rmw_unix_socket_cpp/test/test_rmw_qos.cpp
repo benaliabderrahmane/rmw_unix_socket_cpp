@@ -1972,6 +1972,8 @@ TEST_F(QosTest, TransientLocalBusySubscriberGetsReplacedLargeSamples)
 
   for (int i = 0; i < 5; ++i) {publish();}
   EXPECT_EQ((std::vector<int32_t>{1, 2, 3, 4, 5}), take_values(sub));
+  EXPECT_TRUE(static_cast<rmw_uds::UdsSubscription *>(sub->data)->shm_cache.mappings.empty()) <<
+    "a mapping keeps the memory of a sample that was read";
   for (int i = 0; i < 5; ++i) {publish();}
   EXPECT_EQ(5u, shm_objects(segments));
 

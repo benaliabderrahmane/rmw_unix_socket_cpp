@@ -368,6 +368,29 @@ static rmw_uds::WireHeader make_tl_header(int64_t seq)
   return hdr;
 }
 
+// Nothing more comes from the segment of a latched sample, and a mapping would keep its
+// memory allocated after the publisher has replaced the sample.
+TEST_F(ShmTransportTest, ADurableSegmentIsUnmappedOnceRead)
+{
+  const std::vector<uint8_t> payload(5000, 0x5a);  // not a whole number of pages
+  rmw_uds::ShmPayloadDescriptor desc;
+  const auto segment =
+    rmw_uds::shm_stage_durable(domain_id, payload.data(), payload.size(), desc);
+  ASSERT_NE(nullptr, segment);
+  const auto * bytes = reinterpret_cast<const uint8_t *>(&desc);
+  const std::vector<uint8_t> descriptor(bytes, bytes + sizeof(desc));
+
+  std::vector<uint8_t> copied = descriptor;
+  ASSERT_TRUE(rmw_uds::shm_fetch_payload(cache, domain_id, copied));
+  EXPECT_EQ(payload, copied);
+  EXPECT_TRUE(cache.mappings.empty()) << "after a copy";
+
+  ASSERT_TRUE(rmw_uds::shm_pin_payload(cache, domain_id, descriptor, desc));
+  EXPECT_EQ(1u, cache.mappings.size());
+  rmw_uds::shm_unpin(cache, desc);
+  EXPECT_TRUE(cache.mappings.empty()) << "after the last unpin";
+}
+
 TEST_F(ShmTransportTest, TlRingLatchAndPullRoundTrip)
 {
   rmw_uds::TlRingWriter ring;

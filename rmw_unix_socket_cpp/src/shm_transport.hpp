@@ -178,8 +178,8 @@ struct ShmReaderCache
     // (shm_pin_payload). A pinned mapping is never unmapped: a sweep that would
     // drop it marks it superseded instead, and the last unpin unmaps it.
     uint32_t pins = 0;
-    // The publisher no longer writes here (it moved to a newer generation, or
-    // its name is gone), so the records left in it can no longer be lapped.
+    // The publisher no longer writes here (its name is gone, or it is the segment
+    // of one latched sample), so the records left in it can no longer be lapped.
     bool superseded = false;
     // Newest record seq pinned from this mapping: how far the publisher is
     // known to be ahead of a queued record (the take's lap heuristic).

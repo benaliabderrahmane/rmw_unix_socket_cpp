@@ -1151,48 +1151,48 @@ TEST_F(RingTakeTest, AKeepLastOverflowReleasesItsPins)
   }
 }
 
-// A publisher destroyed while its descriptors are queued unlinks its ring. The
-// sweep that eight more mappings trigger must keep the pinned mapping (marked
-// superseded), so the queued messages are still delivered.
-TEST_F(RingTakeTest, QueuedMessagesSurviveTheSweepOfADestroyedPublisher)
+// A mapping keeps the memory of a ring allocated after its publisher has unlinked it.
+// The next new ring makes the subscription let go of it: at once, or with the last take
+// of a message that is still queued in it.
+TEST_F(RingTakeTest, TheRingOfADestroyedPublisherIsReleased)
 {
-  make_pub("/ring_take_sweep");
-  rmw_subscription_t * s = make_sub("/ring_take_sweep");
+  make_pub("/ring_take_restart");
+  rmw_subscription_t * s = make_sub("/ring_take_restart");
   ASSERT_NE(nullptr, s);
-  auto * data = static_cast<rmw_uds::UdsSubscription *>(s->data);
+  auto mapped = [s] {
+      auto * data = static_cast<rmw_uds::UdsSubscription *>(s->data);
+      std::lock_guard<std::mutex> lock(data->shm_cache.mutex);
+      return data->shm_cache.mappings.size();
+    };
+  auto take = [&](const test_msgs::msg::UnboundedSequences & sent) {
+      test_msgs::msg::UnboundedSequences got;
+      bool taken = false;
+      ASSERT_EQ(RMW_RET_OK, rmw_take(s, &got, &taken, nullptr));
+      ASSERT_TRUE(taken);
+      EXPECT_TRUE(sent.uint8_values == got.uint8_values);
+    };
+  auto send_from_a_new_publisher = [&](const test_msgs::msg::UnboundedSequences & m) {
+      ASSERT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+      pub = nullptr;
+      make_pub("/ring_take_restart");
+      publish(m);
+      drain_all();
+    };
+
   const auto a = make_msg(512 * 1024, 21);
   const auto b = make_msg(512 * 1024, 22);
+  const auto c = make_msg(64 * 1024, 23);
   publish(a);
   publish(b);
   drain_all();
-  const uint32_t gone_owner = static_cast<rmw_uds::UdsPublisher *>(pub->data)->shm_ring.owner_id;
-  ASSERT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
-  pub = nullptr;
-
-  std::vector<rmw_publisher_t *> others;
-  auto pub_opts = rmw_get_default_publisher_options();
-  for (int i = 0; i < 8; ++i) {
-    others.push_back(rmw_create_publisher(node, seq_ts, "/ring_take_sweep", &qos, &pub_opts));
-    ASSERT_NE(nullptr, others.back());
-    const auto m = make_msg(64 * 1024, static_cast<uint8_t>(i));
-    ASSERT_EQ(RMW_RET_OK, rmw_publish(others.back(), &m, nullptr));
-  }
-  drain_all();  // the queue keeps the depth-10 newest: a, b and the eight
-
-  for (const auto * sent : {&a, &b}) {
-    test_msgs::msg::UnboundedSequences got;
-    bool taken = false;
-    ASSERT_EQ(RMW_RET_OK, rmw_take(s, &got, &taken, nullptr));
-    ASSERT_TRUE(taken);
-    EXPECT_TRUE(sent->uint8_values == got.uint8_values);
-  }
-  {
-    std::lock_guard<std::mutex> lock(data->shm_cache.mutex);
-    for (auto & entry : data->shm_cache.mappings) {
-      EXPECT_NE(gone_owner, entry.first.owner_id) << "unmapped by its last take";
-    }
-  }
-  for (auto * p : others) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));}
+  send_from_a_new_publisher(c);
+  EXPECT_EQ(2u, mapped()) << "a and b are still in the old ring";
+  take(a);
+  take(b);
+  EXPECT_EQ(1u, mapped()) << "the last take releases it";
+  take(c);
+  send_from_a_new_publisher(c);
+  EXPECT_EQ(1u, mapped()) << "nothing is queued in the old ring";
   EXPECT_EQ(0u, lost(0));
 }
 
