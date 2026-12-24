@@ -110,6 +110,31 @@ static bool take_front(
   return false;
 }
 
+// take_front into a ROS message. One that cannot be decoded is lost, and the
+// next is tried: it must not fail the take, because rclpy raises that error out
+// of spin(), so one publisher with another type would end every subscriber.
+static bool take_decoded(
+  rmw_uds::UdsSubscription * sub, rmw_uds::ReceivedMessage & msg, LostAtTake & lost,
+  void * ros_message)
+{
+  auto read = [&](const uint8_t * data, size_t size) {
+      return rmw_uds::deserialize(data, size, sub->callbacks, ros_message);
+    };
+  bool ok = false;
+  while (take_front(sub, msg, lost, read, ok)) {
+    if (ok) {
+      return true;
+    }
+    RMW_UDS_LOG_ERROR_THROTTLE(
+      1000,
+      "cannot decode a message on topic '%s' (payload=%zu bytes): dropped. "
+      "Does one of its publishers use another message type?",
+      sub->topic_name.c_str(), size_t{msg.header.payload_size});
+    ++lost.count;
+  }
+  return false;
+}
+
 extern "C"
 {
 
@@ -385,31 +410,8 @@ rmw_ret_t rmw_take(
   std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
   rmw_uds::ReceivedMessage msg;
   rmw_uds::PayloadRecycler recycle{sub_data->spare_payloads, msg.payload};
-  bool ok = false;
-  if (!take_front(sub_data, msg, lost, [&](const uint8_t * data, size_t size) {
-      return rmw_uds::deserialize(data, size, sub_data->callbacks, ros_message);
-    }, ok))
-  {
+  if (!take_decoded(sub_data, msg, lost, ros_message)) {
     return RMW_RET_OK;
-  }
-
-  if (!ok) {
-    // Surface to the log too: rcl only prints the SET_ERROR_MSG string if
-    // the caller checks the return code, but a corrupted/truncated payload
-    // (e.g. silently truncated by the kernel on send) is something the
-    // operator needs to see regardless. Throttle to bound the rate.
-    RMW_UDS_LOG_ERROR_THROTTLE(
-      1000,
-      "rmw_take: CDR deserialization failed on topic '%s' (payload=%zu bytes) "
-      "— likely truncated or type mismatch with publisher",
-      sub_data->topic_name.c_str(), size_t{msg.header.payload_size});
-    char err_buf[512];
-    std::snprintf(err_buf, sizeof(err_buf),
-      "failed to deserialize message on topic '%s' (payload=%zu bytes)",
-      sub_data->topic_name.c_str(),
-      size_t{msg.header.payload_size});
-    RMW_SET_ERROR_MSG(err_buf);
-    return RMW_RET_ERROR;
   }
 
   *taken = true;
@@ -443,31 +445,8 @@ rmw_ret_t rmw_take_with_info(
   std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
   rmw_uds::ReceivedMessage msg;
   rmw_uds::PayloadRecycler recycle{sub_data->spare_payloads, msg.payload};
-  bool ok = false;
-  if (!take_front(sub_data, msg, lost, [&](const uint8_t * data, size_t size) {
-      return rmw_uds::deserialize(data, size, sub_data->callbacks, ros_message);
-    }, ok))
-  {
+  if (!take_decoded(sub_data, msg, lost, ros_message)) {
     return RMW_RET_OK;
-  }
-
-  if (!ok) {
-    // Surface to the log too: rcl only prints the SET_ERROR_MSG string if
-    // the caller checks the return code, but a corrupted/truncated payload
-    // (e.g. silently truncated by the kernel on send) is something the
-    // operator needs to see regardless. Throttle to bound the rate.
-    RMW_UDS_LOG_ERROR_THROTTLE(
-      1000,
-      "rmw_take: CDR deserialization failed on topic '%s' (payload=%zu bytes) "
-      "— likely truncated or type mismatch with publisher",
-      sub_data->topic_name.c_str(), size_t{msg.header.payload_size});
-    char err_buf[512];
-    std::snprintf(err_buf, sizeof(err_buf),
-      "failed to deserialize message on topic '%s' (payload=%zu bytes)",
-      sub_data->topic_name.c_str(),
-      size_t{msg.header.payload_size});
-    RMW_SET_ERROR_MSG(err_buf);
-    return RMW_RET_ERROR;
   }
 
   message_info->source_timestamp = msg.header.source_timestamp_ns;
@@ -532,23 +511,8 @@ rmw_ret_t rmw_take_sequence(
     // Write successes contiguously at the *taken cursor (not the loop counter):
     // a skipped failure must not leave an uninitialized hole that the consumer
     // would read as a valid message, nor push a later success past size==*taken.
-    bool ok = false;
-    if (!take_front(sub_data, msg, lost, [&](const uint8_t * data, size_t size) {
-        return rmw_uds::deserialize(
-          data, size, sub_data->callbacks, message_sequence->data[*taken]);
-      }, ok))
-    {
-      break;  // the rest of the queue was lapped in the publisher's ring
-    }
-    if (!ok) {
-      // Dropped datagram already popped from the queue — log like the other
-      // take paths so the operator sees a truncated/mismatched payload. Throttle.
-      RMW_UDS_LOG_ERROR_THROTTLE(
-        1000,
-        "rmw_take_sequence: CDR deserialization failed on topic '%s' (payload=%zu bytes) "
-        "— likely truncated or type mismatch with publisher",
-        sub_data->topic_name.c_str(), size_t{msg.header.payload_size});
-      continue;
+    if (!take_decoded(sub_data, msg, lost, message_sequence->data[*taken])) {
+      break;  // nothing left in the queue that can be delivered
     }
 
     auto & info = message_info_sequence->data[*taken];

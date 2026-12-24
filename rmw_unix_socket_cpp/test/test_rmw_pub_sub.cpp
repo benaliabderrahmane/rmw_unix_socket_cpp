@@ -459,7 +459,7 @@ TEST_F(PubSubTest, KeepLastOverflowDoesNotWarnAndKeepAllDoes)
   EXPECT_GT(g_overflow_warnings.load(), 0) << "KEEP_ALL overflow did not warn";
 }
 
-// A take that fails to deserialize still hands its buffer back: the recycle
+// A take that cannot decode its message still hands its buffer back: the recycle
 // runs on every return path, not only the successful one.
 TEST_F(PubSubTest, FailedTakeRecyclesPayload)
 {
@@ -496,12 +496,11 @@ TEST_F(PubSubTest, FailedTakeRecyclesPayload)
     bool taken = false;
     rmw_message_info_t info;
     if (with_info) {
-      EXPECT_NE(RMW_RET_OK, rmw_take_with_info(sub, &recv_msg, &taken, &info, nullptr));
+      EXPECT_EQ(RMW_RET_OK, rmw_take_with_info(sub, &recv_msg, &taken, &info, nullptr));
     } else {
-      EXPECT_NE(RMW_RET_OK, rmw_take(sub, &recv_msg, &taken, nullptr));
+      EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &recv_msg, &taken, nullptr));
     }
     EXPECT_FALSE(taken);
-    rcutils_reset_error();
     std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
     ASSERT_EQ(1u, sub_data->spare_payloads.size());
     EXPECT_GE(sub_data->spare_payloads.back().capacity(), payload.size());

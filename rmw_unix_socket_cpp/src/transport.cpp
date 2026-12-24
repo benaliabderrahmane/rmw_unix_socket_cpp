@@ -377,21 +377,19 @@ bool recv_from(
 
     std::memcpy(&header_out, recv_buf.data(), sizeof(WireHeader));
 
-    size_t payload_len = static_cast<size_t>(n) - sizeof(WireHeader);
-    if (payload_len != header_out.payload_size) {
-      // Mismatch — typically the sender's payload was larger than our
-      // recv buffer and the kernel truncated. Surface it so we can correlate
-      // with the corresponding sender-side EMSGSIZE.
+    const size_t payload_len = static_cast<size_t>(n) - sizeof(WireHeader);
+    if (payload_len < header_out.payload_size) {
+      // Not whole, so not a message. Its publisher's next one shows the gap.
       RMW_UDS_LOG_WARN_THROTTLE(
         5000,
-        "UDS recv: payload size mismatch (got %zu, header says %u) — truncating",
+        "UDS recv: payload size mismatch (got %zu, header says %u) — dropped",
         payload_len, header_out.payload_size);
-      payload_len = std::min(payload_len, static_cast<size_t>(header_out.payload_size));
+      continue;
     }
 
     payload_out.assign(
       recv_buf.data() + sizeof(WireHeader),
-      recv_buf.data() + sizeof(WireHeader) + payload_len);
+      recv_buf.data() + sizeof(WireHeader) + header_out.payload_size);
 
     return true;
   }
