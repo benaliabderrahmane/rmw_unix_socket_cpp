@@ -3,8 +3,7 @@ name: Sanitizers
 on:
   push:
     branches: [main, devel]
-  pull_request:
-    branches: [main, devel]
+  pull_request:  # into any branch: a stacked one is tested too
   workflow_dispatch:
 
 jobs:
