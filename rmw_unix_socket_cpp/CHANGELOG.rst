@@ -5,12 +5,92 @@ Changelog for package rmw_unix_socket_cpp
 Forthcoming
 -----------
 
+**Added**
+
+* **CI runs the tests that ROS 2 has for every RMW.** 131 of the 151 cases of
+  ``test_rmw_implementation`` pass, 9 skip themselves, and 11 are known gaps,
+  listed in ``ci.yml``. The tests of this package also run with queue lengths of
+  10 and 5540 messages, and a Jenkins job runs them against the ROS 2 nightly.
+* **A security policy.** ``SECURITY.md`` says how to report a vulnerability.
+
+**Changed**
+
+* **A source build is optimised by default.** Without a build type,
+  ``colcon build`` now makes a Release build.
+* **The README says what memory and queues a system needs.** Images travel
+  through ``/dev/shm``, so its size is what limits them: 64 MB in a Docker
+  container, which is too small for three Full HD cameras. A new example shares
+  memory between containers without the host.
+* **GitHub releases have no tarballs any more.** The packages come from the ROS
+  repositories.
+* **A KEEP_LAST subscription no longer logs a warning when it drops its oldest
+  message.** That is what KEEP_LAST means. ``message_lost`` still counts it.
+
 **Fixed**
 
+* **One subscriber that stops reading no longer silences the others.** Its
+  unread messages used up the send buffer that all publishers, services and
+  clients of a process share, after about 180 messages of 1 KB. Until it read
+  again, the process reached nobody, while ``publish()`` still returned OK. A
+  process can now have 40 MB unread before that happens, which one stopped
+  subscription cannot reach at the default queue length of 512. A stopped node
+  with several subscriptions to messages of tens of KB still can.
+* **A large message never arrives with bytes of two messages in it.** This
+  could happen to messages from 64 KiB up whose size varies, when a subscriber
+  was reading while the publisher wrote the next ones.
+* **A message that cannot be decoded is only lost.** One publisher with another
+  type on a topic, such as a mistyped ``ros2 topic pub``, made ``spin()`` of
+  every Python subscriber raise an error.
+* **A busy subscriber gets latched samples that were replaced meanwhile.** With
+  a publisher depth of 1 it got 1 of 5 maps of 100 KiB. A late joiner no longer
+  misses a sample that is published while it joins, and with a depth of 1 it no
+  longer gets an older sample when the newest one could not be latched.
+* **A large latched sample is sent through shared memory even when it cannot be
+  latched.** It was sent through the socket, which fails above about 400 KB.
+* **A subscriber gives back the memory of publishers that ended.** It kept up to
+  eight of their shared memory segments. In a container with 64 MB of
+  ``/dev/shm``, a Full HD camera could send nothing any more after its second
+  restart, and a latched map of 8 MB could be published only eight times, until
+  the subscriber was restarted.
+* **publish() reports a message above 4 MB that cannot be sent.** With a full
+  ``/dev/shm`` and a raised ``net.core.wmem_max`` it returned OK, and the message
+  was lost.
+* **A late joiner no longer allocates the empty part of a latched cache.** The
+  first subscriber of ``/rosout`` made the cache of every publisher grow from
+  8 KiB to 1 MiB of ``/dev/shm``.
+* **Cleanup and shutdown remove only what is dead, or their own.** Cleaning up
+  after a crashed process could remove an endpoint that had just taken its
+  place in the registry, which then received nothing. The entries of a process
+  that crashed and was not yet collected by its parent are now removed, too:
+  clients kept calling its services.
+* **A registry in use is never deleted.** A process whose version has another
+  registry layout deleted that of the running nodes, and the host was left with
+  two graphs that did not see each other. ``rmw_init`` now fails after 2 s, and
+  the log names the processes that use the domain.
+* **A child made with fork() no longer tears down its parent.** When it ended
+  normally, as after ``os.fork()`` and ``sys.exit()`` in Python, the parent went
+  on but received nothing. In the other direction, a socket that the parent
+  closed while the child still had it open could make ``rmw_wait`` use a full
+  CPU core.
+* **A process raises its soft limit of open files to the hard one.** The usual
+  soft limit of 1024 is not enough for a process with a hundred nodes. When an
+  endpoint cannot be created, the error now ends with the reason, such as "Too
+  many open files".
+* **Running out of memory while publishing returns an error.** ``rmw_publish``
+  let the C++ exception out of its C interface.
 * **Setting a new-message, request or response callback reports messages that
   still sit unread in the socket.** The call counted only the in-process queue,
   so the rest were reported a moment later by the listener thread. Messages that
   another thread was queueing at that moment are no longer reported twice.
+
+**Upgrade notes**
+
+* 0.7.1 and 0.7.0 run on the same domain, so nodes can be restarted one by one.
+  Each fix works for the processes that run 0.7.1. If a 0.7.0 process fails to
+  start at the very moment in which a 0.7.1 process creates the registry, start
+  it again.
+* ``net.core.wmem_max`` and ``net.core.rmem_max`` can go back to the defaults of
+  the system, and ``net.unix.max_dgram_qlen`` to 512.
 
 0.7.0 (2026-12-11)
 ------------------
