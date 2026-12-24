@@ -26,8 +26,8 @@ namespace rmw_uds
 {
 
 // Ensure the socket directory exists for the given domain_id.
-// Returns the directory path.
-std::string ensure_socket_dir(size_t domain_id);
+// Returns false, with errno set, when there is no usable one.
+bool ensure_socket_dir(size_t domain_id);
 
 // Create a bound SOCK_DGRAM Unix domain socket at the given path.
 // Returns fd >= 0 on success, -1 on failure.

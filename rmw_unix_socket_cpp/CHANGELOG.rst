@@ -28,6 +28,13 @@ Forthcoming
 
 **Fixed**
 
+* **Security: another user can no longer choose which files a node deletes or
+  creates.** A registry entry names a file, and any process on the domain can
+  write it. Cleaning up after a crash deleted the file it named, whatever that
+  was, with the rights of the node that cleaned up. A symbolic link in place of
+  ``/tmp/ros2_uds`` or of the directory of a domain had a similar effect.
+  Entries are no longer used to delete anything, and ``rmw_init`` refuses such a
+  link. To keep the sockets elsewhere on purpose, use a bind mount.
 * **One subscriber that stops reading no longer silences the others.** Its
   unread messages used up the send buffer that all publishers, services and
   clients of a process share, after about 180 messages of 1 KB. Until it read

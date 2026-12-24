@@ -523,9 +523,9 @@ TEST_F(BranchTest, PublishSkipsAPeerWhoseSocketIsNotADatagramSocket)
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
 }
 
-static bool shm_name_with_prefix_exists(const std::string & prefix)
+static bool name_with_prefix_exists(const std::string & where, const std::string & prefix)
 {
-  DIR * dir = opendir("/dev/shm");
+  DIR * dir = opendir(where.c_str());
   if (!dir) {
     return false;
   }
@@ -613,7 +613,7 @@ TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
   ASSERT_EQ(0, WEXITSTATUS(status));
   const std::string cache_prefix = "ros2_uds_tl_" + std::to_string(RMW_TEST_DOMAIN_ID) +
     "_" + std::to_string(pid) + "_";
-  ASSERT_TRUE(shm_name_with_prefix_exists(cache_prefix));
+  ASSERT_TRUE(name_with_prefix_exists("/dev/shm", cache_prefix));
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   rmw_init_options_t options = rmw_get_zero_initialized_init_options();
@@ -623,7 +623,7 @@ TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
   options.enclave = rcutils_strdup("/", allocator);
   ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
 
-  EXPECT_FALSE(shm_name_with_prefix_exists(cache_prefix));
+  EXPECT_FALSE(name_with_prefix_exists("/dev/shm", cache_prefix));
   rmw_node_t * node = rmw_create_node(&context, "observer", "/");
   ASSERT_NE(nullptr, node);
   size_t count = 1;
@@ -633,6 +633,64 @@ TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
   EXPECT_EQ(RMW_RET_OK, rmw_count_subscribers(node, "/crashed", &count));
   EXPECT_EQ(0u, count);
 
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(node));
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
+// A context that is already up cleans up after a process that dies later: the
+// sweep of a graph query deletes its sockets and its latched cache too. Forks
+// before this process touches rmw; the child waits for the context.
+TEST(DeadProcess, AGraphQueryDeletesItsSocketsAndLatchedCache)
+{
+  int go[2];
+  ASSERT_EQ(0, pipe(go));
+  const pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    char c;
+    _exit(read(go[0], &c, 1) == 1 && leave_endpoints_behind() ? 0 : 1);
+  }
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+  rmw_context_t context = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+  options.domain_id = RMW_TEST_DOMAIN_ID;
+  options.enclave = rcutils_strdup("/", allocator);
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
+  rmw_node_t * node = rmw_create_node(&context, "observer", "/");
+  ASSERT_NE(nullptr, node);
+
+  ASSERT_EQ(1, write(go[1], "x", 1));
+  int status = 0;
+  ASSERT_EQ(pid, waitpid(pid, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(0, WEXITSTATUS(status));
+  const std::string domain = std::to_string(RMW_TEST_DOMAIN_ID);
+  const std::string sockets = "/tmp/ros2_uds/" + domain;
+  auto left = [&]() {
+      const std::string id = "_" + std::to_string(pid) + "_";
+      std::string names;
+      for (const char * kind : {"sub", "srv", "cli", "ctl"}) {
+        names += name_with_prefix_exists(sockets, kind + id) ? std::string(kind) + " " : "";
+      }
+      const bool cache = name_with_prefix_exists("/dev/shm", "ros2_uds_tl_" + domain + id);
+      return names + (cache ? "cache" : "");
+    };
+  ASSERT_EQ("sub srv cli ctl cache", left());
+
+  // A context sweeps at most once a second.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!left().empty() && std::chrono::steady_clock::now() < deadline) {
+    size_t count = 0;
+    ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/crashed", &count));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_EQ("", left());
+
+  close(go[0]);
+  close(go[1]);
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(node));
   EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
   EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));

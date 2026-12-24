@@ -306,8 +306,8 @@ struct UdsContext
   // graph guard condition: only graph-event consumers (wait_for_service,
   // GraphListener, rosbag2) need registry wakeups now that TRANSIENT_LOCAL
   // replay is pull-based, so plain pub/sub processes never register one and a
-  // fleet launch rings ~no doorbells. Guarded by doorbell_reg_mutex; the
-  // slot's teardown unlinks the socket file (graceful or stale-PID reaper).
+  // fleet launch rings ~no doorbells. Guarded by doorbell_reg_mutex.
+  // rmw_context_fini unlinks the socket file, or the orphan sweep after a crash.
   int doorbell_fd = -1;
   std::string doorbell_path;
   std::mutex doorbell_reg_mutex;

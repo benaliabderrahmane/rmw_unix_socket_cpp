@@ -63,16 +63,42 @@ static long read_proc_int(const char * path)
   return v;
 }
 
-std::string ensure_socket_dir(size_t domain_id)
+static constexpr char SOCKET_ROOT[] = "/tmp/ros2_uds";
+
+// Open the directory /tmp/ros2_uds/<domain>, given by its last component. Both
+// levels belong to whoever ran first, who can swap either for a symlink at any
+// time: by path, a process running as root would then create and delete files
+// in a directory of that user's choice. So neither level may be a symlink, and
+// callers work relative to the descriptor. Returns -1, with errno set, if there
+// is no such directory.
+static int open_socket_dir(const std::string & domain, bool create = false)
 {
-  char dir[128];
-  std::snprintf(dir, sizeof(dir), "/tmp/ros2_uds/%zu", domain_id);
+  constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  if (create) {
+    mkdir(SOCKET_ROOT, 0777);
+  }
+  const int root = open(SOCKET_ROOT, flags);
+  if (root < 0) {
+    return -1;
+  }
+  if (create) {
+    mkdirat(root, domain.c_str(), 0777);
+  }
+  const int dir = openat(root, domain.c_str(), flags);
+  const int err = errno;
+  close(root);
+  errno = err;
+  return dir;
+}
 
-  // Create parent
-  mkdir("/tmp/ros2_uds", 0777);
-  mkdir(dir, 0777);
-
-  return std::string(dir);
+bool ensure_socket_dir(size_t domain_id)
+{
+  const int dir = open_socket_dir(std::to_string(domain_id), true);
+  if (dir < 0) {
+    return false;
+  }
+  close(dir);
+  return true;
 }
 
 int create_bound_socket(const std::string & path)
@@ -87,19 +113,31 @@ int create_bound_socket(const std::string & path)
     return -1;
   }
 
-  // Remove stale socket file
-  unlink(path.c_str());
+  // path is /tmp/ros2_uds/<domain>/<name>. bind() takes no directory
+  // descriptor, so it goes through /proc: see open_socket_dir.
+  const size_t slash = path.rfind('/');
+  const char * name = path.c_str() + slash + 1;
+  const int dir = open_socket_dir(path.substr(sizeof(SOCKET_ROOT), slash - sizeof(SOCKET_ROOT)));
+  int bound = -1;
+  if (dir >= 0) {
+    unlinkat(dir, name, 0);  // Remove stale socket file
 
-  struct sockaddr_un addr;
-  std::memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
-
-  if (bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-    const int error = errno;
+    struct sockaddr_un addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/%s", dir, name);
+    bound = bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
+  }
+  const int error = errno;
+  if (bound != 0) {
     RMW_UDS_LOG_ERROR(
       "bind('%s') failed: %s (errno=%d)",
       path.c_str(), std::strerror(error), error);
+  }
+  if (dir >= 0) {
+    close(dir);
+  }
+  if (bound != 0) {
     close(fd);
     errno = error;
     return -1;
@@ -541,11 +579,13 @@ void cleanup_orphan_socket_files(size_t domain_id)
   // Parse the PID out of the filename. If that process is not alive in our PID
   // namespace, the file is an orphan and we unlink it, as registry_cleanup_stale
   // does with its slots.
-  char dir_path[128];
-  std::snprintf(dir_path, sizeof(dir_path), "/tmp/ros2_uds/%zu", domain_id);
-
-  DIR * dir = opendir(dir_path);
+  const int dir_fd = open_socket_dir(std::to_string(domain_id));
+  if (dir_fd < 0) {
+    return;
+  }
+  DIR * dir = fdopendir(dir_fd);  // closedir closes dir_fd
   if (!dir) {
+    close(dir_fd);
     return;
   }
 
@@ -567,9 +607,7 @@ void cleanup_orphan_socket_files(size_t domain_id)
     }
 
     if (!process_is_alive(static_cast<pid_t>(pid))) {
-      char full_path[sizeof(dir_path) + sizeof(ent->d_name) + 2];
-      std::snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, ent->d_name);
-      unlink(full_path);
+      unlinkat(dir_fd, ent->d_name, 0);
     }
   }
 

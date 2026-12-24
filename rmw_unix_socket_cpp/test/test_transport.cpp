@@ -38,7 +38,7 @@ protected:
 
   void SetUp() override
   {
-    rmw_uds::ensure_socket_dir(domain_id);
+    ASSERT_TRUE(rmw_uds::ensure_socket_dir(domain_id));
   }
 };
 
@@ -443,6 +443,34 @@ TEST_F(TransportTest, CleanupOrphanFilesIgnoresUnparsableNames)
   unlink(weird1.c_str());
   unlink(weird2.c_str());
   unlink(weird3.c_str());
+}
+
+// /tmp/ros2_uds belongs to whoever ran first, who can replace a domain's
+// directory with a symlink. Nothing may be created or deleted behind it, or a
+// root process would do that in any directory they choose.
+TEST_F(TransportTest, NeverWorksBehindASymlinkedDomainDirectory)
+{
+  char victim[] = "/tmp/rmw_uds_victim_XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(victim));
+  const size_t linked = 197001;
+  const std::string link = "/tmp/ros2_uds/" + std::to_string(linked);
+  unlink(link.c_str());
+  ASSERT_EQ(0, symlink(victim, link.c_str()));
+  const std::string orphan = write_fake_sock(linked, "sub_2147483000_1.sock");
+  ASSERT_TRUE(file_exists(orphan));
+
+  EXPECT_FALSE(rmw_uds::ensure_socket_dir(linked));
+  rmw_uds::cleanup_orphan_socket_files(linked);
+  EXPECT_TRUE(file_exists(orphan)) << "a file behind the symlink was deleted";
+  const std::string path = rmw_uds::make_socket_path(linked, "sub");
+  const int fd = rmw_uds::create_bound_socket(path);
+  EXPECT_EQ(-1, fd);
+  EXPECT_FALSE(file_exists(path)) << "a socket was created behind the symlink";
+
+  if (fd >= 0) {rmw_uds::close_socket(fd, path);}
+  unlink(orphan.c_str());
+  unlink(link.c_str());
+  rmdir(victim);
 }
 
 TEST_F(TransportTest, CleanupOrphanFilesMissingDirIsNoop)

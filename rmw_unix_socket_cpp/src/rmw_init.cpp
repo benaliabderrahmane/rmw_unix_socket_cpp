@@ -13,10 +13,11 @@
 // limitations under the License.
 
 #include <sys/resource.h>
-#include <sys/stat.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cstring>
 
 #include "identifier.hpp"
 #include "listener.hpp"
@@ -189,15 +190,11 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     return RMW_RET_ERROR;
   }
 
-  // Ensure socket directory exists. ensure_socket_dir swallows mkdir errors and
-  // only returns the path, so validate the directory here (in-scope) rather than
-  // changing its signature; downstream registry/socket setup would otherwise fail
-  // with a less specific error.
-  std::string socket_dir = rmw_uds::ensure_socket_dir(domain_id);
-  struct stat dir_st;
-  if (stat(socket_dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+  if (!rmw_uds::ensure_socket_dir(domain_id)) {
     RMW_UDS_LOG_ERROR(
-      "rmw_init: socket directory '%s' is not usable", socket_dir.c_str());
+      "rmw_init: socket directory '/tmp/ros2_uds/%zu' is not usable: %s. It and "
+      "/tmp/ros2_uds must be real directories: a symlink is refused",
+      domain_id, std::strerror(errno));
     delete ctx;
     RMW_SET_ERROR_MSG("failed to create socket directory");
     return RMW_RET_ERROR;
@@ -361,18 +358,13 @@ rmw_ret_t rmw_context_fini(rmw_context_t * context)
     rmw_uds::listener_stop(ctx);
   }
   if (ctx && ctx->pid == getpid()) {  // not in a fork()ed child; see RegistryIndex::is_ours
-    // Doorbell teardown before the registry unmaps: registry_remove's slot
-    // teardown also unlinks the socket file. When the doorbell was never
-    // lazily registered there is no slot, so unlink the socket file here.
+    // Doorbell teardown before the registry unmaps. No slot when it was never
+    // lazily registered.
     if (ctx->doorbell_registry_index >= 0 && ctx->registry_ptr) {
       auto * header = rmw_uds::registry_header(ctx->registry_ptr);
       rmw_uds::registry_remove(header, ctx->doorbell_registry_index);
-    } else if (!ctx->doorbell_path.empty()) {
-      unlink(ctx->doorbell_path.c_str());
     }
-    if (ctx->doorbell_fd >= 0) {
-      close(ctx->doorbell_fd);
-    }
+    rmw_uds::close_socket(ctx->doorbell_fd, ctx->doorbell_path);
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
     delete ctx;
   }

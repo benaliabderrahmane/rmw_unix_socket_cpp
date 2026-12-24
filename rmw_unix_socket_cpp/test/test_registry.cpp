@@ -475,6 +475,46 @@ TEST_F(RegistryTest, RemoveLeavesAReusedSlotAlone)
     rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr).empty());
 }
 
+// Any process of the domain can write a slot's path, so neither a reap nor a
+// remove may delete what it names: a root process would delete any file for it.
+TEST_F(RegistryTest, NeitherReapNorRemoveDeletesWhatASlotNames)
+{
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  char file[] = "/tmp/rmw_uds_victim_XXXXXX";
+  int fd = mkstemp(file);
+  ASSERT_GE(fd, 0);
+  close(fd);
+  const char * segment = "/ros2_uds_tl_98_victim";  // the shape of a latched cache's name
+  fd = shm_open(segment, O_CREAT | O_RDWR, 0600);
+  ASSERT_GE(fd, 0);
+  close(fd);
+
+  for (const char * path : {static_cast<const char *>(file), segment}) {
+    rmw_uds::RegistryEntry entry;
+    std::memset(&entry, 0, sizeof(entry));
+    entry.type = rmw_uds::ENTRY_PUBLISHER;
+    std::strncpy(entry.socket_path, path, sizeof(entry.socket_path) - 1);
+    entry.pid = DEAD_PID;
+    ASSERT_GE(rmw_uds::registry_add(header, entry), 0);
+    rmw_uds::registry_cleanup_stale(header);
+    EXPECT_TRUE(
+      rmw_uds::registry_query(
+        header, rmw_uds::ENTRY_PUBLISHER, nullptr, nullptr, nullptr).empty());
+
+    entry.pid = getpid();
+    const auto idx = rmw_uds::registry_add(header, entry);
+    ASSERT_GE(idx, 0);
+    rmw_uds::registry_remove(header, idx);
+  }
+
+  EXPECT_EQ(0, access(file, F_OK)) << "a slot's path was unlinked";
+  fd = shm_open(segment, O_RDWR, 0);
+  EXPECT_GE(fd, 0) << "a slot's segment name was unlinked";
+  if (fd >= 0) {close(fd);}
+  unlink(file);
+  shm_unlink(segment);
+}
+
 // Fill the registry, then call registry_add again: the overflow path must
 // reclaim stale (dead-PID) slots and succeed on the retry.
 TEST_F(RegistryTest, AddReclaimsStaleSlotsOnOverflow)

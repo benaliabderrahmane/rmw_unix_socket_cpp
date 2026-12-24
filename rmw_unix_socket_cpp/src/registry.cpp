@@ -740,40 +740,21 @@ static bool claim_slot(RegistryEntrySlot * slot, uint32_t seq, uint8_t state)
 }
 
 // Best-effort tear-down of a slot we already claimed (state RESERVED). Zero out
-// the payload so the next reuse starts from a clean state, handing the path back
-// for the caller to unlink once the slot is released. Wrapped in a seqlock so any
-// reader still in the middle of a snapshot retries. The caller stores EMPTY only
-// afterwards: freeing the slot first would let a concurrent add claim it and have
-// its fresh entry wiped here.
-static void teardown_slot(
-  RegistryEntrySlot * slot,
-  char (& path_copy)[sizeof(RegistryEntrySlot::socket_path)])
+// the payload so the next reuse starts from a clean state. Wrapped in a seqlock so
+// any reader still in the middle of a snapshot retries. The caller stores EMPTY
+// only afterwards: freeing the slot first would let a concurrent add claim it and
+// have its fresh entry wiped here. The file or segment the slot's path names is
+// not deleted: any process of the domain can write that path, and a root process
+// would delete whatever it names. Owners delete their own, and the orphan sweeps
+// (cleanup_orphan_socket_files, shm_cleanup_orphan_segments) those of the dead.
+static void teardown_slot(RegistryEntrySlot * slot)
 {
   slot->seq.fetch_add(1, std::memory_order_acq_rel);
   std::atomic_thread_fence(std::memory_order_release);  // as in write_slot_payload
 
-  // Plain read: this thread owns the slot (RESERVED), so no writer can race it.
-  std::memcpy(path_copy, slot->socket_path, sizeof(path_copy));
-
   shm_store_relaxed(&slot->pid, nullptr, PAYLOAD_SIZE);
 
   slot->seq.fetch_add(1, std::memory_order_acq_rel);
-}
-
-static void unlink_torn_down_path(const char * path_copy)
-{
-  // Unlink outside the seqlock — filesystem op, doesn't need to be observable
-  // by other readers atomically. A TRANSIENT_LOCAL publisher slot names its
-  // latched-cache shm segment here (not a socket file), so a stale-PID reap
-  // reclaims the dead publisher's cache promptly instead of leaking it until
-  // the next rmw_init sweep.
-  if (path_copy[0] != '\0') {
-    if (std::strncmp(path_copy, "/ros2_uds_tl_", 13) == 0) {
-      shm_unlink(path_copy);
-    } else {
-      unlink(path_copy);
-    }
-  }
 }
 
 void registry_remove(RegistryHeader * header, RegistryIndex index)
@@ -794,14 +775,12 @@ void registry_remove(RegistryHeader * header, RegistryIndex index)
       index.slot);
     return;
   }
-  char path[sizeof(RegistryEntrySlot::socket_path)];
-  teardown_slot(slot, path);
+  teardown_slot(slot);
   if (st == ENTRY_DOORBELL) {
     set_doorbell_bit(header, static_cast<uint32_t>(index), false);  // before a re-add can set it
   }
   slot->state.store(static_cast<uint8_t>(ENTRY_EMPTY), std::memory_order_release);
   header->generation.fetch_add(1, std::memory_order_acq_rel);
-  unlink_torn_down_path(path);
   if (st != ENTRY_DOORBELL) {  // doorbell slots have no wake consumers
     ring_doorbells(header);    // strictly after the bump — see ring_doorbells
   }
@@ -907,10 +886,11 @@ static void ring_doorbells(RegistryHeader * header)
   }
 }
 
-void registry_cleanup_stale(RegistryHeader * header)
+bool registry_cleanup_stale(RegistryHeader * header)
 {
   auto * slots = registry_slots(header);
   bool reclaimed = false;
+  bool ring = false;
   // Scan only [0, high_water): over-scan is safe, under-scan is impossible.
   uint32_t hw = header->high_water_slot.load(std::memory_order_acquire);
   uint32_t max = std::min(header->max_entries, REGISTRY_MAX_ENTRIES);
@@ -950,14 +930,13 @@ void registry_cleanup_stale(RegistryHeader * header)
       continue;  // not the entry we vetted any more
     }
 
-    char path[sizeof(RegistryEntrySlot::socket_path)];
-    teardown_slot(&slots[i], path);
+    teardown_slot(&slots[i]);
     if (type == ENTRY_DOORBELL) {
       set_doorbell_bit(header, i, false);  // before a re-add can set it
     }
     slots[i].state.store(static_cast<uint8_t>(ENTRY_EMPTY), std::memory_order_release);
     header->generation.fetch_add(1, std::memory_order_acq_rel);
-    unlink_torn_down_path(path);
+    reclaimed = true;
 
     // Surface the reclaim so a crashed-node incident leaves a breadcrumb
     // in the ROS log. WARN level — this is an ungraceful exit, not routine.
@@ -972,12 +951,13 @@ void registry_cleanup_stale(RegistryHeader * header)
       snap.node_name,
       snap.topic_name[0] ? snap.topic_name : "(none)");
     if (type != ENTRY_DOORBELL) {
-      reclaimed = true;  // doorbell-only reclaims ring nobody
+      ring = true;  // doorbell-only reclaims ring nobody
     }
   }
-  if (reclaimed) {
+  if (ring) {
     ring_doorbells(header);  // strictly after the bump(s) — see ring_doorbells
   }
+  return reclaimed;
 }
 
 uint64_t registry_generation(RegistryHeader * header)

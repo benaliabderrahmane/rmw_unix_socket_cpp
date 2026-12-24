@@ -14,6 +14,8 @@
 
 #include "identifier.hpp"
 #include "registry.hpp"
+#include "shm_transport.hpp"
+#include "transport.hpp"
 #include "types.hpp"
 #include "validate.hpp"
 
@@ -85,7 +87,10 @@ static void maybe_cleanup_stale(rmw_uds::UdsContext * ctx, rmw_uds::RegistryHead
   {
     return;
   }
-  rmw_uds::registry_cleanup_stale(header);
+  if (rmw_uds::registry_cleanup_stale(header)) {
+    rmw_uds::cleanup_orphan_socket_files(ctx->domain_id);
+    rmw_uds::shm_cleanup_orphan_segments(ctx->domain_id);
+  }
 }
 
 static std::vector<rmw_uds::RegistryQueryResult> query_all(

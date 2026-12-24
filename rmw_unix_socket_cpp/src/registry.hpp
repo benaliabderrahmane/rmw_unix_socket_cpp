@@ -119,11 +119,10 @@ static_assert(offsetof(RegistryEntry, qos_depth) == 1160, "RegistryEntry layout 
 //   1. CAS (seq, state) -> (seq, RESERVED), one 64-bit step (claims removal;
 //      loses race => abort)
 //   2. seq.fetch_add(1)                  -> begin payload teardown
-//   3. copy out socket_path; zero the payload with relaxed atomic stores
+//   3. zero the payload with relaxed atomic stores
 //   4. seq.fetch_add(1)                  -> end teardown
 //   5. state.store(EMPTY, release)       -> only now is the slot reusable
 //   6. generation.fetch_add(1)
-//   7. unlink(socket_path)               -> syscall, deliberately after step 5
 //
 // Step 5 must follow the teardown, not replace step 1: a slot published as
 // EMPTY while its payload is still being erased can be claimed by a concurrent
@@ -235,7 +234,9 @@ void registry_remove(RegistryHeader * header, RegistryIndex index);
 
 // Sweep the registry, removing slots whose owning process has exited (see
 // process_is_alive). Lock-free; safe to call concurrently with add/remove.
-void registry_cleanup_stale(RegistryHeader * header);
+// Returns whether it removed any. Their sockets and latched caches are then
+// still on disk, for the orphan sweeps to delete.
+bool registry_cleanup_stale(RegistryHeader * header);
 
 // Current generation counter. Bumped on every successful add/remove.
 uint64_t registry_generation(RegistryHeader * header);
