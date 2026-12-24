@@ -13,8 +13,7 @@ sudo apt install python3-bloom python3-catkin-pkg
 
 ## Supported distros
 
-`jazzy`, `rolling`, `lyrical` — one bloom track each, matching the CI and
-release workflow matrices.
+`jazzy`, `rolling`, `lyrical` — one bloom track each, matching the CI matrix.
 
 **Not Humble.** `src/serialization.cpp` uses
 `eprosima::fastcdr::CdrVersion::DDS_CDR`, which is Fast CDR 2.x. Humble ships
@@ -76,12 +75,13 @@ catkin_prepare_release --tag-prefix v --bump minor --no-push
 git push origin devel                        # bypasses the devel ruleset: repo admins only
 gh pr create --base main --head devel --title "Release v0.6.0"
                                              # merge it with a merge commit, then:
-git push origin v0.6.0                       # release.yml builds and publishes it
+git push origin v0.6.0                       # release.yml creates the GitHub release
 bloom-release --rosdistro jazzy --track jazzy rmw_unix_socket_cpp   # once release.yml is green; per distro
 ```
 
-`--bump`: `minor` when Forthcoming has an **Added** or **Changed** entry, `patch`
-when it only fixes. The default is `patch`.
+`--bump`: `patch`, the default, when the new version runs next to the one before
+it on the same domain. Before 1.0 it may add features, too. `minor` when it does
+not, because the registry layout or the wire format changed.
 
 `--tag-prefix v` is not optional. `catkin_prepare_release` builds its tag as
 `tag_prefix + version` and the prefix defaults to empty, so without it you get
