@@ -984,7 +984,7 @@ void registry_remove_context(RegistryHeader * header, pid_t pid, uint64_t contex
     }
     const uint8_t st = snap.state.load(std::memory_order_relaxed);
     if (st != ENTRY_PUBLISHER && st != ENTRY_SUBSCRIPTION && st != ENTRY_SERVICE &&
-      st != ENTRY_CLIENT)
+      st != ENTRY_CLIENT && st != ENTRY_NODE)
     {
       continue;
     }

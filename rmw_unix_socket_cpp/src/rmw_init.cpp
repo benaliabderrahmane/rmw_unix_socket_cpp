@@ -354,9 +354,9 @@ rmw_ret_t rmw_context_fini(rmw_context_t * context)
     // Idempotent: rmw_shutdown normally joined it already, but a context
     // finalized without one must not delete ctx under a live thread.
     rmw_uds::listener_stop(ctx);
-    // Endpoints never destroyed leave the graph with their context, as DDS
-    // deletes them with the participant; otherwise they stay listed (and
-    // matched) until this process exits.
+    // Nodes and endpoints never destroyed leave the graph with their context,
+    // as DDS deletes them with the participant; otherwise they stay listed (and
+    // endpoints matched) until this process exits.
     if (ctx->registry_ptr) {
       rmw_uds::registry_remove_context(
         rmw_uds::registry_header(ctx->registry_ptr), getpid(), ctx->context_id);

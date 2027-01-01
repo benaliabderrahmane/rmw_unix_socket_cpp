@@ -151,9 +151,9 @@ TEST_F(RegistryTest, AddAndRemoveEntry)
   EXPECT_EQ(0u, results.size());
 }
 
-// rmw_context_fini drops the endpoints a context never destroyed: only that
-// context's, in this process. GID bytes 8-15 carry the context id.
-TEST_F(RegistryTest, RemoveContextDropsOnlyThatContextsEndpoints)
+// rmw_context_fini drops the nodes and endpoints a context never destroyed: only
+// that context's, in this process. GID bytes 8-15 carry the context id.
+TEST_F(RegistryTest, RemoveContextDropsOnlyThatContextsSlots)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
   const uint64_t ctx_a = 0x1111222233334444ull;
@@ -174,8 +174,8 @@ TEST_F(RegistryTest, RemoveContextDropsOnlyThatContextsEndpoints)
   ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getpid(), ctx_b, "/ctx_pub_b"), 0);
   // Same context id in another (live) process: not ours to remove.
   ASSERT_GE(add(rmw_uds::ENTRY_PUBLISHER, getppid(), ctx_a, "/ctx_pub_other_pid"), 0);
-  // Node slots carry a zero GID and stay until rmw_destroy_node.
-  ASSERT_GE(add(rmw_uds::ENTRY_NODE, getpid(), ctx_a, "/enclave"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_NODE, getpid(), ctx_a, "/enclave_a"), 0);
+  ASSERT_GE(add(rmw_uds::ENTRY_NODE, getpid(), ctx_b, "/enclave_b"), 0);
 
   rmw_uds::registry_remove_context(header, getpid(), ctx_a);
 
@@ -188,7 +188,8 @@ TEST_F(RegistryTest, RemoveContextDropsOnlyThatContextsEndpoints)
   EXPECT_EQ(0u, count(rmw_uds::ENTRY_CLIENT, "/ctx_cli_a"));
   EXPECT_EQ(1u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_b"));
   EXPECT_EQ(1u, count(rmw_uds::ENTRY_PUBLISHER, "/ctx_pub_other_pid"));
-  EXPECT_EQ(1u, count(rmw_uds::ENTRY_NODE, "/enclave"));
+  EXPECT_EQ(0u, count(rmw_uds::ENTRY_NODE, "/enclave_a"));
+  EXPECT_EQ(1u, count(rmw_uds::ENTRY_NODE, "/enclave_b"));
 }
 
 TEST_F(RegistryTest, GenerationIncrementsOnChange)

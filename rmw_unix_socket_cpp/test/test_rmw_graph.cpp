@@ -138,6 +138,39 @@ TEST_F(RmwUdsNodeTest, ContextFiniDropsItsUndestroyedEndpoints)
   EXPECT_EQ(0u, count);
 }
 
+// A node carries its context's id, so the cleanup rmw_context_fini runs finds it
+// and no other context's. The cleanup is called on its own here: the node still
+// has to be destroyed, which needs its context.
+TEST_F(RmwUdsNodeTest, ContextCleanupDropsItsNodes)
+{
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_init_options_t options2 = rmw_get_zero_initialized_init_options();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options2, allocator));
+  options2.domain_id = domain_id;
+  options2.enclave = rcutils_strdup("/", allocator);
+  ASSERT_NE(nullptr, options2.enclave);
+  rmw_context_t context2 = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options2, &context2));
+  auto * ctx2 = reinterpret_cast<rmw_uds::UdsContext *>(context2.impl);
+  rmw_node_t * node2 = rmw_create_node(&context2, "left_behind", "/test_ns");
+  ASSERT_NE(nullptr, node2);
+
+  auto * header = rmw_uds::registry_header(ctx2->registry_ptr);
+  auto count = [&](const char * name) {
+      return rmw_uds::registry_query(
+        header, rmw_uds::ENTRY_NODE, nullptr, name, "/test_ns").size();
+    };
+  EXPECT_EQ(1u, count("left_behind"));
+  rmw_uds::registry_remove_context(header, getpid(), ctx2->context_id);
+  EXPECT_EQ(0u, count("left_behind"));
+  EXPECT_EQ(1u, count("test_node"));
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(node2));
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context2));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options2));
+}
+
 // registry_cleanup_stale walks every live slot and stats /proc/<pid> for each
 // one. That is garbage collection, and it must not run on every graph query.
 //

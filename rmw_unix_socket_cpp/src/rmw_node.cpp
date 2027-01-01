@@ -81,6 +81,9 @@ rmw_node_t * rmw_create_node(
   // rmw_get_node_names_with_enclaves.
   std::strncpy(entry.topic_name, context->options.enclave ? context->options.enclave : "/",
     sizeof(entry.topic_name) - 1);
+  // No node GID exists; the context id alone, where an endpoint's GID has it,
+  // is what registry_remove_context finds the slot by.
+  std::memcpy(entry.gid + 8, &ctx->context_id, sizeof(ctx->context_id));
 
   node_data->registry_index = rmw_uds::registry_add(header, entry);
 
