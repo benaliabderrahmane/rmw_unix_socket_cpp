@@ -15,8 +15,8 @@
 // Branches of already-tested calls that no other test reaches: junk on an
 // endpoint's socket, endpoints epoll cannot watch, queued work found without a
 // new datagram, latched history deeper than the late joiner, a stale client
-// cache, C type support names, a peer socket of the wrong type, and the
-// endpoints a crashed process leaves behind.
+// cache, C type support names, a peer socket of the wrong type, a callback set
+// while out of memory, and the endpoints a crashed process leaves behind.
 
 #include "test_base.hpp"
 
@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -64,6 +65,22 @@ extern "C" int epoll_ctl(int epfd, int op, int fd, struct epoll_event * event)
     }
   }
   return real(epfd, op, fd, event);
+}
+
+// operator new interposer: once this thread has made the given number of
+// allocations, every further one throws, as when memory has run out.
+static thread_local int t_allocations_left = -1;  // -1: no limit
+void * operator new(size_t size)
+{
+  using new_fn = void * (*)(size_t);
+  static const auto real = reinterpret_cast<new_fn>(dlsym(RTLD_NEXT, "_Znwm"));
+  if (t_allocations_left == 0) {
+    throw std::bad_alloc();
+  }
+  if (t_allocations_left > 0) {
+    --t_allocations_left;
+  }
+  return real(size);
 }
 
 static void send_datagram(const std::string & path, const std::vector<uint8_t> & bytes)
@@ -276,6 +293,43 @@ TEST_F(BranchTest, EndpointsEpollCannotWatchAreDrainedByTheWait)
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, cli));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+}
+
+// Setting a callback allocates: the thread's receive buffer, the messages it
+// queues, and the listener thread and its watch. Whichever of them fails, the
+// setter returns an error, as rmw.h has no exceptions, and a later call works.
+TEST_F(BranchTest, SettingACallbackOutOfMemoryReturnsAnError)
+{
+  auto * pub = rmw_create_publisher(node, msg_ts, "/out_of_memory", &qos, &pub_opts);
+  ASSERT_NE(nullptr, pub);
+  auto * sub = rmw_create_subscription(node, msg_ts, "/out_of_memory", &qos, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+
+  std::atomic<size_t> reported{0};
+  auto count = [](const void * user_data, size_t events) {
+      *static_cast<std::atomic<size_t> *>(const_cast<void *>(user_data)) += events;
+    };
+  int failures = 0;
+  rmw_ret_t ret = RMW_RET_ERROR;
+  for (int allowed = 0; ret != RMW_RET_OK && allowed < 100; ++allowed) {
+    test_msgs::msg::BasicTypes msg;
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    reported = 0;
+    // A new thread each time: a thread keeps its receive buffer.
+    std::thread([&]() {
+        t_allocations_left = allowed;
+        ret = rmw_subscription_set_on_new_message_callback(sub, count, &reported);
+        t_allocations_left = -1;
+        rmw_reset_error();
+      }).join();
+    failures += ret != RMW_RET_OK;
+  }
+  EXPECT_EQ(RMW_RET_OK, ret);
+  EXPECT_GT(failures, 0);
+  EXPECT_EQ(take_all(sub).size(), reported.load());
+
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
 }
