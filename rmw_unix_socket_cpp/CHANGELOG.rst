@@ -89,6 +89,8 @@ Forthcoming
   still sit unread in the socket.** The call counted only the in-process queue,
   so the rest were reported a moment later by the listener thread. Messages that
   another thread was queueing at that moment are no longer reported twice.
+  Running out of memory in that call returns an error instead of ending the
+  process.
 
 **Upgrade notes**
 
