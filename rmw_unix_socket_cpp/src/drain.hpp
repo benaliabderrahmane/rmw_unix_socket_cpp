@@ -29,15 +29,16 @@
 namespace rmw_uds
 {
 
-// The request/response queue bound for KEEP_ALL services and clients. A
-// KEEP_LAST one keeps its QoS depth, as DDS does (service_queue_depth below).
+// The request/response queue bound for KEEP_ALL services and clients, and the
+// least a KEEP_LAST one keeps: a larger QoS depth raises it, a smaller one does
+// not lower it, as a dropped request leaves its caller waiting forever.
 // This is the bound rmw_wait has always applied to both queues; drain_target()
 // hands it to the take path too, so a caller that only ever calls
 // rmw_take_request() cannot grow one without limit.
 //
 // Deliberate: this makes the take path drop-oldest where it used to be
-// unbounded, so a client with more outstanding responses than its bound (its
-// depth, or this for KEEP_ALL) can lose the one it is waiting on. rclcpp
+// unbounded, so a client with more outstanding responses than its bound
+// (service_queue_depth below) can lose the one it is waiting on. rclcpp
 // always waits before it takes, and rmw_wait trims to the same bound on every
 // call, so the take path drops nothing an executor would have kept. The only
 // caller affected is one that polls rmw_take_response() and never waits - and
@@ -46,7 +47,8 @@ static constexpr size_t SERVICE_QUEUE_DEPTH = 100;
 
 inline size_t service_queue_depth(const rmw_qos_profile_t & qos)
 {
-  return qos.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL ? SERVICE_QUEUE_DEPTH : qos.depth;
+  return qos.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL ?
+         SERVICE_QUEUE_DEPTH : std::max(SERVICE_QUEUE_DEPTH, qos.depth);
 }
 
 // Everything drain_endpoint() needs to move datagrams off one endpoint's

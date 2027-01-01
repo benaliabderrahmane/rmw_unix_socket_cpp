@@ -7,8 +7,8 @@ Forthcoming
 
 **Fixed**
 
-* **KEEP_LAST services and clients keep their QoS depth** instead of 100
-  entries. KEEP_ALL keeps the 100-entry bound.
+* **KEEP_LAST services and clients keep a QoS depth above 100.** They kept 100
+  entries whatever their depth. A smaller depth and KEEP_ALL still keep 100.
 * **New-message, request and response callbacks hear only of new entries.** They
   were also told of entries an earlier callback had heard of, and of more entries
   than the queue held after an overflow. A cleared callback's credits are
