@@ -26,8 +26,8 @@ namespace rmw_uds
 {
 
 // Ensure the socket directory exists for the given domain_id.
-// Returns the directory path.
-std::string ensure_socket_dir(size_t domain_id);
+// Returns false, with errno set, when there is no usable one.
+bool ensure_socket_dir(size_t domain_id);
 
 // Create a bound SOCK_DGRAM Unix domain socket at the given path.
 // Returns fd >= 0 on success, -1 on failure.
@@ -44,7 +44,7 @@ enum class SendResult { Ok, SoftDrop, ConfigError };
 // if non-null, is a human-readable peer identity (see make_peer_label) shown
 // in the drop/failure diagnostics; pass null when no identity is available.
 SendResult send_to(
-  int send_fd,
+  SendSocket & socket,
   const std::string & dest_path,
   const WireHeader & header,
   const uint8_t * payload,
@@ -127,9 +127,6 @@ void close_socket(int fd, const std::string & path);
 // in the filename) is no longer alive in our PID namespace, and unlink them.
 // Safe to call at startup to clean up after ungraceful shutdowns.
 void cleanup_orphan_socket_files(size_t domain_id);
-
-// One-shot per-process: log at debug level if net.core.{w,r}mem_max < SO_{SND,RCV}BUF.
-void warn_if_sysctl_buffers_undersized();
 
 }  // namespace rmw_uds
 

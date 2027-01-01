@@ -24,9 +24,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <new>
 #include <mutex>
-#include <system_error>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -282,12 +282,14 @@ static rmw_ret_t listener_start(UdsContext * ctx)
   // The flag has to be set before the thread exists, or the loop condition
   // can read false and the thread exits immediately - so it is cleared again
   // if the construction throws. std::thread throws std::system_error when the
-  // process is out of threads, and this runs under an extern "C" entry point
-  // where an escaping exception is undefined behavior.
+  // process is out of threads and std::bad_alloc when it is out of memory, and
+  // this runs under an extern "C" entry point where an escaping exception is
+  // undefined behavior.
+  ctx->listener_pid = getpid();
   ctx->listener_running.store(true, std::memory_order_release);
   try {
     ctx->listener_thread = std::thread(listener_loop, ctx);
-  } catch (const std::system_error & e) {
+  } catch (const std::exception & e) {
     ctx->listener_running.store(false, std::memory_order_release);
     listener_release_fds(ctx);
     RMW_UDS_LOG_ERROR("failed to start the listener thread: %s", e.what());
@@ -297,13 +299,44 @@ static rmw_ret_t listener_start(UdsContext * ctx)
   return RMW_RET_OK;
 }
 
+bool listener_is_inherited(const UdsContext * ctx)
+{
+  return ctx->listener_running.load(std::memory_order_acquire) && ctx->listener_pid != getpid();
+}
+
+rmw_ret_t set_callback_without_listener(rmw_event_callback_t callback)
+{
+  if (!callback) {
+    return RMW_RET_OK;
+  }
+  RMW_SET_ERROR_MSG("a fork()ed child needs a context of its own to set callbacks");
+  return RMW_RET_ERROR;
+}
+
 rmw_ret_t listener_set_callback(
   UdsContext * ctx, const DrainTarget & t, uint8_t kind, void * entity,
   uint64_t uid, rmw_event_callback_t callback, const void * user_data)
 {
+  if (listener_is_inherited(ctx)) {
+    return set_callback_without_listener(callback);
+  }
   // rmw.h requires these setters to be thread-safe; see
   // listener_registration_mutex for the race this closes.
   std::lock_guard<std::recursive_mutex> registration(ctx->listener_registration_mutex);
+  // The backlog includes what is still in the socket, so queue that first -
+  // silently, as no callback is set yet. Only setters write *t.callback, and
+  // registration excludes them.
+  if (callback && !*t.callback) {
+    try {
+      if (drain_endpoint(t) > 0) {
+        signal_delivery_fds(ctx);  // a wait may be blocked on the emptied socket
+      }
+    } catch (const std::bad_alloc &) {
+      signal_delivery_fds(ctx);  // it may have queued some before it failed
+      RMW_SET_ERROR_MSG("out of memory reading the messages already received");
+      return RMW_RET_BAD_ALLOC;
+    }
+  }
   {
     std::lock_guard<std::recursive_mutex> lock(*t.callback_mutex);
     // Flush the backlog only when a callback is taking over from none. rclcpp
@@ -317,6 +350,10 @@ rmw_ret_t listener_set_callback(
     if (callback && taking_over) {
       size_t backlog = 0;
       {
+        // With no drain mid-loop, so each one either has all its entries
+        // counted here, and sees the flush, or starts after it.
+        std::lock_guard<std::mutex> drain_lock(*t.drain_mutex);
+        ++*t.callback_flushes;
         std::lock_guard<std::mutex> qlock(*t.queue_mutex);
         backlog = t.queue->size();
       }
@@ -335,9 +372,9 @@ rmw_ret_t listener_set_callback(
   // callback_mutex inside it, so acquiring them in the other order here would
   // deadlock against a drain already in flight.
   //
-  // The flush above covered the queue; the watch below covers the socket,
-  // which epoll reports level-triggered, so datagrams that arrived between the
-  // two are delivered rather than dropped or double-reported.
+  // The flush above covered what had arrived by then; the watch below covers
+  // the socket, which epoll reports level-triggered, so datagrams that arrived
+  // between the two are delivered rather than dropped or double-reported.
   if (!callback) {
     // Another callback on a subscription may still need the socket drained.
     if (!(kind == ARMED_SUBSCRIPTION &&
@@ -437,7 +474,13 @@ rmw_ret_t listener_watch(
     RMW_SET_ERROR_MSG("failed to watch the endpoint socket on the listener");
     return RMW_RET_ERROR;
   }
-  ctx->listener_targets[fd] = ArmedEntry{kind, entity, uid};
+  try {
+    ctx->listener_targets[fd] = ArmedEntry{kind, entity, uid};
+  } catch (const std::bad_alloc &) {
+    (void)epoll_ctl(ctx->listener_epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+    RMW_SET_ERROR_MSG("out of memory watching the endpoint socket on the listener");
+    return RMW_RET_BAD_ALLOC;
+  }
 
   // The socket may already hold datagrams that arrived before the callback was
   // registered. epoll is level-triggered, so the wake alone makes the listener
@@ -460,7 +503,7 @@ rmw_ret_t listener_ensure_running(UdsContext * ctx)
 
 void listener_unwatch(UdsContext * ctx, int fd)
 {
-  if (!ctx || fd < 0) {
+  if (!ctx || fd < 0 || listener_is_inherited(ctx)) {
     return;
   }
   std::lock_guard<std::mutex> lock(ctx->listener_mutex);
@@ -474,7 +517,10 @@ void listener_unwatch(UdsContext * ctx, int fd)
 
 void listener_stop(UdsContext * ctx)
 {
-  if (!ctx) {
+  // A fork()ed child has only the listener it started itself, and a thread it does not
+  // have may hold listener_mutex.
+  const pid_t self = getpid();
+  if (!ctx || (ctx->pid != self && ctx->listener_pid != self)) {
     return;
   }
   // Clear the flag and wake the thread before joining: it blocks in

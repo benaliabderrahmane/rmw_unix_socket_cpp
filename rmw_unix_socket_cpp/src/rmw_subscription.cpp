@@ -25,6 +25,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -110,6 +111,31 @@ static bool take_front(
   return false;
 }
 
+// take_front into a ROS message. One that cannot be decoded is lost, and the
+// next is tried: it must not fail the take, because rclpy raises that error out
+// of spin(), so one publisher with another type would end every subscriber.
+static bool take_decoded(
+  rmw_uds::UdsSubscription * sub, rmw_uds::ReceivedMessage & msg, LostAtTake & lost,
+  void * ros_message)
+{
+  auto read = [&](const uint8_t * data, size_t size) {
+      return rmw_uds::deserialize(data, size, sub->callbacks, ros_message);
+    };
+  bool ok = false;
+  while (take_front(sub, msg, lost, read, ok)) {
+    if (ok) {
+      return true;
+    }
+    RMW_UDS_LOG_ERROR_THROTTLE(
+      1000,
+      "cannot decode a message on topic '%s' (payload=%zu bytes): dropped. "
+      "Does one of its publishers use another message type?",
+      sub->topic_name.c_str(), size_t{msg.header.payload_size});
+    ++lost.count;
+  }
+  return false;
+}
+
 extern "C"
 {
 
@@ -164,11 +190,12 @@ rmw_subscription_t * rmw_create_subscription(
   sub_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "sub");
   sub_data->socket_fd = rmw_uds::create_bound_socket(sub_data->socket_path);
   if (sub_data->socket_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "failed to create subscription socket: %s", std::strerror(errno));
     RMW_UDS_LOG_ERROR(
       "failed to create subscription socket for topic '%s' at '%s'",
       topic_name, sub_data->socket_path.c_str());
     delete sub_data;
-    RMW_SET_ERROR_MSG("failed to create subscription socket");
     return nullptr;
   }
 
@@ -252,57 +279,47 @@ rmw_subscription_t * rmw_create_subscription(
           continue;  // same-context history is filtered exactly like live
         }
       }
-      std::vector<rmw_uds::TlPulledRecord> records;
+      // A publisher that latches during the copy can overtake it: a record that was
+      // copied has lost its segment, or a record is missing between two others. The
+      // publisher saw our registration, so what it latched meanwhile also comes as a
+      // datagram, but the older records behind the hole are only in the cache: copy
+      // again. The last try keeps what is before the hole, and the watermark stops
+      // there too, or it would drop the datagram of the missing sample.
+      std::vector<rmw_uds::ReceivedMessage> history;
       int64_t max_seq = 0;
-      bool overlapped = false;
-      if (!rmw_uds::tl_ring_pull(
-          p.socket_path, p.gid, sub_data->queue_depth, records, max_seq,
-          &overlapped))
-      {
-        continue;  // stale incarnation, empty cache, or poisoned writer: skip
-      }
-      if (overlapped) {
-        // A writer latched during the scan, so the snapshot is not
-        // point-in-time: a sequence gap may hide a sample the scan missed
-        // whose datagram is in flight to us (our slot was already visible).
-        // Keep only the contiguous prefix and let everything above the first
-        // gap arrive as datagrams — extending the watermark across the gap
-        // would silently drop the missed sample. Without overlap, a gap can
-        // only be a dead writer's poisoned slot, where the datagrams will
-        // never come: keep everything (partial history, documented).
-        size_t keep = records.size();
-        for (size_t i = 1; i < records.size(); ++i) {
-          if (records[i].sequence_number != records[i - 1].sequence_number + 1) {
-            keep = i;
-            break;
-          }
-        }
-        if (keep < records.size()) {
-          records.resize(keep);
-        }
-        max_seq = records.empty() ? 0 : records.back().sequence_number;
-        if (records.empty()) {
-          continue;  // nothing safely claimable; datagrams will deliver
-        }
-      }
-      const int64_t now_ns = system_now_ns();
-      {
-        std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
+      bool pulled = false;
+      bool hole = true;
+      for (int tries = 0; hole && tries < 5; ++tries) {
+        std::vector<rmw_uds::TlPulledRecord> records;
+        bool overlapped = false;
+        pulled = rmw_uds::tl_ring_pull(
+          p.socket_path, p.gid, sub_data->queue_depth, records, max_seq, &overlapped);
+        history.clear();
+        hole = false;
         for (auto & rec : records) {
           rmw_uds::ReceivedMessage msg;
           std::memcpy(&msg.header, rec.wire_header, sizeof(msg.header));
           msg.payload = std::move(rec.payload);
-          if (!rmw_uds::shm_resolve_incoming(
-              pull_cache, ctx->domain_id, msg.header, msg.payload))
-          {
-            // The slot was overwritten and its segment unlinked between the
-            // scan and this resolve, so the sample is not delivered here. A
-            // watermark cannot express a hole: it stops below this sequence
-            // and the rest arrives as datagrams — claiming the sequence would
-            // drop the in-flight datagram carrying that very sample.
-            max_seq = rec.sequence_number - 1;
+          // With no writer during the scan, a missing number is a sample that was
+          // never latched, or a dead writer's slot: not a hole to wait for.
+          hole = (overlapped && !history.empty() &&
+            rec.sequence_number != history.back().header.sequence_number + 1) ||
+            !rmw_uds::shm_resolve_incoming(pull_cache, ctx->domain_id, msg.header, msg.payload);
+          if (hole) {
+            max_seq = history.empty() ?
+              rec.sequence_number - 1 : int64_t{history.back().header.sequence_number};
             break;
           }
+          history.push_back(std::move(msg));
+        }
+      }
+      if (!pulled) {
+        continue;  // stale incarnation, empty cache, or poisoned writer: skip
+      }
+      const int64_t now_ns = system_now_ns();
+      {
+        std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
+        for (auto & msg : history) {
           msg.received_timestamp_ns = now_ns;
           sub_data->message_queue.push_back(std::move(msg));
           while (sub_data->message_queue.size() > sub_data->queue_depth) {
@@ -336,7 +353,7 @@ rmw_ret_t rmw_destroy_subscription(
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * sub_data = static_cast<rmw_uds::UdsSubscription *>(subscription->data);
-  if (sub_data) {
+  if (sub_data && sub_data->registry_index.is_ours()) {
     // Stop the listener watching this socket before anything is torn down.
     // listener_unwatch blocks until an in-flight drain of this subscription
     // has returned, so the delete below cannot race it.
@@ -385,31 +402,8 @@ rmw_ret_t rmw_take(
   std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
   rmw_uds::ReceivedMessage msg;
   rmw_uds::PayloadRecycler recycle{sub_data->spare_payloads, msg.payload};
-  bool ok = false;
-  if (!take_front(sub_data, msg, lost, [&](const uint8_t * data, size_t size) {
-      return rmw_uds::deserialize(data, size, sub_data->callbacks, ros_message);
-    }, ok))
-  {
+  if (!take_decoded(sub_data, msg, lost, ros_message)) {
     return RMW_RET_OK;
-  }
-
-  if (!ok) {
-    // Surface to the log too: rcl only prints the SET_ERROR_MSG string if
-    // the caller checks the return code, but a corrupted/truncated payload
-    // (e.g. silently truncated by the kernel on send) is something the
-    // operator needs to see regardless. Throttle to bound the rate.
-    RMW_UDS_LOG_ERROR_THROTTLE(
-      1000,
-      "rmw_take: CDR deserialization failed on topic '%s' (payload=%zu bytes) "
-      "— likely truncated or type mismatch with publisher",
-      sub_data->topic_name.c_str(), size_t{msg.header.payload_size});
-    char err_buf[512];
-    std::snprintf(err_buf, sizeof(err_buf),
-      "failed to deserialize message on topic '%s' (payload=%zu bytes)",
-      sub_data->topic_name.c_str(),
-      size_t{msg.header.payload_size});
-    RMW_SET_ERROR_MSG(err_buf);
-    return RMW_RET_ERROR;
   }
 
   *taken = true;
@@ -443,31 +437,8 @@ rmw_ret_t rmw_take_with_info(
   std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
   rmw_uds::ReceivedMessage msg;
   rmw_uds::PayloadRecycler recycle{sub_data->spare_payloads, msg.payload};
-  bool ok = false;
-  if (!take_front(sub_data, msg, lost, [&](const uint8_t * data, size_t size) {
-      return rmw_uds::deserialize(data, size, sub_data->callbacks, ros_message);
-    }, ok))
-  {
+  if (!take_decoded(sub_data, msg, lost, ros_message)) {
     return RMW_RET_OK;
-  }
-
-  if (!ok) {
-    // Surface to the log too: rcl only prints the SET_ERROR_MSG string if
-    // the caller checks the return code, but a corrupted/truncated payload
-    // (e.g. silently truncated by the kernel on send) is something the
-    // operator needs to see regardless. Throttle to bound the rate.
-    RMW_UDS_LOG_ERROR_THROTTLE(
-      1000,
-      "rmw_take: CDR deserialization failed on topic '%s' (payload=%zu bytes) "
-      "— likely truncated or type mismatch with publisher",
-      sub_data->topic_name.c_str(), size_t{msg.header.payload_size});
-    char err_buf[512];
-    std::snprintf(err_buf, sizeof(err_buf),
-      "failed to deserialize message on topic '%s' (payload=%zu bytes)",
-      sub_data->topic_name.c_str(),
-      size_t{msg.header.payload_size});
-    RMW_SET_ERROR_MSG(err_buf);
-    return RMW_RET_ERROR;
   }
 
   message_info->source_timestamp = msg.header.source_timestamp_ns;
@@ -532,23 +503,8 @@ rmw_ret_t rmw_take_sequence(
     // Write successes contiguously at the *taken cursor (not the loop counter):
     // a skipped failure must not leave an uninitialized hole that the consumer
     // would read as a valid message, nor push a later success past size==*taken.
-    bool ok = false;
-    if (!take_front(sub_data, msg, lost, [&](const uint8_t * data, size_t size) {
-        return rmw_uds::deserialize(
-          data, size, sub_data->callbacks, message_sequence->data[*taken]);
-      }, ok))
-    {
-      break;  // the rest of the queue was lapped in the publisher's ring
-    }
-    if (!ok) {
-      // Dropped datagram already popped from the queue — log like the other
-      // take paths so the operator sees a truncated/mismatched payload. Throttle.
-      RMW_UDS_LOG_ERROR_THROTTLE(
-        1000,
-        "rmw_take_sequence: CDR deserialization failed on topic '%s' (payload=%zu bytes) "
-        "— likely truncated or type mismatch with publisher",
-        sub_data->topic_name.c_str(), size_t{msg.header.payload_size});
-      continue;
+    if (!take_decoded(sub_data, msg, lost, message_sequence->data[*taken])) {
+      break;  // nothing left in the queue that can be delivered
     }
 
     auto & info = message_info_sequence->data[*taken];

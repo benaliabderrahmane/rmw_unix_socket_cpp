@@ -18,6 +18,9 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
+
 #include "rmw/allocators.h"
 #include "rmw/check_type_identifiers_match.h"
 #include "rmw/error_handling.h"
@@ -41,8 +44,8 @@ rmw_guard_condition_t * rmw_create_guard_condition(rmw_context_t * context)
 
   gc_data->eventfd_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (gc_data->eventfd_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("failed to create eventfd: %s", std::strerror(errno));
     delete gc_data;
-    RMW_SET_ERROR_MSG("failed to create eventfd");
     return nullptr;
   }
 

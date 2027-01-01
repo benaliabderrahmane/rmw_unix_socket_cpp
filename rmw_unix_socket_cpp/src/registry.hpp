@@ -24,6 +24,7 @@
 
 #include <pthread.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include "rmw/types.h"
 
@@ -115,19 +116,23 @@ static_assert(offsetof(RegistryEntry, qos_depth) == 1160, "RegistryEntry layout 
 // torn copy. Relaxed is enough; the fences and seq give the ordering.
 //
 // Protocol (remove):
-//   1. CAS state <current> -> RESERVED   (claims removal; loses race => abort)
+//   1. CAS (seq, state) -> (seq, RESERVED), one 64-bit step (claims removal;
+//      loses race => abort)
 //   2. seq.fetch_add(1)                  -> begin payload teardown
-//   3. copy out socket_path; zero the payload with relaxed atomic stores
+//   3. zero the payload with relaxed atomic stores
 //   4. seq.fetch_add(1)                  -> end teardown
 //   5. state.store(EMPTY, release)       -> only now is the slot reusable
 //   6. generation.fetch_add(1)
-//   7. unlink(socket_path)               -> syscall, deliberately after step 5
 //
 // Step 5 must follow the teardown, not replace step 1: a slot published as
 // EMPTY while its payload is still being erased can be claimed by a concurrent
 // add, whose fresh payload the teardown then zeroes and whose live socket it
 // unlinks — leaving a slot with a valid type but an empty node_name that
 // cleanup_stale can never reclaim (it skips pid == 0).
+//
+// Step 1 must compare seq as well as state: every add and remove advances seq, so
+// the pair names one entry. State alone also matches a live endpoint that took the
+// slot over since the remover looked at it.
 //
 // All atomics are lock-free + address-free (std::atomic<u8/u32>::is_always_lock_free
 // is true on every Linux target we support), so they work across process
@@ -192,7 +197,8 @@ static_assert(offsetof(RegistryHeader, max_entries) == 4, "RegistryHeader layout
 static_assert(offsetof(RegistryHeader, generation) == 8, "RegistryHeader layout changed");
 static_assert(offsetof(RegistryHeader, init_mutex) == 16, "RegistryHeader layout changed");
 
-// Open or create the shared memory registry for the given domain_id.
+// Open or create the shared memory registry for the given domain_id, and share
+// its flock until registry_close, so that no build with another layout deletes it.
 // Returns fd >= 0 on success, sets *out_ptr and *out_size.
 int registry_open(
   size_t domain_id, void ** out_ptr, size_t * out_size);
@@ -200,19 +206,37 @@ int registry_open(
 // Close the shared memory registry.
 void registry_close(int fd, void * ptr, size_t size);
 
+// What registry_add returns: the slot index (-1: none), the seq that tells this
+// entry from a later one in the same slot, and the process that added it.
+struct RegistryIndex
+{
+  int32_t slot = -1;
+  uint32_t seq = 0;
+  pid_t pid = 0;
+  operator int32_t() const {return slot;}
+
+  // False for the copy of an endpoint that a fork()ed child inherits. Its slot,
+  // files, rings and epoll watch are the parent's, and threads the child does not
+  // have may hold its mutexes: the child must not tear it down.
+  bool is_ours() const {return pid == getpid();}
+};
+
 // Add an entry. Lock-free. Returns slot index or -1 if no slot is free (after
 // attempting to reclaim stale slots) or its pages cannot be committed: a full
 // /dev/shm, or MADV_POPULATE_WRITE refused in a mapping the open did not commit
 // whole.
-int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry);
+RegistryIndex registry_add(RegistryHeader * header, const RegistryEntry & entry);
 
-// Remove an entry by index. Lock-free. No-op if index is out of range or
-// the slot is already empty.
-void registry_remove(RegistryHeader * header, int32_t index);
+// Remove the entry that registry_add returned `index` for. Lock-free. No-op if index
+// is out of range. If the slot holds another entry by now, or none, another process
+// took this one for dead: nothing is touched, and a warning says so.
+void registry_remove(RegistryHeader * header, RegistryIndex index);
 
-// Sweep the registry, removing slots whose owning PID is no longer alive
-// (per /proc/<pid>). Lock-free; safe to call concurrently with add/remove.
-void registry_cleanup_stale(RegistryHeader * header);
+// Sweep the registry, removing slots whose owning process has exited (see
+// process_is_alive). Lock-free; safe to call concurrently with add/remove.
+// Returns whether it removed any. Their sockets and latched caches are then
+// still on disk, for the orphan sweeps to delete.
+bool registry_cleanup_stale(RegistryHeader * header);
 
 // Current generation counter. Bumped on every successful add/remove.
 uint64_t registry_generation(RegistryHeader * header);

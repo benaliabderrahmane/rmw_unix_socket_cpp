@@ -3,13 +3,12 @@ name: CI
 on:
   push:
     branches: [main, devel]
-  pull_request:
-    branches: [main, devel]
+  pull_request:  # into any branch: a stacked one is tested too
   workflow_dispatch:
 
 jobs:
   build-and-test:
-    name: build & test (${{ matrix.ros_distro }}, ${{ matrix.runner }})
+    name: build & test (${{ matrix.ros_distro }}, ${{ matrix.runner }}, queue ${{ matrix.qlen }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -18,11 +17,36 @@ jobs:
         # x86_64 and aarch64, on real arm64 hardware: x86's stronger memory
         # ordering (QEMU on x86 included) hides a missing fence in the shm code.
         runner: [ubuntu-latest, ubuntu-24.04-arm]
+        # net.unix.max_dgram_qlen: how many unread messages a socket holds.
+        # 512 on a host with systemd, 10 in a container with a network of its
+        # own, 5540 in systemd's main branch since December 2026. Some faults
+        # show with only one of them.
+        qlen: [512]
+        include:
+          - {ros_distro: jazzy, runner: ubuntu-latest, qlen: 10}
+          - {ros_distro: jazzy, runner: ubuntu-latest, qlen: 5540}
     container:
       image: ros:${{ matrix.ros_distro }}-ros-base
       # Docker's default 64 MB /dev/shm, as on build.ros2.org: on Linux 5.14+
       # the registry takes only the pages it uses.
+      options: --sysctl net.unix.max_dgram_qlen=${{ matrix.qlen }}
     steps:
+      - name: Print the kernel settings
+        shell: bash
+        run: |
+          # The other setting that hides faults, net.core.wmem_max, is not in
+          # /proc of every container. So ask a socket for too much.
+          echo "net.unix.max_dgram_qlen = $(cat /proc/sys/net/unix/max_dgram_qlen)"
+          python3 - <<'PY'
+          from socket import AF_UNIX, SO_SNDBUF, SOCK_DGRAM, SOL_SOCKET, socket
+          s = socket(AF_UNIX, SOCK_DGRAM)
+          s.setsockopt(SOL_SOCKET, SO_SNDBUF, 2**30)
+          wmem_max = s.getsockopt(SOL_SOCKET, SO_SNDBUF) // 2
+          print(f'net.core.wmem_max = {wmem_max}')
+          if wmem_max != 212992:
+              print('::warning::These are not the default send buffers of Linux (212992)')
+          PY
+
       - name: Install build prerequisites
         shell: bash
         run: |
@@ -99,9 +123,78 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-logs-${{ matrix.ros_distro }}-${{ matrix.runner }}
+          name: test-logs-${{ matrix.ros_distro }}-${{ matrix.runner }}-${{ matrix.qlen }}
           path: log/
           retention-days: 7
+
+  upstream-tests:
+    name: upstream RMW tests (rolling)
+    runs-on: ubuntu-latest
+    container:
+      image: ros:rolling-ros-base
+    steps:
+      - name: Install build prerequisites
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git \
+            python3-colcon-common-extensions \
+            python3-rosdep
+
+      - uses: actions/checkout@v4
+
+      # What ROS 2 expects of every RMW. Pinned, so that only a change here can
+      # change the result. Move it to a newer commit now and then.
+      - uses: actions/checkout@v4
+        with:
+          repository: ros2/rmw_implementation
+          ref: c8d1a874377d2360df995ac6aef9ebd3dbce990a  # 3.2.5
+          path: upstream
+
+      - name: Resolve package dependencies
+        shell: bash
+        run: |
+          apt-get -y upgrade  # see build-and-test
+          rosdep update --rosdistro=rolling
+          rosdep install --from-paths rmw_unix_socket_cpp upstream/test_rmw_implementation \
+            --ignore-src -r -y --rosdistro=rolling
+
+      - name: Build
+        shell: bash
+        run: |
+          source /opt/ros/rolling/setup.bash
+          colcon build --paths rmw_unix_socket_cpp \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          # In a second step: it makes one set of tests per installed RMW.
+          source install/setup.bash
+          colcon build --paths upstream/test_rmw_implementation \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release
+
+      - name: Test
+        shell: bash
+        run: |
+          source install/setup.bash
+          known_failures=(
+            # One callback per batch of untaken changes: DESIGN.md, "QoS status events"
+            TestEvent.basic_publisher_matched_event
+            TestEvent.basic_subscription_matched_event
+            # The clients and servers of a service: #87
+            TestGraphAPI.get_clients_info_by_service_with_bad_arguments
+            TestGraphAPI.get_servers_info_by_service_with_bad_arguments
+            # QoS-aware matching, its events, and the QoS that a system default stands for: #92
+            TestPublisher.get_actual_qos_from_system_defaults
+            TestPublisherUse.count_mismatched_subscriptions
+            TestQoSProfilesAreCompatible.invalid_input
+            TestSubscription.get_actual_qos_from_system_defaults
+            TestWaitSetSharedEntity.guard_condition_in_two_wait_sets
+            TestWaitSetSharedEntity.subscription_in_two_wait_sets
+            TestWaitSetUse.rmw_wait
+          )
+          export GTEST_FILTER="-$(IFS=:; echo "${known_failures[*]}")"
+          colcon test --paths upstream/test_rmw_implementation \
+            --event-handlers console_direct+ --return-code-on-test-failure \
+            --ctest-args -R rmw_unix_socket_cpp
 
   release-metadata:
     name: release metadata

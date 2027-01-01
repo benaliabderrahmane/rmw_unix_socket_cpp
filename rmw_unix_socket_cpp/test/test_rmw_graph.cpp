@@ -103,7 +103,7 @@ TEST_F(RmwUdsGraphThrottleTest, GraphQueryThrottlesStaleCleanup)
   // how recently rmw_init dated its own sweep.
   nd->context->last_cleanup_ns.store(
     steady_ns() - 2 * 1000000000LL, std::memory_order_relaxed);
-  const int32_t first = add_ghost("ghost_first");
+  const auto first = add_ghost("ghost_first");
   ASSERT_GE(first, 0);
   EXPECT_FALSE(graph_lists("ghost_first")) <<
     "the first graph query should still reclaim dead slots";
@@ -114,7 +114,7 @@ TEST_F(RmwUdsGraphThrottleTest, GraphQueryThrottlesStaleCleanup)
 
   // A second dead slot added now must survive: the sweep is throttled, so the
   // very next query does not pay for another full stat() pass.
-  const int32_t second = add_ghost("ghost_second");
+  const auto second = add_ghost("ghost_second");
   ASSERT_GE(second, 0);
   EXPECT_TRUE(graph_lists("ghost_second")) <<
     "cleanup_stale ran again right away; the throttle is not in effect";

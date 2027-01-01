@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include "test_msgs/msg/basic_types.hpp"
+#include "test_msgs/msg/strings.hpp"
 
 #include "rmw/error_handling.h"
 #include "rmw/event.h"
@@ -1335,6 +1336,100 @@ TEST_F(EventTest, AnUnresolvableDescriptorAlreadyCountedIsNotCountedAgain)
   EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
 }
 
+// A publisher with another type on the topic sends messages that cannot be
+// decoded. Each is one lost message and the take goes on to the next: rclpy
+// raises an error from a take out of spin(), which would end the subscriber.
+TEST_F(EventTest, AMessageThatCannotBeDecodedIsLost)
+{
+  auto strings = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::Strings>();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * string_sub = rmw_create_subscription(node, strings, "/event_test_topic", &qos, &sub_opts);
+  auto * string_pub = rmw_create_publisher(node, strings, "/event_test_topic", &qos, &pub_opts);
+  ASSERT_NE(nullptr, string_sub);
+  ASSERT_NE(nullptr, string_pub);
+  rmw_event_t ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&ev, string_sub, RMW_EVENT_MESSAGE_LOST));
+
+  test_msgs::msg::BasicTypes wrong;
+  wrong.bool_value = true;  // with the next two: a string length of 16 MB
+  wrong.byte_value = 255;
+  wrong.char_value = 255;
+  test_msgs::msg::Strings got;
+  rmw_message_info_t info = rmw_get_zero_initialized_message_info();
+  bool taken = false;
+  auto take_one = [&](int kind) {
+      if (kind == 0) {
+        return rmw_take(string_sub, &got, &taken, nullptr);
+      }
+      if (kind == 1) {
+        return rmw_take_with_info(string_sub, &got, &taken, &info, nullptr);
+      }
+      void * messages[1] = {&got};
+      rmw_message_sequence_t message_seq = rmw_get_zero_initialized_message_sequence();
+      message_seq.data = messages;
+      message_seq.capacity = 1;
+      rmw_message_info_sequence_t info_seq = rmw_get_zero_initialized_message_info_sequence();
+      info_seq.data = &info;
+      info_seq.capacity = 1;
+      size_t count = 0;
+      const rmw_ret_t ret =
+        rmw_take_sequence(string_sub, 1, &message_seq, &info_seq, &count, nullptr);
+      taken = count == 1;
+      return ret;
+    };
+  for (int kind = 0; kind < 3; ++kind) {
+    SCOPED_TRACE(kind);
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &wrong, nullptr));
+    EXPECT_EQ(RMW_RET_OK, take_one(kind));
+    EXPECT_FALSE(taken);
+
+    test_msgs::msg::Strings right;
+    right.string_value = "message " + std::to_string(kind);
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &wrong, nullptr));
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(string_pub, &right, nullptr));
+    EXPECT_EQ(RMW_RET_OK, take_one(kind));
+    ASSERT_TRUE(taken);
+    EXPECT_EQ(right.string_value, got.string_value);
+  }
+  rmw_message_lost_status_t st{};
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));
+  EXPECT_EQ(6u, st.total_count);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, string_pub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, string_sub));
+}
+
+// A datagram shorter than its header says is dropped at the socket. The gap
+// check counts it when its publisher's next message arrives: once, not twice.
+TEST_F(EventTest, ATruncatedDatagramIsLostOnce)
+{
+  auto * data = static_cast<rmw_uds::UdsSubscription *>(sub->data);
+  rmw_uds::WireHeader hdr{};
+  hdr.gid[0] = 0xEE;  // a publisher this subscription has never heard from
+  const uint8_t payload[100] = {0, 1};  // CDR, little endian, all zeros
+  for (const int64_t seq : {1, 2, 3}) {
+    hdr.sequence_number = seq;
+    hdr.payload_size = sizeof(payload);
+    const size_t sent = seq == 2 ? sizeof(payload) / 2 : sizeof(payload);
+    ASSERT_TRUE(send_raw(data->socket_path, hdr, payload, sent));
+  }
+  rmw_event_t ev = rmw_get_zero_initialized_event();
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_event_init(&ev, sub, RMW_EVENT_MESSAGE_LOST));
+  int delivered = 0;
+  test_msgs::msg::BasicTypes got;
+  for (bool taken = true; taken; delivered += taken) {
+    ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &got, &taken, nullptr));
+  }
+  EXPECT_EQ(2, delivered);
+  rmw_message_lost_status_t st{};
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take_event(&ev, &st, &taken));
+  EXPECT_EQ(1u, st.total_count);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&ev));
+}
+
 // A status callback that takes on its own subscription, as the callback rules
 // allow: it publishes, so its take drains a message and notifies under
 // callback_mutex.
@@ -1579,12 +1674,12 @@ protected:
     filler.pid = getpid();
     std::strncpy(filler.node_name, "filler", sizeof(filler.node_name) - 1);
     for (int i = 0; i < 2; ++i) {
-      const int32_t idx = rmw_uds::registry_add(header(), filler);
+      const auto idx = rmw_uds::registry_add(header(), filler);
       ASSERT_GE(idx, 0);
       fillers.push_back(idx);
     }
     header()->max_entries = header()->high_water_slot.load();
-    for (int32_t idx; (idx = rmw_uds::registry_add(header(), filler)) >= 0; ) {
+    for (rmw_uds::RegistryIndex idx; (idx = rmw_uds::registry_add(header(), filler)) >= 0; ) {
       fillers.push_back(idx);
     }
   }
@@ -1613,7 +1708,7 @@ protected:
     return false;
   }
 
-  std::vector<int32_t> fillers;
+  std::vector<rmw_uds::RegistryIndex> fillers;
 };
 
 // A matched callback registered while the registry is full gets no doorbell.

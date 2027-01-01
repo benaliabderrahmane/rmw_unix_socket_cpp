@@ -18,13 +18,19 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
 #include <chrono>
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -32,6 +38,7 @@
 #include "test_msgs/msg/unbounded_sequences.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
+#include "rmw/error_handling.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
@@ -233,7 +240,7 @@ TEST_F(QosTest, TransientLocalPublishReturnsErrorOnEMSGSIZE)
   ASSERT_EQ(
     0,
     setsockopt(
-      ctx_impl->send_socket_fd, SOL_SOCKET, SO_SNDBUF,
+      ctx_impl->send_socket.fd, SOL_SOCKET, SO_SNDBUF,
       &small_buf, sizeof(small_buf)));
 
   auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
@@ -307,6 +314,120 @@ TEST_F(QosTest, TransientLocalLargeMessageNotLatchedWhenShmUnavailable)
   auto _r0 [[maybe_unused]] = rmw_destroy_subscription(node, late_sub);
   auto _r1 [[maybe_unused]] = rmw_destroy_subscription(node, live_sub);
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// Creates a publisher whose latched cache cannot be made: the soft fd limit is the
+// lowest free fd during the create, so tl_ring_create's shm_open fails with EMFILE.
+// An endpoint of the same type must exist already: loading the type support opens files.
+static rmw_publisher_t * create_publisher_without_latched_cache(
+  const rmw_node_t * node, const rosidl_message_type_support_t * ts, const char * topic,
+  const rmw_qos_profile_t & qos)
+{
+  rlimit saved;
+  const int lowest = open("/dev/null", O_RDONLY);
+  if (lowest < 0 || getrlimit(RLIMIT_NOFILE, &saved) != 0) {
+    return nullptr;
+  }
+  close(lowest);
+  rlimit tight = saved;
+  tight.rlim_cur = static_cast<rlim_t>(lowest);
+  const auto opts = rmw_get_default_publisher_options();
+  rmw_publisher_t * pub = nullptr;
+  if (setrlimit(RLIMIT_NOFILE, &tight) == 0) {
+    pub = rmw_create_publisher(node, ts, topic, &qos, &opts);
+    setrlimit(RLIMIT_NOFILE, &saved);
+  }
+  return pub;
+}
+
+TEST_F(QosTest, TransientLocalLargeSampleWithoutLatchedCache)
+{
+  // A TRANSIENT_LOCAL publisher with no latched cache sends a sample above the send
+  // buffer as a volatile publish does, through its shm ring, not inline (EMSGSIZE).
+  auto * ctx_impl = reinterpret_cast<rmw_uds::UdsContext *>(context.impl);
+  int small_buf = 2048;
+  ASSERT_EQ(
+    0,
+    setsockopt(
+      ctx_impl->send_socket.fd, SOL_SOCKET, SO_SNDBUF,
+      &small_buf, sizeof(small_buf)));
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto live = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  auto sub_opts = rmw_get_default_subscription_options();
+
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(100 * 1024);
+  for (size_t i = 0; i < msg.uint8_values.size(); ++i) {
+    msg.uint8_values[i] = static_cast<uint8_t>((i * 7 + 1) & 0xFF);
+  }
+  std::vector<uint8_t> bytes(128 * 1024);
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+  }
+  rmw_serialized_message_t serialized = rmw_get_zero_initialized_serialized_message();
+  serialized.buffer = bytes.data();
+  serialized.buffer_length = bytes.size();
+  serialized.buffer_capacity = bytes.size();
+  serialized.allocator = rcutils_get_default_allocator();
+
+  const auto qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
+  auto * sub = rmw_create_subscription(node, seq_ts, "/tl_no_cache", &live, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+  auto * pub = create_publisher_without_latched_cache(node, seq_ts, "/tl_no_cache", qos);
+  ASSERT_NE(nullptr, pub);
+  auto * pub_data = static_cast<rmw_uds::UdsPublisher *>(pub->data);
+  EXPECT_EQ(nullptr, pub_data->tl_ring.base) << "the latched cache was created";
+
+  EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  test_msgs::msg::UnboundedSequences recv;
+  bool taken = false;
+  EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+  EXPECT_TRUE(taken);
+  EXPECT_EQ(msg.uint8_values, recv.uint8_values);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_publish_serialized_message(pub, &serialized, nullptr));
+  rmw_serialized_message_t received = rmw_get_zero_initialized_serialized_message();
+  ASSERT_EQ(RMW_RET_OK, rmw_serialized_message_init(&received, 0, &serialized.allocator));
+  taken = false;
+  EXPECT_EQ(RMW_RET_OK, rmw_take_serialized_message(sub, &received, &taken, nullptr));
+  EXPECT_TRUE(taken);
+  EXPECT_EQ(
+    bytes, std::vector<uint8_t>(received.buffer, received.buffer + received.buffer_length));
+  EXPECT_EQ(RMW_RET_OK, rmw_serialized_message_fini(&received));
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+}
+
+TEST_F(QosTest, TransientLocalUnlatchedSampleWithoutSubscriberSkipsRing)
+{
+  // A sample that is not latched and has no subscriber to go to is not staged in the
+  // publisher's shm ring, so the ring is never created.
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto live = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  const auto qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
+  // Loads the type support for the create below. A publisher, so not a recipient.
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * other = rmw_create_publisher(node, seq_ts, "/tl_no_recipient", &live, &pub_opts);
+  ASSERT_NE(nullptr, other);
+  auto * pub = create_publisher_without_latched_cache(node, seq_ts, "/tl_no_recipient", qos);
+  ASSERT_NE(nullptr, pub);
+  auto * pub_data = static_cast<rmw_uds::UdsPublisher *>(pub->data);
+  ASSERT_EQ(nullptr, pub_data->tl_ring.base) << "the latched cache was created";
+
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(rmw_uds::SHM_PAYLOAD_THRESHOLD);
+  EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  EXPECT_EQ(nullptr, pub_data->shm_ring.base) << "the sample was staged in the shm ring";
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, other));
 }
 
 TEST_F(QosTest, VolatileLargeMessageInlineFallbackWhenShmUnavailable)
@@ -465,7 +586,7 @@ TEST_F(QosTest, PublishReturnsErrorOnEMSGSIZE)
   ASSERT_EQ(
     0,
     setsockopt(
-      ctx_impl->send_socket_fd, SOL_SOCKET, SO_SNDBUF,
+      ctx_impl->send_socket.fd, SOL_SOCKET, SO_SNDBUF,
       &small_buf, sizeof(small_buf)));
 
   auto qos = make_qos(
@@ -501,6 +622,38 @@ TEST_F(QosTest, PublishReturnsErrorOnEMSGSIZE)
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
 }
 
+// With /dev/shm full, the socket refuses 5 MB with EMSGSIZE, or with ENOBUFS on a host
+// whose net.core.wmem_max was raised. Some kernels then do send it, as on GitHub's ARM
+// machines. Either way publish() must not return OK for a message that is lost.
+TEST_F(QosTest, PublishReturnsErrorWhenOnlyShmCouldCarryTheMessage)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * pub = rmw_create_publisher(node, seq_ts, "/no_shm", &qos, &pub_opts);
+  auto * sub = rmw_create_subscription(node, seq_ts, "/no_shm", &qos, &sub_opts);
+  ASSERT_TRUE(pub && sub);
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(5 * 1024 * 1024);
+
+  setenv("RMW_UDS_TEST_FORCE_SHM_FAILURE", "1", 1);
+  const rmw_ret_t ret = rmw_publish(pub, &msg, nullptr);
+  unsetenv("RMW_UDS_TEST_FORCE_SHM_FAILURE");
+  rmw_reset_error();
+
+  test_msgs::msg::UnboundedSequences recv;
+  bool taken = false;
+  EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+  EXPECT_EQ(taken ? RMW_RET_OK : RMW_RET_ERROR, ret);
+  EXPECT_EQ(taken ? msg.uint8_values.size() : 0u, recv.uint8_values.size());
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+}
+
 TEST_F(QosTest, LargePayloadBypassesSendBuffer)
 {
   // Same shrunken SO_SNDBUF, but a payload above SHM_PAYLOAD_THRESHOLD:
@@ -512,7 +665,7 @@ TEST_F(QosTest, LargePayloadBypassesSendBuffer)
   ASSERT_EQ(
     0,
     setsockopt(
-      ctx_impl->send_socket_fd, SOL_SOCKET, SO_SNDBUF,
+      ctx_impl->send_socket.fd, SOL_SOCKET, SO_SNDBUF,
       &small_buf, sizeof(small_buf)));
 
   auto qos = make_qos(
@@ -1310,6 +1463,79 @@ TEST_F(QosTest, TransientLocalConcurrentPublishChurnStress)
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
 }
 
+// A subscription that joins while its publisher is latching gets what a late joiner
+// is owed, the last `depth` samples, and then every later one: no hole where the
+// publisher overtook the copy. Both threads share one CPU, so that happens each time
+// the joining one loses it in the middle of the copy. Small samples sit in the cache's
+// slots, the others in segments of their own.
+TEST_F(QosTest, TransientLocalJoinDuringABurstLeavesNoHole)
+{
+  auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  constexpr int32_t depth = 8;
+  constexpr int32_t burst = 10;  // what a stopped reader's socket holds at the least
+  const auto pub_qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, depth);
+  const auto sub_qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 100);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+
+  struct Affinity
+  {
+    cpu_set_t set;
+    ~Affinity() {sched_setaffinity(0, sizeof(set), &set);}
+  } original;
+  ASSERT_EQ(0, sched_getaffinity(0, sizeof(original.set), &original.set));
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(sched_getcpu(), &one);
+  ASSERT_EQ(0, sched_setaffinity(0, sizeof(one), &one));
+
+  for (const size_t bytes : {size_t{4}, size_t{4096}}) {
+    auto * pub = rmw_create_publisher(node, seq_ts, "/burst", &pub_qos, &pub_opts);
+    ASSERT_NE(nullptr, pub);
+    int32_t value = 0;
+    auto publish = [&](int32_t count) {
+        test_msgs::msg::UnboundedSequences m;
+        m.uint8_values.resize(bytes);
+        for (int32_t i = 0; i < count; ++i) {
+          m.int32_values = {++value};
+          EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &m, nullptr));
+        }
+      };
+    publish(depth);
+    int holes = 0;
+    int shorter = 0;
+    for (int round = 0; round < 400; ++round) {
+      std::atomic<bool> go{false};
+      std::thread publisher([&] {
+          while (!go.load()) {sched_yield();}
+          publish(burst);
+        });
+      go.store(true);
+      auto * sub = rmw_create_subscription(node, seq_ts, "/burst", &sub_qos, &sub_opts);
+      publisher.join();
+      ASSERT_NE(nullptr, sub);
+      std::vector<int32_t> got;
+      for (;;) {
+        test_msgs::msg::UnboundedSequences m;
+        bool taken = false;
+        ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &m, &taken, nullptr));
+        if (!taken) {break;}
+        got.push_back(m.int32_values.at(0));
+      }
+      ASSERT_FALSE(got.empty());
+      holes += got.back() != value || got.back() - got.front() + 1 != static_cast<int32_t>(got.size());
+      shorter += got.size() < static_cast<size_t>(depth);
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+    }
+    EXPECT_EQ(0, holes) << bytes << " byte samples";
+    EXPECT_EQ(0, shorter) << bytes << " byte samples";
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  }
+}
+
 TEST_F(QosTest, TransientLocalWatermarkDropsForgedDuplicate)
 {
   // Deterministic dedup coverage: after the pull sets the watermark, a
@@ -1364,7 +1590,7 @@ TEST_F(QosTest, TransientLocalWatermarkDropsForgedDuplicate)
     std::memcpy(dgram.data(), &forged, sizeof(forged));
     std::memcpy(dgram.data() + sizeof(forged), junk, sizeof(junk));
     ASSERT_EQ(static_cast<ssize_t>(dgram.size()),
-      sendto(sub_data->context->send_socket_fd, dgram.data(), dgram.size(),
+      sendto(sub_data->context->send_socket.fd, dgram.data(), dgram.size(),
         0, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)));
   }
 
@@ -1569,4 +1795,242 @@ TEST_F(QosTest, TransientLocalMidBandPayloadLatchedAndLive)
   auto _r0 [[maybe_unused]] = rmw_destroy_subscription(node, late_sub);
   auto _r1 [[maybe_unused]] = rmw_destroy_subscription(node, live_sub);
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// Replaces the allocation functions so a test can fail the Nth operator new of its own
+// thread. All of them use malloc and free, so a sanitizer sees matching pairs.
+static thread_local int fail_allocation_at = 0;  // 0: off
+
+void * operator new(std::size_t size)
+{
+  if (fail_allocation_at > 0 && --fail_allocation_at == 0) {
+    throw std::bad_alloc();
+  }
+  if (void * p = std::malloc(size ? size : 1)) {
+    return p;
+  }
+  throw std::bad_alloc();
+}
+void * operator new(std::size_t size, const std::nothrow_t &) noexcept
+{
+  try {
+    return operator new(size);
+  } catch (const std::bad_alloc &) {
+    return nullptr;
+  }
+}
+// Not inlined, or GCC sees free() on a pointer from operator new (-Wmismatched-new-delete).
+[[gnu::noinline]] void operator delete(void * p) noexcept {std::free(p);}
+[[gnu::noinline]] void operator delete(void * p, std::size_t) noexcept {std::free(p);}
+[[gnu::noinline]] void operator delete(void * p, const std::nothrow_t &) noexcept {std::free(p);}
+
+// Objects in /dev/shm whose name starts with `prefix`.
+static size_t shm_objects(const std::string & prefix)
+{
+  size_t n = 0;
+  if (DIR * dir = opendir("/dev/shm")) {
+    while (auto * e = readdir(dir)) {
+      n += std::strncmp(e->d_name, prefix.c_str(), prefix.size()) == 0;
+    }
+    closedir(dir);
+  }
+  return n;
+}
+
+// This process's mappings of ros2_uds shm objects.
+static size_t uds_mappings()
+{
+  std::ifstream maps("/proc/self/maps");
+  size_t n = 0;
+  for (std::string line; std::getline(maps, line); ) {
+    n += line.find("/ros2_uds_") != std::string::npos;
+  }
+  return n;
+}
+
+// Running out of memory in a publish returns RMW_RET_BAD_ALLOC with the error set, or
+// RMW_RET_ERROR when rmw_publish's serialization runs out, and leaves no shm segment
+// behind. Covers volatile, latched and latch-less TRANSIENT_LOCAL publishers, through
+// rmw_publish and rmw_publish_serialized_message, with a payload large enough for shm.
+// Each allocation fails on a new publisher, whose ring and subscriber list do not exist
+// yet, so later allocations are reached too.
+TEST_F(QosTest, PublishReportsBadAlloc)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto volatile_qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_VOLATILE);
+  const auto latched = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, seq_ts, "/pub_alloc", &volatile_qos, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(100 * 1024);
+  std::vector<uint8_t> bytes(100 * 1024, 0x5a);
+  rmw_serialized_message_t serialized = rmw_get_zero_initialized_serialized_message();
+  serialized.buffer = bytes.data();
+  serialized.buffer_length = bytes.size();
+  serialized.buffer_capacity = bytes.size();
+  serialized.allocator = rcutils_get_default_allocator();
+
+  const std::string tag = std::to_string(node->context->actual_domain_id) + "_" +
+    std::to_string(getpid()) + "_";
+  auto segments = [&tag] {
+      return shm_objects("ros2_uds_data_" + tag) + shm_objects("ros2_uds_tl_" + tag);
+    };
+  const size_t segments_before = segments();
+  const size_t mapped_before = uds_mappings();
+
+  const std::function<rmw_publisher_t *()> creates[] = {
+    [&] {return rmw_create_publisher(node, seq_ts, "/pub_alloc", &volatile_qos, &pub_opts);},
+    [&] {return rmw_create_publisher(node, seq_ts, "/pub_alloc", &latched, &pub_opts);},
+    [&] {return create_publisher_without_latched_cache(node, seq_ts, "/pub_alloc", latched);},
+  };
+  for (const auto & create : creates) {
+    for (const bool raw : {false, true}) {
+      for (int n = 1; n < 1000; ++n) {
+        auto * pub = create();
+        ASSERT_NE(nullptr, pub);
+        rmw_ret_t ret = RMW_RET_OK;
+        bool threw = false;
+        fail_allocation_at = n;
+        try {
+          ret = raw ? rmw_publish_serialized_message(pub, &serialized, nullptr) :
+            rmw_publish(pub, &msg, nullptr);
+        } catch (const std::bad_alloc &) {
+          threw = true;
+        }
+        const bool failed_one = fail_allocation_at == 0;
+        fail_allocation_at = 0;
+        EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+        EXPECT_FALSE(threw) << "allocation " << n << " threw out of the publish";
+        if (!failed_one) {
+          EXPECT_EQ(RMW_RET_OK, ret);
+          break;
+        }
+        const bool serializing = !raw && ret == RMW_RET_ERROR &&
+          std::strstr(rmw_get_error_string().str, "failed to serialize message");
+        EXPECT_TRUE(threw || ret == RMW_RET_BAD_ALLOC || serializing)
+          << "allocation " << n << " returned " << ret;
+        EXPECT_TRUE(threw || rmw_error_is_set()) << "allocation " << n;
+        rmw_reset_error();
+      }
+    }
+  }
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(segments_before, segments());
+  EXPECT_EQ(mapped_before, uds_mappings());
+}
+
+// Replaces posix_fallocate for the library too, so a test can make the next calls fail
+// as they do when /dev/shm is full.
+static int fail_fallocate = 0;
+
+extern "C" int posix_fallocate(int fd, off_t offset, off_t len)
+{
+  if (fail_fallocate > 0) {
+    --fail_fallocate;
+    return ENOSPC;
+  }
+  return fallocate(fd, 0, offset, len) == 0 ? 0 : errno;
+}
+
+static std::vector<int32_t> take_values(rmw_subscription_t * sub)
+{
+  std::vector<int32_t> got;
+  for (;;) {
+    test_msgs::msg::UnboundedSequences m;
+    bool taken = false;
+    EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &m, &taken, nullptr));
+    if (!taken) {return got;}
+    got.push_back(m.int32_values.at(0));
+  }
+}
+
+// A busy subscriber still has the descriptors of large samples queued when newer ones
+// replace them in the latched cache: the last four of those stay in shared memory, and
+// go when that memory is needed for a new sample.
+TEST_F(QosTest, TransientLocalBusySubscriberGetsReplacedLargeSamples)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto depth_1 = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 1);
+  const auto depth_10 = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 10);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * pub = rmw_create_publisher(node, seq_ts, "/busy", &depth_1, &pub_opts);
+  ASSERT_NE(nullptr, pub);
+  auto * sub = rmw_create_subscription(node, seq_ts, "/busy", &depth_10, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+  const std::string segments = "ros2_uds_data_" +
+    std::to_string(node->context->actual_domain_id) + "_" + std::to_string(getpid()) + "_";
+  test_msgs::msg::UnboundedSequences msg;
+  msg.uint8_values.resize(100 * 1024);
+  int32_t value = 0;
+  auto publish = [&] {
+      msg.int32_values = {++value};
+      EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    };
+
+  for (int i = 0; i < 5; ++i) {publish();}
+  EXPECT_EQ((std::vector<int32_t>{1, 2, 3, 4, 5}), take_values(sub));
+  EXPECT_TRUE(static_cast<rmw_uds::UdsSubscription *>(sub->data)->shm_cache.mappings.empty()) <<
+    "a mapping keeps the memory of a sample that was read";
+  for (int i = 0; i < 5; ++i) {publish();}
+  EXPECT_EQ(5u, shm_objects(segments));
+
+  fail_fallocate = 1;
+  publish();
+  EXPECT_EQ(2u, shm_objects(segments)) << "sample 11, and 10, which it replaced";
+  auto * late = rmw_create_subscription(node, seq_ts, "/busy", &depth_1, &sub_opts);
+  ASSERT_NE(nullptr, late);
+  EXPECT_EQ(std::vector<int32_t>{11}, take_values(late));
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, late));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  EXPECT_EQ(0u, shm_objects(segments));
+}
+
+// A sample that cannot be stored leaves its place in the cache empty: a late joiner
+// waits for the next one, and does not take the sample before it for the current one.
+TEST_F(QosTest, TransientLocalSampleThatIsNotLatchedHidesTheOneBefore)
+{
+  const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  const auto qos = make_qos(
+    RMW_QOS_POLICY_RELIABILITY_RELIABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL, 1);
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto sub_opts = rmw_get_default_subscription_options();
+  for (const size_t bytes : {size_t{4}, size_t{100 * 1024}}) {
+    auto * pub = rmw_create_publisher(node, seq_ts, "/unlatched", &qos, &pub_opts);
+    ASSERT_NE(nullptr, pub);
+    auto joiner_gets = [&] {
+        auto * sub = rmw_create_subscription(node, seq_ts, "/unlatched", &qos, &sub_opts);
+        const auto got = take_values(sub);
+        EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+        return got;
+      };
+    test_msgs::msg::UnboundedSequences msg;
+    msg.uint8_values.resize(bytes);
+    msg.int32_values = {1};
+    EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    EXPECT_EQ(std::vector<int32_t>{1}, joiner_gets());
+
+    msg.int32_values = {2};
+    fail_fallocate = 2;  // a large sample is tried twice
+    EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    fail_fallocate = 0;
+    EXPECT_EQ(std::vector<int32_t>{}, joiner_gets()) << bytes;
+
+    msg.int32_values = {3};
+    EXPECT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    EXPECT_EQ(std::vector<int32_t>{3}, joiner_gets()) << bytes;
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+  }
 }

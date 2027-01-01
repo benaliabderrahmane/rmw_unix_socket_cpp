@@ -14,12 +14,15 @@
 
 #include "test_base.hpp"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 
 #include "test_msgs/msg/basic_types.hpp"
 #include "test_msgs/msg/strings.hpp"
 #include "test_msgs/msg/unbounded_sequences.hpp"
 
+#include "rcutils/logging.h"
 #include "rmw/event.h"
 #include "rmw/events_statuses/events_statuses.h"
 #include "rmw/qos_profiles.h"
@@ -386,7 +389,77 @@ TEST_F(PubSubTest, KeepLastOverflowRecyclesDroppedPayload)
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
 }
 
-// A take that fails to deserialize still hands its buffer back: the recycle
+namespace
+{
+std::atomic<int> g_overflow_warnings{0};
+
+void count_overflow_warnings(
+  const rcutils_log_location_t *, int severity, const char *,
+  rcutils_time_point_value_t, const char * format, va_list * args)
+{
+  char text[512];
+  va_list copy;
+  va_copy(copy, *args);
+  vsnprintf(text, sizeof(text), format, copy);
+  va_end(copy);
+  if (severity == RCUTILS_LOG_SEVERITY_WARN && std::strstr(text, "queue overflow")) {
+    ++g_overflow_warnings;
+  }
+}
+}  // namespace
+
+// KEEP_LAST drops the oldest by contract, as DDS does, so it must not warn: a
+// 336 Hz /clock at depth 1 printed one warning a second per process, forever.
+// A KEEP_ALL subscription that overflows loses data and still warns. Each phase
+// overflows for over a second, so the warning's 1 s throttle cannot hide one.
+TEST_F(PubSubTest, KeepLastOverflowDoesNotWarnAndKeepAllDoes)
+{
+  ASSERT_EQ(RCUTILS_RET_OK, rcutils_logging_initialize());
+  struct RestoreHandler
+  {
+    rcutils_logging_output_handler_t old;
+    ~RestoreHandler() {rcutils_logging_set_output_handler(old);}
+  } restore{rcutils_logging_get_output_handler()};
+  rcutils_logging_set_output_handler(count_overflow_warnings);
+
+  auto overflow_for_over_a_second = [this](rmw_qos_history_policy_t history, const char * topic) {
+      qos.history = history;
+      qos.depth = 1;
+      auto pub_opts = rmw_get_default_publisher_options();
+      auto * p = rmw_create_publisher(node, ts, topic, &qos, &pub_opts);
+      auto sub_opts = rmw_get_default_subscription_options();
+      auto * s = rmw_create_subscription(node, ts, topic, &qos, &sub_opts);
+      rmw_wait_set_t * ws = rmw_create_wait_set(&context, 1);
+      ASSERT_NE(nullptr, p);
+      ASSERT_NE(nullptr, s);
+      ASSERT_NE(nullptr, ws);
+      test_msgs::msg::BasicTypes msg;
+      const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+      while (std::chrono::steady_clock::now() < end) {
+        for (int i = 0; i < 10; ++i) {
+          ASSERT_EQ(RMW_RET_OK, rmw_publish(p, &msg, nullptr));
+        }
+        void * sub_array[1] = {s->data};
+        rmw_subscriptions_t subs{1, sub_array};
+        rmw_time_t timeout{1, 0};
+        ASSERT_EQ(RMW_RET_OK, rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, ws, &timeout));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, s));
+      EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));
+    };
+
+  g_overflow_warnings = 0;
+  overflow_for_over_a_second(RMW_QOS_POLICY_HISTORY_KEEP_LAST, "/overflow_keep_last");
+  EXPECT_EQ(0, g_overflow_warnings.load()) << "KEEP_LAST overflow warned";
+
+  g_overflow_warnings = 0;
+  overflow_for_over_a_second(RMW_QOS_POLICY_HISTORY_KEEP_ALL, "/overflow_keep_all");
+  EXPECT_GT(g_overflow_warnings.load(), 0) << "KEEP_ALL overflow did not warn";
+}
+
+// A take that cannot decode its message still hands its buffer back: the recycle
 // runs on every return path, not only the successful one.
 TEST_F(PubSubTest, FailedTakeRecyclesPayload)
 {
@@ -423,12 +496,11 @@ TEST_F(PubSubTest, FailedTakeRecyclesPayload)
     bool taken = false;
     rmw_message_info_t info;
     if (with_info) {
-      EXPECT_NE(RMW_RET_OK, rmw_take_with_info(sub, &recv_msg, &taken, &info, nullptr));
+      EXPECT_EQ(RMW_RET_OK, rmw_take_with_info(sub, &recv_msg, &taken, &info, nullptr));
     } else {
-      EXPECT_NE(RMW_RET_OK, rmw_take(sub, &recv_msg, &taken, nullptr));
+      EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &recv_msg, &taken, nullptr));
     }
     EXPECT_FALSE(taken);
-    rcutils_reset_error();
     std::lock_guard<std::mutex> lock(sub_data->queue_mutex);
     ASSERT_EQ(1u, sub_data->spare_payloads.size());
     EXPECT_GE(sub_data->spare_payloads.back().capacity(), payload.size());
@@ -1079,48 +1151,48 @@ TEST_F(RingTakeTest, AKeepLastOverflowReleasesItsPins)
   }
 }
 
-// A publisher destroyed while its descriptors are queued unlinks its ring. The
-// sweep that eight more mappings trigger must keep the pinned mapping (marked
-// superseded), so the queued messages are still delivered.
-TEST_F(RingTakeTest, QueuedMessagesSurviveTheSweepOfADestroyedPublisher)
+// A mapping keeps the memory of a ring allocated after its publisher has unlinked it.
+// The next new ring makes the subscription let go of it: at once, or with the last take
+// of a message that is still queued in it.
+TEST_F(RingTakeTest, TheRingOfADestroyedPublisherIsReleased)
 {
-  make_pub("/ring_take_sweep");
-  rmw_subscription_t * s = make_sub("/ring_take_sweep");
+  make_pub("/ring_take_restart");
+  rmw_subscription_t * s = make_sub("/ring_take_restart");
   ASSERT_NE(nullptr, s);
-  auto * data = static_cast<rmw_uds::UdsSubscription *>(s->data);
+  auto mapped = [s] {
+      auto * data = static_cast<rmw_uds::UdsSubscription *>(s->data);
+      std::lock_guard<std::mutex> lock(data->shm_cache.mutex);
+      return data->shm_cache.mappings.size();
+    };
+  auto take = [&](const test_msgs::msg::UnboundedSequences & sent) {
+      test_msgs::msg::UnboundedSequences got;
+      bool taken = false;
+      ASSERT_EQ(RMW_RET_OK, rmw_take(s, &got, &taken, nullptr));
+      ASSERT_TRUE(taken);
+      EXPECT_TRUE(sent.uint8_values == got.uint8_values);
+    };
+  auto send_from_a_new_publisher = [&](const test_msgs::msg::UnboundedSequences & m) {
+      ASSERT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+      pub = nullptr;
+      make_pub("/ring_take_restart");
+      publish(m);
+      drain_all();
+    };
+
   const auto a = make_msg(512 * 1024, 21);
   const auto b = make_msg(512 * 1024, 22);
+  const auto c = make_msg(64 * 1024, 23);
   publish(a);
   publish(b);
   drain_all();
-  const uint32_t gone_owner = static_cast<rmw_uds::UdsPublisher *>(pub->data)->shm_ring.owner_id;
-  ASSERT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
-  pub = nullptr;
-
-  std::vector<rmw_publisher_t *> others;
-  auto pub_opts = rmw_get_default_publisher_options();
-  for (int i = 0; i < 8; ++i) {
-    others.push_back(rmw_create_publisher(node, seq_ts, "/ring_take_sweep", &qos, &pub_opts));
-    ASSERT_NE(nullptr, others.back());
-    const auto m = make_msg(64 * 1024, static_cast<uint8_t>(i));
-    ASSERT_EQ(RMW_RET_OK, rmw_publish(others.back(), &m, nullptr));
-  }
-  drain_all();  // the queue keeps the depth-10 newest: a, b and the eight
-
-  for (const auto * sent : {&a, &b}) {
-    test_msgs::msg::UnboundedSequences got;
-    bool taken = false;
-    ASSERT_EQ(RMW_RET_OK, rmw_take(s, &got, &taken, nullptr));
-    ASSERT_TRUE(taken);
-    EXPECT_TRUE(sent->uint8_values == got.uint8_values);
-  }
-  {
-    std::lock_guard<std::mutex> lock(data->shm_cache.mutex);
-    for (auto & entry : data->shm_cache.mappings) {
-      EXPECT_NE(gone_owner, entry.first.owner_id) << "unmapped by its last take";
-    }
-  }
-  for (auto * p : others) {EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, p));}
+  send_from_a_new_publisher(c);
+  EXPECT_EQ(2u, mapped()) << "a and b are still in the old ring";
+  take(a);
+  take(b);
+  EXPECT_EQ(1u, mapped()) << "the last take releases it";
+  take(c);
+  send_from_a_new_publisher(c);
+  EXPECT_EQ(1u, mapped()) << "nothing is queued in the old ring";
   EXPECT_EQ(0u, lost(0));
 }
 

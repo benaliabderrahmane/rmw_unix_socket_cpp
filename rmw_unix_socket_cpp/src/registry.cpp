@@ -19,6 +19,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
 #include <sched.h>
 
 #include <fcntl.h>
@@ -26,10 +30,12 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include "logging.hpp"
+#include "process.hpp"
 
 namespace rmw_uds
 {
@@ -313,44 +319,52 @@ static void initialize_header(RegistryHeader * header)
   header->version.store(REGISTRY_VERSION, std::memory_order_release);
 }
 
-// How long an opener waits for another to finish initializing, which takes
-// microseconds. A holder that keeps the lock longer is stuck (a debugger) or
-// hostile, and must not hang every rmw_init in the domain.
+// How long an opener waits for the registry's lock. Another that prepares the
+// registry holds it for microseconds; a stuck or hostile holder must not hang
+// every rmw_init in the domain, and after an upgrade the last processes of the
+// old version may still be on their way out.
 static constexpr int REGISTRY_LOCK_TIMEOUT_MS = 2000;
 // How long an opener waits for a version-0 registry that another process
 // sized to be finished by a build that takes no lock (0.6.0 zero-fills it
 // first, which takes tens of milliseconds) before initializing it itself.
 static constexpr int REGISTRY_UNLOCKED_INIT_GRACE_MS = 100;
 
-enum class RegistryLock { Locked, Unavailable, TimedOut };
+enum class RegistryLock { Locked, Unavailable, Busy };
 
-// deadline is per registry_open, not per call: an open that reclaims a stale
-// object and then waits on its replacement still gives up after
-// REGISTRY_LOCK_TIMEOUT_MS in all.
-static RegistryLock lock_registry(
-  int fd, const char * name, std::chrono::steady_clock::time_point deadline)
+// op is LOCK_SH or LOCK_EX.
+static RegistryLock lock_registry(int fd, int op, const char * name)
 {
-  for (;;) {
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-      return RegistryLock::Locked;
-    }
-    const int lock_err = errno;
-    if (lock_err != EWOULDBLOCK && lock_err != EINTR) {
-      // Locking refused (no lock permission in an AppArmor profile, a kernel
-      // without file locking): open it unlocked, as builds before the lock did.
-      RMW_UDS_LOG_WARN(
-        "cannot lock shared memory registry /dev/shm%s (%s); opening it unlocked",
-        name, strerror(lock_err));
-      return RegistryLock::Unavailable;
-    }
-    if (std::chrono::steady_clock::now() >= deadline) {
-      RMW_UDS_LOG_ERROR(
-        "shared memory registry /dev/shm%s stayed locked for %d ms: another process "
-        "holds its flock", name, REGISTRY_LOCK_TIMEOUT_MS);
-      return RegistryLock::TimedOut;
-    }
-    usleep(1000);
+  if (flock(fd, op | LOCK_NB) == 0) {
+    return RegistryLock::Locked;
   }
+  if (errno == EWOULDBLOCK || errno == EINTR) {
+    return RegistryLock::Busy;
+  }
+  // Locking refused (no lock permission in an AppArmor profile, a kernel
+  // without file locking): open it unlocked, as builds before the lock did.
+  RMW_UDS_LOG_WARN_THROTTLE(
+    1000, "cannot lock shared memory registry /dev/shm%s (%s); opening it unlocked",
+    name, strerror(errno));
+  return RegistryLock::Unavailable;
+}
+
+// The processes that hold the file's flock, for a message: " 12 34".
+static std::string lock_holders(const struct stat & st)
+{
+  std::ostringstream file;
+  file << std::hex << std::setfill('0') << std::setw(2) << major(st.st_dev) << ':' <<
+    std::setw(2) << minor(st.st_dev) << ':' << std::dec << st.st_ino;
+  std::string pids, line;
+  // 2: FLOCK  ADVISORY  READ 1234 00:1a:567 0 EOF
+  for (std::ifstream locks("/proc/locks"); std::getline(locks, line); ) {
+    std::string id, kind, mode, access, pid, locked;
+    std::istringstream(line) >> id >> kind >> mode >> access >> pid >> locked;
+    if (kind == "FLOCK" && locked == file.str()) {
+      pids += " " + pid;
+    }
+  }
+  // A child holds the lock too, but only the process that took it is listed.
+  return pids.empty() ? " unknown (in another PID namespace)" : pids + " or a child of it";
 }
 
 int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
@@ -359,20 +373,22 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
 
   size_t total_size = compute_registry_size();
-  const auto lock_deadline =
+  const auto deadline =
     std::chrono::steady_clock::now() + std::chrono::milliseconds(REGISTRY_LOCK_TIMEOUT_MS);
 
-  // An opener that finds the registry sized and initialized maps it without a
-  // lock. Otherwise it holds an exclusive flock on the object while it sizes
-  // it and, if the version is still 0, initializes it. The kernel releases the
-  // lock when its holder dies, so a creator that crashes mid-init leaves the
-  // object to the next opener, and no two processes initialize it at once.
-  // But a child the creator forked while holding the lock keeps it until the
-  // child closes the file or exits; until then openers give up after
-  // REGISTRY_LOCK_TIMEOUT_MS.
-  // Retries cover a stale object from an incompatible build (unlinked, then
-  // recreated) and an object another opener unlinked meanwhile.
-  for (int attempt = 0; attempt < 4; ++attempt) {
+  // Every process shares a flock on the registry from open to close, and takes
+  // it exclusively to size, initialize or delete one. So nobody deletes a
+  // registry that others use, and no two processes initialize it at once. The
+  // kernel releases the lock when its holder dies, so a creator that crashes
+  // mid-init leaves the object to the next opener. A child the holder forked
+  // keeps the lock too, until it closes the file or exits.
+  // Each round starts from the name: whoever held the lock before may have
+  // finished the object, or deleted it. An opener that prepared the registry
+  // opens it in the next round as any other does, since flock cannot turn an
+  // exclusive lock into a shared one in one step. attempt counts the rounds
+  // that did not end in waiting: two for a new registry, three for a stale one,
+  // and more if other openers get in between.
+  for (int attempt = 0; attempt < 8; ) {
     // O_EXCL first, then without O_CREAT: fs.protected_regular refuses
     // O_CREAT on another user's existing file in /dev/shm, root included.
     bool created = true;
@@ -381,6 +397,7 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       created = false;
       fd = shm_open(name, O_RDWR, 0666);
       if (fd < 0 && errno == ENOENT) {
+        ++attempt;
         continue;  // unlinked in between
       }
     }
@@ -393,37 +410,15 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
 
-    if (!created && static_cast<size_t>(st.st_size) == total_size &&
-      read_version(fd) == REGISTRY_VERSION)
-    {
-      void * ptr = mmap(nullptr, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-      if (ptr == MAP_FAILED) {
-        close(fd);
-        return -1;
-      }
-      bool whole = false;
-      const int err = commit_header(fd, ptr, &whole);
-      if (err != 0) {
-        RMW_UDS_LOG_ERROR(
-          "cannot map shared memory registry /dev/shm%s: %s (is /dev/shm full?)", name,
-          strerror(err));
-        munmap(ptr, total_size);
-        close(fd);
-        return -1;
-      }
-      if (static_cast<RegistryHeader *>(ptr)->version.load(std::memory_order_acquire) ==
-        REGISTRY_VERSION)
-      {
-        return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
-      }
-      munmap(ptr, total_size);
-    }
-
-    const RegistryLock lock = lock_registry(fd, name, lock_deadline);
-    if (lock == RegistryLock::TimedOut) {
+    const bool ready = !created && static_cast<size_t>(st.st_size) == total_size &&
+      read_version(fd) == REGISTRY_VERSION;
+    const RegistryLock lock = lock_registry(fd, ready ? LOCK_SH : LOCK_EX, name);
+    if (lock == RegistryLock::Busy && std::chrono::steady_clock::now() < deadline) {
+      usleep(1000);
       close(fd);
-      return -1;
+      continue;
     }
+    ++attempt;
     // Unlock before every close: a child forked meanwhile would keep the lock.
     auto unlock_close = [fd, lock]() {
         if (lock == RegistryLock::Locked) {
@@ -436,15 +431,35 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       return -1;
     }
     if (st.st_nlink == 0) {
-      // Another opener reclaimed this stale object while we waited for the
-      // lock; unlinking the name now would delete the fresh one it created.
+      // Another opener deleted this stale object before we had the lock;
+      // unlinking the name now would delete the fresh one it created.
       unlock_close();
       continue;
     }
-    // Without the lock, reclaiming by name could delete the fresh registry
-    // another opener just created: report the stale object instead.
+
+    if (lock == RegistryLock::Busy && ready) {
+      RMW_UDS_LOG_WARN(
+        "shared memory registry /dev/shm%s stayed locked for %d ms by pid%s; opening it unlocked",
+        name, REGISTRY_LOCK_TIMEOUT_MS, lock_holders(st).c_str());
+    } else if (lock == RegistryLock::Busy) {
+      const uint32_t v = read_version(fd);
+      if (v != 0) {
+        RMW_UDS_LOG_ERROR(
+          "ROS domain %zu is in use by another version of rmw_unix_socket_cpp (registry layout "
+          "%u, this one needs %u), in pid%s. Stop those processes, or set another ROS_DOMAIN_ID",
+          domain_id, v, REGISTRY_VERSION, lock_holders(st).c_str());
+      } else {
+        RMW_UDS_LOG_ERROR(
+          "shared memory registry /dev/shm%s stayed locked for %d ms by pid%s", name,
+          REGISTRY_LOCK_TIMEOUT_MS, lock_holders(st).c_str());
+      }
+      close(fd);
+      return -1;
+    }
+    // Without the exclusive lock, reclaiming by name could delete the fresh
+    // registry another opener just created: report the stale object instead.
     auto reclaim = [&]() {
-        if (lock != RegistryLock::Locked) {
+        if (ready || lock != RegistryLock::Locked) {
           RMW_UDS_LOG_ERROR(
             "shared memory registry /dev/shm%s is from an incompatible build; remove it",
             name);
@@ -523,16 +538,12 @@ int registry_open(size_t domain_id, void ** out_ptr, size_t * out_size)
       }
       continue;
     }
-    // The mapping keeps the lock alive: if the unlock is refused, only the
-    // munmap and close release it for the next opener.
-    if (lock == RegistryLock::Locked && flock(fd, LOCK_UN) != 0) {
-      RMW_UDS_LOG_ERROR(
-        "cannot unlock shared memory registry /dev/shm%s: %s", name, strerror(errno));
-      munmap(ptr, total_size);
-      close(fd);
-      return -1;
+    if (ready) {
+      return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
     }
-    return finish_open(fd, ptr, total_size, whole, name, out_ptr, out_size);
+    // Unmapped before the unlock: if that is refused, the mapping keeps the lock.
+    munmap(ptr, total_size);
+    unlock_close();
   }
   return -1;
 }
@@ -600,9 +611,9 @@ static bool snapshot_slot(RegistryEntrySlot * slot, RegistryEntrySlot * out, uin
   return false;  // gave up after MAX_READ_RETRIES
 }
 
-// Write the entry's payload into the slot. Caller must already own the slot
-// (via successful CAS on state).
-static void write_slot_payload(RegistryEntrySlot * slot, const RegistryEntry & entry)
+// Write the entry's payload into the slot, and return the seq it is stable at.
+// Caller must already own the slot (via successful CAS on state).
+static uint32_t write_slot_payload(RegistryEntrySlot * slot, const RegistryEntry & entry)
 {
   // Begin write: seq -> odd. The release fence keeps the payload stores
   // below from becoming visible to a reader before the odd seq does.
@@ -612,7 +623,7 @@ static void write_slot_payload(RegistryEntrySlot * slot, const RegistryEntry & e
   shm_store_relaxed(&slot->pid, &entry.pid, PAYLOAD_SIZE);
 
   // End write: seq -> even.
-  slot->seq.fetch_add(1, std::memory_order_acq_rel);
+  return slot->seq.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 // Mark or unmark slot i as a doorbell in the header bitmap ring_doorbells
@@ -630,7 +641,7 @@ static void set_doorbell_bit(RegistryHeader * header, uint32_t i, bool on)
 
 // One pass: try to claim an empty slot and store the entry. Returns slot
 // index on success, -1 if no empty slot was found.
-static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry)
+static RegistryIndex try_add_once(RegistryHeader * header, const RegistryEntry & entry)
 {
   auto * slots = registry_slots(header);
   // Clamped: the header is shared 0666 memory, and slots and doorbell_bits
@@ -653,7 +664,7 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
       RMW_UDS_LOG_ERROR_THROTTLE(
         1000, "cannot commit a shared memory registry slot: %s (is /dev/shm full?)",
         strerror(err));
-      return -1;
+      return {};
     }
     uint8_t expected = ENTRY_EMPTY;
     // CAS state EMPTY -> RESERVED. Winner owns the slot, but readers still see
@@ -663,7 +674,7 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
         expected, static_cast<uint8_t>(ENTRY_RESERVED),
         std::memory_order_acq_rel, std::memory_order_relaxed))
     {
-      write_slot_payload(&slots[i], entry);
+      const uint32_t seq = write_slot_payload(&slots[i], entry);
       // Payload is committed (seq even). Publish the real type with release
       // ordering so any reader that now sees it also sees the payload.
       slots[i].state.store(static_cast<uint8_t>(entry.type), std::memory_order_release);
@@ -692,15 +703,15 @@ static int32_t try_add_once(RegistryHeader * header, const RegistryEntry & entry
       if (entry.type != ENTRY_DOORBELL) {
         ring_doorbells(header);
       }
-      return static_cast<int32_t>(i);
+      return {static_cast<int32_t>(i), seq, getpid()};
     }
   }
-  return -1;
+  return {};
 }
 
-int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry)
+RegistryIndex registry_add(RegistryHeader * header, const RegistryEntry & entry)
 {
-  int32_t idx = try_add_once(header, entry);
+  const RegistryIndex idx = try_add_once(header, entry);
   if (idx >= 0) {
     return idx;
   }
@@ -709,89 +720,70 @@ int32_t registry_add(RegistryHeader * header, const RegistryEntry & entry)
   return try_add_once(header, entry);
 }
 
+// Claim a slot for teardown if it still holds the entry of type `state` seen at `seq`.
+// One step for both: between a check of seq and a claim by state, another process
+// could free the slot and a live endpoint take it, which the teardown would wipe.
+// Builds up to 0.7.0 claim by state alone; this changes state too, so one of us wins.
+static bool claim_slot(RegistryEntrySlot * slot, uint32_t seq, uint8_t state)
+{
+  struct alignas(8) Head
+  {
+    uint32_t seq;
+    uint8_t state;
+    uint8_t pad[3];
+  };
+  static_assert(__atomic_always_lock_free(sizeof(Head), nullptr), "must work across processes");
+  Head seen = {seq, state, {}};
+  Head claimed = {seq, ENTRY_RESERVED, {}};
+  return __atomic_compare_exchange(
+    reinterpret_cast<Head *>(slot), &seen, &claimed, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 // Best-effort tear-down of a slot we already claimed (state RESERVED). Zero out
-// the payload so the next reuse starts from a clean state, handing the path back
-// for the caller to unlink once the slot is released. Wrapped in a seqlock so any
-// reader still in the middle of a snapshot retries. The caller stores EMPTY only
-// afterwards: freeing the slot first would let a concurrent add claim it and have
-// its fresh entry wiped here.
-static void teardown_slot(
-  RegistryEntrySlot * slot,
-  char (& path_copy)[sizeof(RegistryEntrySlot::socket_path)])
+// the payload so the next reuse starts from a clean state. Wrapped in a seqlock so
+// any reader still in the middle of a snapshot retries. The caller stores EMPTY
+// only afterwards: freeing the slot first would let a concurrent add claim it and
+// have its fresh entry wiped here. The file or segment the slot's path names is
+// not deleted: any process of the domain can write that path, and a root process
+// would delete whatever it names. Owners delete their own, and the orphan sweeps
+// (cleanup_orphan_socket_files, shm_cleanup_orphan_segments) those of the dead.
+static void teardown_slot(RegistryEntrySlot * slot)
 {
   slot->seq.fetch_add(1, std::memory_order_acq_rel);
   std::atomic_thread_fence(std::memory_order_release);  // as in write_slot_payload
-
-  // Plain read: this thread owns the slot (RESERVED), so no writer can race it.
-  std::memcpy(path_copy, slot->socket_path, sizeof(path_copy));
 
   shm_store_relaxed(&slot->pid, nullptr, PAYLOAD_SIZE);
 
   slot->seq.fetch_add(1, std::memory_order_acq_rel);
 }
 
-static void unlink_torn_down_path(const char * path_copy)
-{
-  // Unlink outside the seqlock — filesystem op, doesn't need to be observable
-  // by other readers atomically. A TRANSIENT_LOCAL publisher slot names its
-  // latched-cache shm segment here (not a socket file), so a stale-PID reap
-  // reclaims the dead publisher's cache promptly instead of leaking it until
-  // the next rmw_init sweep.
-  if (path_copy[0] != '\0') {
-    if (std::strncmp(path_copy, "/ros2_uds_tl_", 13) == 0) {
-      shm_unlink(path_copy);
-    } else {
-      unlink(path_copy);
-    }
-  }
-}
-
-void registry_remove(RegistryHeader * header, int32_t index)
+void registry_remove(RegistryHeader * header, RegistryIndex index)
 {
   if (index < 0 || static_cast<uint32_t>(index) >= header->max_entries) {
     return;
   }
-  auto * slot = &registry_slots(header)[index];
+  auto * slot = &registry_slots(header)[index.slot];
 
-  uint8_t st = slot->state.load(std::memory_order_acquire);
-  if (st == ENTRY_EMPTY || st == ENTRY_RESERVED) {
-    return;  // already free, or another thread is mid-add/mid-teardown
+  const uint8_t st = slot->state.load(std::memory_order_acquire);
+  if (st == ENTRY_EMPTY || st == ENTRY_RESERVED || !claim_slot(slot, index.seq, st)) {
+    RMW_UDS_LOG_WARN_THROTTLE(
+      1000,
+      "registry slot %d no longer holds the entry this process put there: another "
+      "process took this one for dead and removed it, so nobody could reach that "
+      "endpoint. Containers that share /dev/shm need one PID namespace "
+      "(docker run --pid=host, or pid: host in compose)",
+      index.slot);
+    return;
   }
-  // CAS state -> RESERVED. Winner owns the teardown; the slot stays unclaimable
-  // until the payload is zeroed.
-  if (!slot->state.compare_exchange_strong(
-      st, static_cast<uint8_t>(ENTRY_RESERVED),
-      std::memory_order_acq_rel, std::memory_order_relaxed))
-  {
-    return;  // someone else removed it
-  }
-  char path[sizeof(RegistryEntrySlot::socket_path)];
-  teardown_slot(slot, path);
+  teardown_slot(slot);
   if (st == ENTRY_DOORBELL) {
     set_doorbell_bit(header, static_cast<uint32_t>(index), false);  // before a re-add can set it
   }
   slot->state.store(static_cast<uint8_t>(ENTRY_EMPTY), std::memory_order_release);
   header->generation.fetch_add(1, std::memory_order_acq_rel);
-  unlink_torn_down_path(path);
   if (st != ENTRY_DOORBELL) {  // doorbell slots have no wake consumers
     ring_doorbells(header);    // strictly after the bump — see ring_doorbells
   }
-}
-
-// Best-effort: stat /proc/<pid>. ENOENT means the PID is not in our
-// namespace (dead or in another container) and we treat it as reclaimable.
-static bool pid_is_alive_or_unreachable(pid_t pid)
-{
-  if (pid <= 0) {
-    return false;
-  }
-  char proc_path[32];
-  std::snprintf(proc_path, sizeof(proc_path), "/proc/%d", pid);
-  struct stat st;
-  if (stat(proc_path, &st) == 0) {
-    return true;
-  }
-  return errno != ENOENT;  // Other errors -> be conservative, treat as alive
 }
 
 // Human-readable name for a slot's type — used only in log lines.
@@ -894,15 +886,17 @@ static void ring_doorbells(RegistryHeader * header)
   }
 }
 
-void registry_cleanup_stale(RegistryHeader * header)
+bool registry_cleanup_stale(RegistryHeader * header)
 {
   auto * slots = registry_slots(header);
   bool reclaimed = false;
+  bool ring = false;
   // Scan only [0, high_water): over-scan is safe, under-scan is impossible.
   uint32_t hw = header->high_water_slot.load(std::memory_order_acquire);
   uint32_t max = std::min(header->max_entries, REGISTRY_MAX_ENTRIES);
   if (hw < max) { max = hw; }
 
+  int32_t alive[256] = {};  // by pid % 256: a process is looked at once, or a few times
   for (uint32_t i = 0; i < max; ++i) {
     // Fast-skip empty slots without snapshotting, mirroring registry_query.
     // snapshot_slot would also bail on EMPTY, but only after loading seq; this
@@ -921,35 +915,28 @@ void registry_cleanup_stale(RegistryHeader * header)
       // whose payload is not yet written. Never reclaim it.
       continue;
     }
-    if (pid_is_alive_or_unreachable(snap.pid)) {
+    int32_t & known = alive[static_cast<uint32_t>(snap.pid) % 256];
+    if (known == snap.pid) {
       continue;
     }
-    // ABA guard: a remove + live re-add of the same type leaves the state
-    // value unchanged but advances seq. Confirm the slot has not been touched
-    // since the snapshot, otherwise we would tear down a live entry. The
-    // acquire load is ordered before the acq_rel CAS by the control dependency.
-    if (slots[i].seq.load(std::memory_order_acquire) != snap_seq) {
-      continue;  // slot was rewritten since snapshot — not the entry we vetted
+    if (process_is_alive(snap.pid)) {
+      known = snap.pid;
+      continue;
     }
-    // Try to claim the slot for removal. The CAS-expected value is the state
-    // we observed in the snapshot. RESERVED (not EMPTY) keeps adders out until
-    // teardown_slot has zeroed it; see teardown_slot.
-    uint8_t expected = snap.state.load(std::memory_order_relaxed);
-    if (!slots[i].state.compare_exchange_strong(
-        expected, static_cast<uint8_t>(ENTRY_RESERVED),
-        std::memory_order_acq_rel, std::memory_order_relaxed))
-    {
-      continue;  // raced with another remover / writer
+    // RESERVED (not EMPTY) keeps adders out until teardown_slot has zeroed it; see
+    // teardown_slot.
+    const uint8_t type = snap.state.load(std::memory_order_relaxed);
+    if (!claim_slot(&slots[i], snap_seq, type)) {
+      continue;  // not the entry we vetted any more
     }
 
-    char path[sizeof(RegistryEntrySlot::socket_path)];
-    teardown_slot(&slots[i], path);
-    if (expected == static_cast<uint8_t>(ENTRY_DOORBELL)) {
+    teardown_slot(&slots[i]);
+    if (type == ENTRY_DOORBELL) {
       set_doorbell_bit(header, i, false);  // before a re-add can set it
     }
     slots[i].state.store(static_cast<uint8_t>(ENTRY_EMPTY), std::memory_order_release);
     header->generation.fetch_add(1, std::memory_order_acq_rel);
-    unlink_torn_down_path(path);
+    reclaimed = true;
 
     // Surface the reclaim so a crashed-node incident leaves a breadcrumb
     // in the ROS log. WARN level — this is an ungraceful exit, not routine.
@@ -958,18 +945,19 @@ void registry_cleanup_stale(RegistryHeader * header)
     RMW_UDS_LOG_WARN(
       "reclaimed stale registry slot %u: %s pid=%d node=%s%s topic=%s — "
       "owning process is gone (ungraceful exit)",
-      i, entry_type_name(expected),
+      i, entry_type_name(type),
       static_cast<int>(snap.pid),
       snap.node_namespace[0] ? snap.node_namespace : "",
       snap.node_name,
       snap.topic_name[0] ? snap.topic_name : "(none)");
-    if (expected != static_cast<uint8_t>(ENTRY_DOORBELL)) {
-      reclaimed = true;  // doorbell-only reclaims ring nobody
+    if (type != ENTRY_DOORBELL) {
+      ring = true;  // doorbell-only reclaims ring nobody
     }
   }
-  if (reclaimed) {
+  if (ring) {
     ring_doorbells(header);  // strictly after the bump(s) — see ring_doorbells
   }
+  return reclaimed;
 }
 
 uint64_t registry_generation(RegistryHeader * header)

@@ -3,8 +3,7 @@ name: Sanitizers
 on:
   push:
     branches: [main, devel]
-  pull_request:
-    branches: [main, devel]
+  pull_request:  # into any branch: a stacked one is tested too
   workflow_dispatch:
 
 jobs:
@@ -118,9 +117,11 @@ jobs:
           # lock sites rather than one. Deadlock detection itself is on by
           # default in libtsan.
           #
+          # die_after_fork=0 lets test_rmw_fork start a thread in a forked child.
+          #
           # No suppressions file: the registry seqlock copies its payload with
           # relaxed atomics (registry.cpp), so TSan has nothing to excuse there.
-          export TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1
+          export TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1:die_after_fork=0
           # ASLR off (see the entropy step), so the runtimes start on any host.
           setarch "$(uname -m)" -R colcon test \
             --paths rmw_unix_socket_cpp \

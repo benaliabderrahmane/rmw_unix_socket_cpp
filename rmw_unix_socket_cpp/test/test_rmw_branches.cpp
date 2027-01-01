@@ -15,14 +15,16 @@
 // Branches of already-tested calls that no other test reaches: junk on an
 // endpoint's socket, endpoints epoll cannot watch, queued work found without a
 // new datagram, latched history deeper than the late joiner, a stale client
-// cache, C type support names, a peer socket of the wrong type, and the
-// endpoints a crashed process leaves behind.
+// cache, C type support names, a peer socket of the wrong type, no file
+// descriptor left, a callback set while out of memory, and the endpoints a
+// crashed process leaves behind.
 
 #include "test_base.hpp"
 
 #include <dirent.h>
 #include <dlfcn.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -33,6 +35,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -64,6 +67,22 @@ extern "C" int epoll_ctl(int epfd, int op, int fd, struct epoll_event * event)
     }
   }
   return real(epfd, op, fd, event);
+}
+
+// operator new interposer: once this thread has made the given number of
+// allocations, every further one throws, as when memory has run out.
+static thread_local int t_allocations_left = -1;  // -1: no limit
+void * operator new(size_t size)
+{
+  using new_fn = void * (*)(size_t);
+  static const auto real = reinterpret_cast<new_fn>(dlsym(RTLD_NEXT, "_Znwm"));
+  if (t_allocations_left == 0) {
+    throw std::bad_alloc();
+  }
+  if (t_allocations_left > 0) {
+    --t_allocations_left;
+  }
+  return real(size);
 }
 
 static void send_datagram(const std::string & path, const std::vector<uint8_t> & bytes)
@@ -276,6 +295,43 @@ TEST_F(BranchTest, EndpointsEpollCannotWatchAreDrainedByTheWait)
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, cli));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
+}
+
+// Setting a callback allocates: the thread's receive buffer, the messages it
+// queues, and the listener thread and its watch. Whichever of them fails, the
+// setter returns an error, as rmw.h has no exceptions, and a later call works.
+TEST_F(BranchTest, SettingACallbackOutOfMemoryReturnsAnError)
+{
+  auto * pub = rmw_create_publisher(node, msg_ts, "/out_of_memory", &qos, &pub_opts);
+  ASSERT_NE(nullptr, pub);
+  auto * sub = rmw_create_subscription(node, msg_ts, "/out_of_memory", &qos, &sub_opts);
+  ASSERT_NE(nullptr, sub);
+
+  std::atomic<size_t> reported{0};
+  auto count = [](const void * user_data, size_t events) {
+      *static_cast<std::atomic<size_t> *>(const_cast<void *>(user_data)) += events;
+    };
+  int failures = 0;
+  rmw_ret_t ret = RMW_RET_ERROR;
+  for (int allowed = 0; ret != RMW_RET_OK && allowed < 100; ++allowed) {
+    test_msgs::msg::BasicTypes msg;
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+    reported = 0;
+    // A new thread each time: a thread keeps its receive buffer.
+    std::thread([&]() {
+        t_allocations_left = allowed;
+        ret = rmw_subscription_set_on_new_message_callback(sub, count, &reported);
+        t_allocations_left = -1;
+        rmw_reset_error();
+      }).join();
+    failures += ret != RMW_RET_OK;
+  }
+  EXPECT_EQ(RMW_RET_OK, ret);
+  EXPECT_GT(failures, 0);
+  EXPECT_EQ(take_all(sub).size(), reported.load());
+
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
 }
@@ -522,9 +578,9 @@ TEST_F(BranchTest, PublishSkipsAPeerWhoseSocketIsNotADatagramSocket)
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));
 }
 
-static bool shm_name_with_prefix_exists(const std::string & prefix)
+static bool name_with_prefix_exists(const std::string & where, const std::string & prefix)
 {
-  DIR * dir = opendir("/dev/shm");
+  DIR * dir = opendir(where.c_str());
   if (!dir) {
     return false;
   }
@@ -565,6 +621,40 @@ static bool leave_endpoints_behind()
 
 // rmw_init reclaims the registry slots and the latched cache of a process that
 // died without cleaning up. Forks before this process touches rmw.
+// The caller sees this text in an exception, and may never look at the log.
+TEST_F(BranchTest, WithoutADescriptorLeftTheErrorSaysSo)
+{
+  // Loads the type support libraries, which takes a descriptor too.
+  ASSERT_EQ(RMW_RET_OK, rmw_destroy_service(node, rmw_create_service(node, srv_ts, "/s", &qos)));
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_destroy_subscription(
+      node, rmw_create_subscription(node, msg_ts, "/t", &qos, &sub_opts)));
+
+  struct rlimit before;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &before));
+  const int next_fd = dup(STDERR_FILENO);
+  close(next_fd);
+  struct rlimit none_left = before;
+  none_left.rlim_cur = next_fd;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &none_left));
+
+  std::vector<std::string> errors;
+  auto expect_none = [&errors](const void * entity) {
+      EXPECT_EQ(nullptr, entity);
+      errors.push_back(rmw_get_error_string().str);
+      rmw_reset_error();
+    };
+  expect_none(rmw_create_service(node, srv_ts, "/s", &qos));
+  expect_none(rmw_create_client(node, srv_ts, "/s", &qos));
+  expect_none(rmw_create_subscription(node, msg_ts, "/t", &qos, &sub_opts));
+  expect_none(rmw_create_guard_condition(&context));
+  expect_none(rmw_create_wait_set(&context, 0));
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &before));
+  for (const std::string & error : errors) {
+    EXPECT_NE(std::string::npos, error.find(std::strerror(EMFILE))) << error;
+  }
+}
+
 TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
 {
   const pid_t pid = fork();
@@ -578,7 +668,7 @@ TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
   ASSERT_EQ(0, WEXITSTATUS(status));
   const std::string cache_prefix = "ros2_uds_tl_" + std::to_string(RMW_TEST_DOMAIN_ID) +
     "_" + std::to_string(pid) + "_";
-  ASSERT_TRUE(shm_name_with_prefix_exists(cache_prefix));
+  ASSERT_TRUE(name_with_prefix_exists("/dev/shm", cache_prefix));
 
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   rmw_init_options_t options = rmw_get_zero_initialized_init_options();
@@ -588,7 +678,7 @@ TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
   options.enclave = rcutils_strdup("/", allocator);
   ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
 
-  EXPECT_FALSE(shm_name_with_prefix_exists(cache_prefix));
+  EXPECT_FALSE(name_with_prefix_exists("/dev/shm", cache_prefix));
   rmw_node_t * node = rmw_create_node(&context, "observer", "/");
   ASSERT_NE(nullptr, node);
   size_t count = 1;
@@ -598,6 +688,64 @@ TEST(DeadProcess, InitReclaimsItsEndpointsAndLatchedCache)
   EXPECT_EQ(RMW_RET_OK, rmw_count_subscribers(node, "/crashed", &count));
   EXPECT_EQ(0u, count);
 
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(node));
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
+// A context that is already up cleans up after a process that dies later: the
+// sweep of a graph query deletes its sockets and its latched cache too. Forks
+// before this process touches rmw; the child waits for the context.
+TEST(DeadProcess, AGraphQueryDeletesItsSocketsAndLatchedCache)
+{
+  int go[2];
+  ASSERT_EQ(0, pipe(go));
+  const pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    char c;
+    _exit(read(go[0], &c, 1) == 1 && leave_endpoints_behind() ? 0 : 1);
+  }
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+  rmw_context_t context = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+  options.domain_id = RMW_TEST_DOMAIN_ID;
+  options.enclave = rcutils_strdup("/", allocator);
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
+  rmw_node_t * node = rmw_create_node(&context, "observer", "/");
+  ASSERT_NE(nullptr, node);
+
+  ASSERT_EQ(1, write(go[1], "x", 1));
+  int status = 0;
+  ASSERT_EQ(pid, waitpid(pid, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(0, WEXITSTATUS(status));
+  const std::string domain = std::to_string(RMW_TEST_DOMAIN_ID);
+  const std::string sockets = "/tmp/ros2_uds/" + domain;
+  auto left = [&]() {
+      const std::string id = "_" + std::to_string(pid) + "_";
+      std::string names;
+      for (const char * kind : {"sub", "srv", "cli", "ctl"}) {
+        names += name_with_prefix_exists(sockets, kind + id) ? std::string(kind) + " " : "";
+      }
+      const bool cache = name_with_prefix_exists("/dev/shm", "ros2_uds_tl_" + domain + id);
+      return names + (cache ? "cache" : "");
+    };
+  ASSERT_EQ("sub srv cli ctl cache", left());
+
+  // A context sweeps at most once a second.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!left().empty() && std::chrono::steady_clock::now() < deadline) {
+    size_t count = 0;
+    ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/crashed", &count));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_EQ("", left());
+
+  close(go[0]);
+  close(go[1]);
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(node));
   EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
   EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));

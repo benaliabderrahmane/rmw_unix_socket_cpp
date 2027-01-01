@@ -15,9 +15,11 @@
 #ifndef RMW_UNIX_SOCKET_CPP__SHM_TRANSPORT_HPP_
 #define RMW_UNIX_SOCKET_CPP__SHM_TRANSPORT_HPP_
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -43,7 +45,8 @@ struct WireHeader;
 // SHM_PAYLOAD_FLAG bit). Receivers map the ring on first use and copy the
 // payload out under a per-record seqlock — the same odd/even protocol the
 // discovery registry uses — so a sender that laps the ring is detected as a
-// clean drop, never delivered corrupt. This removes the two kernel copies
+// clean drop, never delivered corrupt: it invalidates every record it is about
+// to overwrite before it writes. This removes the two kernel copies
 // (and the net.core.wmem_max datagram cap) from the large-message path; the
 // datagram itself stays tiny.
 
@@ -128,6 +131,7 @@ struct ShmRingWriter
   uint32_t owner_id = 0;      // assigned from a process-global counter
   std::string shm_name;
   size_t reserved_cap = 0;    // capacity of the reserved-but-uncommitted record
+  std::deque<uint64_t> live;  // offsets of the records still valid, oldest first
 };
 
 // Subscriber-side cache of mapped publisher rings, keyed by the segment's
@@ -174,8 +178,8 @@ struct ShmReaderCache
     // (shm_pin_payload). A pinned mapping is never unmapped: a sweep that would
     // drop it marks it superseded instead, and the last unpin unmaps it.
     uint32_t pins = 0;
-    // The publisher no longer writes here (it moved to a newer generation, or
-    // its name is gone), so the records left in it can no longer be lapped.
+    // The publisher no longer writes here (its name is gone, or it is the segment
+    // of one latched sample), so the records left in it can no longer be lapped.
     bool superseded = false;
     // Newest record seq pinned from this mapping: how far the publisher is
     // known to be ahead of a queued record (the take's lap heuristic).
@@ -370,7 +374,8 @@ static constexpr size_t TL_SLOT_BYTES_UNALIGNED =
 // number is assigned under the same lock so slot commit order equals
 // sequence order — the property that makes the puller's dedup watermark
 // sound. durable_segs parallels the slots: it owns the DurableShmSegment a
-// slot's descriptor points at, destroyed when that slot is overwritten.
+// slot's descriptor points at. When that slot is overwritten the segment moves
+// to `replaced`: a subscriber that is busy still has its descriptor queued.
 struct TlRingWriter
 {
   int fd = -1;
@@ -381,6 +386,8 @@ struct TlRingWriter
   uint64_t next_index = 1;  // absolute record counter (drives per-slot seq)
   std::string shm_name;
   std::vector<std::unique_ptr<DurableShmSegment>> durable_segs;
+  std::array<std::unique_ptr<DurableShmSegment>, 4> replaced;  // the last ones, in turn
+  size_t next_replaced = 0;
 };
 
 // One sample pulled out of a latched cache.
@@ -410,11 +417,13 @@ bool tl_ring_create(
 // the lock — staging is shm_open/fallocate/mmap, up to milliseconds) via
 // shm_stage_durable; pass its descriptor and segment here and the slot then
 // carries the 32-byte descriptor with SHM_PAYLOAD_FLAG. On success the ring
-// owns staged_seg (evicted with the slot); the previously-latched segment of
-// the overwritten slot is returned in evicted_out so the caller can destroy
-// it (munmap + shm_unlink) after releasing the lock. Returns false — and
-// leaves staged_seg destroyed, nothing latched, live sends unaffected — when
-// the ring is absent or the slot's pages cannot be committed (ENOSPC).
+// owns staged_seg. The segment of the overwritten slot moves to `replaced`,
+// and the one that has to leave `replaced` is returned in evicted_out so the
+// caller can destroy it (munmap + shm_unlink) after releasing the lock.
+// Returns false — staged_seg destroyed, live sends unaffected — when the ring
+// is absent, the slot's pages cannot be committed (ENOSPC), or staging an
+// over-cap payload failed. The sample's slot is then empty: a late joiner gets
+// nothing there, not the sample before it.
 bool tl_ring_latch(
   TlRingWriter & ring,
   const WireHeader & hdr,

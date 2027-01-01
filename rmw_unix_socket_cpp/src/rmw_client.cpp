@@ -22,6 +22,7 @@
 #include "types.hpp"
 #include "validate.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 
@@ -107,8 +108,9 @@ rmw_client_t * rmw_create_client(
   cli_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "cli");
   cli_data->socket_fd = rmw_uds::create_bound_socket(cli_data->socket_path);
   if (cli_data->socket_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "failed to create client socket: %s", std::strerror(errno));
     delete cli_data;
-    RMW_SET_ERROR_MSG("failed to create client socket");
     return nullptr;
   }
 
@@ -163,7 +165,7 @@ rmw_ret_t rmw_destroy_client(rmw_node_t * node, rmw_client_t * client)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * cli_data = static_cast<rmw_uds::UdsClient *>(client->data);
-  if (cli_data) {
+  if (cli_data && cli_data->registry_index.is_ours()) {
     // Stop the listener watching this socket first: listener_unwatch blocks
     // until an in-flight drain has returned, so the delete below cannot race it.
     rmw_uds::listener_unwatch(cli_data->context, cli_data->socket_fd);
@@ -249,7 +251,7 @@ rmw_ret_t rmw_send_request(
 
   if (!service_path.empty()) {
     rmw_uds::send_to(
-      cli_data->context->send_socket_fd,
+      cli_data->context->send_socket,
       service_path, hdr, wire.data, wire.size);
   }
   // No service found yet — still return OK (request will be sent on retry)

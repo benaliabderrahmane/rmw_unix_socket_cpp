@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <sys/stat.h>
+#include <sys/resource.h>
 
+#include <cerrno>
 #include <chrono>
+#include <cinttypes>
+#include <cstring>
 
 #include "identifier.hpp"
 #include "listener.hpp"
@@ -154,6 +157,20 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     return RMW_RET_INVALID_ARGUMENT;
   }
 
+  // Every pub/sub/service/client holds 1-2 fds, so one big process (a Nav2
+  // container) passes the 1024 soft limit Docker and systemd default to. Raise
+  // soft to hard, as Go's runtime does; on failure keep the old limit.
+  struct rlimit fd_limit;
+  if (getrlimit(RLIMIT_NOFILE, &fd_limit) == 0 && fd_limit.rlim_cur < fd_limit.rlim_max) {
+    const auto from = static_cast<uint64_t>(fd_limit.rlim_cur);
+    fd_limit.rlim_cur = fd_limit.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &fd_limit) == 0) {
+      RMW_UDS_LOG_DEBUG(
+        "raised the soft limit of open files from %" PRIu64 " to %" PRIu64,
+        from, static_cast<uint64_t>(fd_limit.rlim_max));
+    }
+  }
+
   auto * ctx = new (std::nothrow) rmw_uds::UdsContext();
   if (!ctx) {
     RMW_SET_ERROR_MSG("failed to allocate context");
@@ -173,15 +190,11 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     return RMW_RET_ERROR;
   }
 
-  // Ensure socket directory exists. ensure_socket_dir swallows mkdir errors and
-  // only returns the path, so validate the directory here (in-scope) rather than
-  // changing its signature; downstream registry/socket setup would otherwise fail
-  // with a less specific error.
-  std::string socket_dir = rmw_uds::ensure_socket_dir(domain_id);
-  struct stat dir_st;
-  if (stat(socket_dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+  if (!rmw_uds::ensure_socket_dir(domain_id)) {
     RMW_UDS_LOG_ERROR(
-      "rmw_init: socket directory '%s' is not usable", socket_dir.c_str());
+      "rmw_init: socket directory '/tmp/ros2_uds/%zu' is not usable: %s. It and "
+      "/tmp/ros2_uds must be real directories: a symlink is refused",
+      domain_id, std::strerror(errno));
     delete ctx;
     RMW_SET_ERROR_MSG("failed to create socket directory");
     return RMW_RET_ERROR;
@@ -219,11 +232,9 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
       std::memory_order_relaxed);
   }
 
-  rmw_uds::warn_if_sysctl_buffers_undersized();
-
   // Create send socket
-  ctx->send_socket_fd = rmw_uds::create_send_socket();
-  if (ctx->send_socket_fd < 0) {
+  ctx->send_socket.fd = rmw_uds::create_send_socket();
+  if (ctx->send_socket.fd < 0) {
     RMW_UDS_LOG_ERROR(
       "rmw_init: failed to create send socket (domain_id=%zu)", domain_id);
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
@@ -251,7 +262,6 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     if (ctx->doorbell_fd < 0) {
       RMW_UDS_LOG_ERROR(
         "rmw_init: failed to create doorbell socket (domain_id=%zu)", domain_id);
-      close(ctx->send_socket_fd);
       rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
       delete ctx;
       RMW_SET_ERROR_MSG("failed to create doorbell socket");
@@ -271,7 +281,6 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     if (!enclave_copy) {
       unlink(ctx->doorbell_path.c_str());  // doorbell not yet registered
       close(ctx->doorbell_fd);
-      close(ctx->send_socket_fd);
       rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
       delete ctx;
       RMW_SET_ERROR_MSG("failed to copy enclave string");
@@ -298,7 +307,6 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     }
     unlink(ctx->doorbell_path.c_str());  // doorbell not yet registered
     close(ctx->doorbell_fd);
-    close(ctx->send_socket_fd);
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
     delete ctx;
     *context = rmw_get_zero_initialized_context();
@@ -348,25 +356,19 @@ rmw_ret_t rmw_context_fini(rmw_context_t * context)
     // Idempotent: rmw_shutdown normally joined it already, but a context
     // finalized without one must not delete ctx under a live thread.
     rmw_uds::listener_stop(ctx);
-    // Doorbell teardown before the registry unmaps: registry_remove's slot
-    // teardown also unlinks the socket file. When the doorbell was never
-    // lazily registered there is no slot, so unlink the socket file here.
+  }
+  if (ctx && ctx->pid == getpid()) {  // not in a fork()ed child; see RegistryIndex::is_ours
+    // Doorbell teardown before the registry unmaps. No slot when it was never
+    // lazily registered.
     if (ctx->doorbell_registry_index >= 0 && ctx->registry_ptr) {
       auto * header = rmw_uds::registry_header(ctx->registry_ptr);
       rmw_uds::registry_remove(header, ctx->doorbell_registry_index);
-    } else if (!ctx->doorbell_path.empty()) {
-      unlink(ctx->doorbell_path.c_str());
     }
-    if (ctx->doorbell_fd >= 0) {
-      close(ctx->doorbell_fd);
-    }
-    if (ctx->send_socket_fd >= 0) {
-      close(ctx->send_socket_fd);
-    }
+    rmw_uds::close_socket(ctx->doorbell_fd, ctx->doorbell_path);
     rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
     delete ctx;
-    context->impl = nullptr;
   }
+  context->impl = nullptr;
 
   if (context->options.enclave) {
     context->options.allocator.deallocate(

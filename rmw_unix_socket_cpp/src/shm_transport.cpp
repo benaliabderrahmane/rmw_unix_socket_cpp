@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "logging.hpp"
+#include "process.hpp"
 #include "types.hpp"  // WireHeader (blitted into latched-cache slots)
 
 namespace rmw_uds
@@ -135,6 +136,7 @@ static bool create_segment(
   ring.ring_bytes = record_area_bytes;
   ring.segment_id = new_segment_id;
   ring.next_offset = 0;
+  ring.live.clear();
   ring.shm_name = std::move(name);
   return true;
 }
@@ -152,6 +154,21 @@ bool shm_stage_payload(
   }
   std::memcpy(dst, payload, payload_size);
   return shm_stage_commit(ring, payload_size, desc_out);
+}
+
+static ShmRecordHeader * record_at(const ShmRingWriter & ring, uint64_t offset)
+{
+  return reinterpret_cast<ShmRecordHeader *>(ring.base + sizeof(ShmRingHeader) + offset);
+}
+
+// Invalidate the oldest records, up to the ring offset `end`.
+static void retire_records(ShmRingWriter & ring, uint64_t end)
+{
+  while (!ring.live.empty() && ring.live.front() >= ring.next_offset && ring.live.front() < end) {
+    // Odd, so no descriptor carries it.
+    record_at(ring, ring.live.front())->seq.store(1, std::memory_order_relaxed);
+    ring.live.pop_front();
+  }
 }
 
 uint8_t * shm_stage_reserve(
@@ -188,22 +205,26 @@ uint8_t * shm_stage_reserve(
   }
 
   // Records never straddle the end of the ring: wrap the cursor instead so a
-  // record is always one contiguous span readers can bounds-check.
+  // record is always one contiguous span readers can bounds-check. The records
+  // in the skipped tail go too: they are the oldest, and `live` stays in order.
   if (ring.next_offset + record_bytes > ring.ring_bytes) {
+    retire_records(ring, ring.ring_bytes);
     ring.next_offset = 0;
   }
-
-  auto * record = reinterpret_cast<ShmRecordHeader *>(
-    ring.base + sizeof(ShmRingHeader) + ring.next_offset);
+  // Every record this one covers, not only the first: memcpy need not write
+  // front to back, so new bytes can land in a payload before its header.
+  retire_records(ring, ring.next_offset + record_bytes);
 
   // Seqlock write, same protocol as the registry slots: odd while the bytes
-  // are in flux, even (and equal to the descriptor) once committed. exchange
-  // is an acq_rel RMW so the payload write cannot be reordered ahead of it;
-  // the slot may hold a stale record's seq or raw payload bytes, hence an
-  // absolute exchange rather than the registry's fetch_add.
-  record->seq.exchange(ring.next_index * 2 - 1, std::memory_order_acq_rel);
+  // are in flux, even (and equal to the descriptor) once committed. The slot
+  // may hold a stale record's seq or raw payload bytes, hence an absolute
+  // exchange rather than the registry's fetch_add. The release fence orders it
+  // and the marks above before the payload write (as in write_slot_payload).
+  record_at(ring, ring.next_offset)->seq.exchange(
+    ring.next_index * 2 - 1, std::memory_order_acq_rel);
+  std::atomic_thread_fence(std::memory_order_release);
   ring.reserved_cap = max_payload_size;
-  return reinterpret_cast<uint8_t *>(record + 1);
+  return reinterpret_cast<uint8_t *>(record_at(ring, ring.next_offset) + 1);
 }
 
 bool shm_stage_commit(
@@ -218,8 +239,7 @@ bool shm_stage_commit(
   }
   ring.reserved_cap = 0;
 
-  auto * record = reinterpret_cast<ShmRecordHeader *>(
-    ring.base + sizeof(ShmRingHeader) + ring.next_offset);
+  auto * record = record_at(ring, ring.next_offset);
   const uint32_t seq_stable = ring.next_index * 2;
 
   record->payload_len = static_cast<uint32_t>(payload_size);
@@ -232,6 +252,7 @@ bool shm_stage_commit(
   desc_out.owner_pid = ring.owner_pid;
   desc_out.owner_id = ring.owner_id;
 
+  ring.live.push_back(ring.next_offset);
   // Advance by the actual size, not the reservation, so an overestimating
   // size walk wastes no ring capacity.
   ring.next_offset += align_up(sizeof(ShmRecordHeader) + payload_size, SHM_RECORD_ALIGN);
@@ -244,6 +265,13 @@ void shm_stage_abort(ShmRingWriter & ring)
   // Leave the record's seqlock odd and the cursor unchanged: the half-written
   // bytes are never observable, and the next reserve reuses this slot.
   ring.reserved_cap = 0;
+}
+
+// The record area of a segment that holds one record and never another.
+static size_t single_record_area(size_t payload_size)
+{
+  return align_up(
+    sizeof(ShmRecordHeader) + payload_size, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
 }
 
 std::unique_ptr<DurableShmSegment> shm_stage_durable(
@@ -265,16 +293,12 @@ std::unique_ptr<DurableShmSegment> shm_stage_durable(
   }
 
   // One record at offset 0; the segment holds nothing else and never grows.
-  const size_t record_bytes =
-    align_up(sizeof(ShmRecordHeader) + payload_size, SHM_RECORD_ALIGN);
-  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-  const size_t record_area = align_up(record_bytes, page);
+  const size_t record_area = single_record_area(payload_size);
   const size_t total = sizeof(ShmRingHeader) + record_area;
 
   // Each durable segment gets its own owner_id, so its name never collides
-  // with the publisher's ring or another cached message (and the reader's
-  // per-owner stale-mapping sweep treats each as a distinct ring). Mix in a
-  // time component for the same recycled-PID reason as create_segment.
+  // with the publisher's ring or another cached message. Mix in a time
+  // component for the same recycled-PID reason as create_segment.
   const int32_t pid = getpid();
   auto now = std::chrono::steady_clock::now().time_since_epoch();
   uint32_t time_component = static_cast<uint32_t>(
@@ -284,6 +308,8 @@ std::unique_ptr<DurableShmSegment> shm_stage_durable(
     time_component;
   const uint64_t segment_id = 1;
   std::string name = make_segment_name(domain_id, pid, owner_id, segment_id);
+  // Allocated before the segment exists, so a bad_alloc has nothing to undo.
+  auto seg = std::unique_ptr<DurableShmSegment>(new DurableShmSegment());
 
   int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644);
   if (fd < 0 && errno == EEXIST) {
@@ -339,7 +365,6 @@ std::unique_ptr<DurableShmSegment> shm_stage_durable(
   desc_out.owner_pid = pid;
   desc_out.owner_id = owner_id;
 
-  auto seg = std::unique_ptr<DurableShmSegment>(new DurableShmSegment());
   seg->base = static_cast<uint8_t *>(base);
   seg->map_size = total;
   seg->shm_name = std::move(name);
@@ -358,6 +383,17 @@ DurableShmSegment::~DurableShmSegment()
   }
 }
 
+// Caller holds cache.mutex. Unmaps a segment that nothing more comes from, once no
+// queued message reads it.
+static void unmap_if_done(
+  ShmReaderCache & cache, decltype(ShmReaderCache::mappings)::iterator it)
+{
+  if (it->second.superseded && it->second.pins == 0) {
+    munmap(it->second.base, it->second.size);
+    cache.mappings.erase(it);
+  }
+}
+
 // Map (or find the cached mapping of) the segment a descriptor names.
 // Returns nullptr when the segment is gone or fails validation.
 static ShmReaderCache::Mapping * map_segment(
@@ -370,28 +406,23 @@ static ShmReaderCache::Mapping * map_segment(
     return &it->second;  // hot path: integer-keyed lookup, no string work
   }
 
-  // Publisher churn accumulates mappings of rings whose names are gone
-  // (each incarnation gets a fresh name). Sweep them out when the cache has
-  // grown past a handful of publishers, so steady state pays nothing.
-  if (cache.mappings.size() >= 8) {
-    for (auto stale = cache.mappings.begin(); stale != cache.mappings.end(); ) {
-      int probe = shm_open(stale->second.shm_name.c_str(), O_RDONLY, 0);
-      if (probe < 0 && errno == ENOENT && stale->second.pins > 0) {
-        stale->second.superseded = true;  // queued messages still read it
-        ++stale;
-      } else if (probe < 0 && errno == ENOENT) {
-        munmap(stale->second.base, stale->second.size);
-        stale = cache.mappings.erase(stale);
-      } else {
-        if (probe >= 0) {
-          close(probe);
-        }
-        ++stale;
+  // A miss: its publisher is new, or has outgrown its ring. A mapping keeps the memory
+  // of a segment allocated after its publisher unlinked it, so let go of those now.
+  for (auto old = cache.mappings.begin(); old != cache.mappings.end(); ) {
+    const auto current = old++;
+    ShmReaderCache::Mapping & mapping = current->second;
+    if (!mapping.superseded) {
+      const int probe = shm_open(mapping.shm_name.c_str(), O_RDONLY, 0);
+      if (probe >= 0) {
+        close(probe);
+      } else if (errno == ENOENT) {
+        mapping.superseded = true;
       }
     }
+    unmap_if_done(cache, current);
   }
 
-  // Miss: build the segment name (only here, never on the hot hit path).
+  // Build the segment name only here, never on the hot hit path.
   std::string name = make_segment_name(
     domain_id, desc.owner_pid, desc.owner_id, desc.segment_id);
   int fd = shm_open(name.c_str(), O_RDONLY, 0);
@@ -435,29 +466,6 @@ static ShmReaderCache::Mapping * map_segment(
     return nullptr;
   }
 
-  // A new segment generation supersedes older ones from the same ring: same
-  // (owner_pid, owner_id), different segment_id. Drop those stale mappings so a
-  // long-lived subscription doesn't accumulate one mapping per growth step of
-  // every publisher it ever listened to.
-  for (auto stale = cache.mappings.begin(); stale != cache.mappings.end(); ) {
-    if (stale->first.owner_pid == desc.owner_pid &&
-      stale->first.owner_id == desc.owner_id &&
-      stale->first.segment_id != desc.segment_id)
-    {
-      if (stale->second.pins > 0) {
-        // Queued messages still read it. The publisher never writes an old
-        // generation again, so their records stay intact; the last unpin unmaps.
-        stale->second.superseded = true;
-        ++stale;
-        continue;
-      }
-      munmap(stale->second.base, stale->second.size);
-      stale = cache.mappings.erase(stale);
-    } else {
-      ++stale;
-    }
-  }
-
   ShmReaderCache::Mapping mapping;
   mapping.base = static_cast<uint8_t *>(base);
   mapping.size = static_cast<size_t>(st.st_size);
@@ -465,6 +473,7 @@ static ShmReaderCache::Mapping * map_segment(
   // copy, never the live header, which the segment's owner keeps writable.
   mapping.ring_bytes = static_cast<size_t>(header->ring_bytes);
   mapping.shm_name = std::move(name);  // kept for the liveness-probe sweep
+  mapping.superseded = mapping.ring_bytes == single_record_area(desc.payload_size);
   return &cache.mappings.emplace(key, std::move(mapping)).first->second;
 }
 
@@ -549,7 +558,9 @@ bool shm_fetch_payload(
   payload_io.assign(
     reinterpret_cast<const uint8_t *>(record + 1),
     reinterpret_cast<const uint8_t *>(record + 1) + desc.payload_size);
-  return record_unchanged(record, desc);  // false: payload_io holds torn bytes
+  const bool intact = record_unchanged(record, desc);  // false: payload_io holds torn bytes
+  unmap_if_done(cache, cache.mappings.find({desc.owner_pid, desc.owner_id, desc.segment_id}));
+  return intact;
 }
 
 bool shm_pin_payload(
@@ -575,17 +586,15 @@ bool shm_pin_payload(
   return true;
 }
 
-// Caller holds cache.mutex. The last pin of a superseded mapping unmaps it.
+// Caller holds cache.mutex.
 static void unpin_locked(ShmReaderCache & cache, const ShmPayloadDescriptor & desc)
 {
   auto it = cache.mappings.find({desc.owner_pid, desc.owner_id, desc.segment_id});
   if (it == cache.mappings.end() || it->second.pins == 0) {
     return;
   }
-  if (--it->second.pins == 0 && it->second.superseded) {
-    munmap(it->second.base, it->second.size);
-    cache.mappings.erase(it);
-  }
+  --it->second.pins;
+  unmap_if_done(cache, it);
 }
 
 bool shm_pinned_lapped(ShmReaderCache & cache, const ShmPayloadDescriptor & desc)
@@ -702,9 +711,7 @@ void shm_cleanup_orphan_segments(size_t domain_id)
   // Name formats (without the leading '/'):
   //   ros2_uds_data_<domain>_<pid>_<owner>_<segment>   (payload rings)
   //   ros2_uds_tl_<domain>_<pid>_<owner>               (latched caches)
-  // Same dead-PID test as registry_cleanup_stale / cleanup_orphan_socket_files:
-  // /proc only shows PIDs visible in our namespace, and a PID we cannot see
-  // cannot be reached by our sockets either, so unlinking is safe.
+  // Same dead-PID test as registry_cleanup_stale / cleanup_orphan_socket_files.
   char data_prefix[64];
   std::snprintf(data_prefix, sizeof(data_prefix), "ros2_uds_data_%zu_", domain_id);
   const size_t data_len = std::strlen(data_prefix);
@@ -731,10 +738,7 @@ void shm_cleanup_orphan_segments(size_t domain_id)
     if (end == ent->d_name + prefix_len || *end != '_' || pid <= 0) {
       continue;
     }
-    char proc_path[32];
-    std::snprintf(proc_path, sizeof(proc_path), "/proc/%ld", pid);
-    struct stat st;
-    if (stat(proc_path, &st) == -1 && errno == ENOENT) {
+    if (!process_is_alive(static_cast<pid_t>(pid))) {
       char shm_name[NAME_MAX + 2];
       std::snprintf(shm_name, sizeof(shm_name), "/%s", ent->d_name);
       shm_unlink(shm_name);
@@ -873,12 +877,6 @@ bool tl_ring_latch(
   if (!ring.base) {
     return false;  // ring-less publisher (creation failed) — no replay
   }
-  if (!staged_desc && payload_size > TL_EMBED_CAP) {
-    // Over-cap payload whose caller-side staging failed: it cannot fit the
-    // fixed slot, and writing it anyway would run past the slot (and the
-    // mapping). The sample is simply not latched; live sends are unaffected.
-    return false;
-  }
 
   // Over-cap payloads arrive pre-staged by the caller (outside cache_mutex —
   // staging is ms-scale syscalls); the slot then carries the 32-byte
@@ -897,30 +895,47 @@ bool tl_ring_latch(
     slot_payload_size = sizeof(*staged_desc);
   }
 
-  const uint64_t index = ring.next_index;
+  const uint64_t index = ring.next_index++;
   const uint32_t slot = static_cast<uint32_t>((index - 1) % ring.slots);
   uint8_t * slot_base = tl_slot_at(ring, slot);
+  // The segment of the record this one replaces is kept for a while, and the one
+  // kept longest goes back to the caller, so its munmap + shm_unlink run after
+  // cache_mutex is released.
+  if (ring.durable_segs[slot]) {
+    evicted_out = std::move(ring.durable_segs[slot]);
+    std::swap(evicted_out, ring.replaced[ring.next_replaced++ % ring.replaced.size()]);
+  }
 
   // Commit this slot's pages before writing: on a full tmpfs the deferred
-  // allocation would otherwise SIGBUS inside the memcpy below.
+  // allocation would otherwise SIGBUS inside the memcpy below. An over-cap
+  // payload whose caller-side staging failed does not fit the slot at all.
   const off_t slot_off = static_cast<off_t>(slot_base - ring.base);
   const size_t record_bytes =
     sizeof(ShmRecordHeader) + sizeof(WireHeader) + slot_payload_size;
-  const int alloc_err = posix_fallocate(ring.fd, slot_off,
-    static_cast<off_t>(record_bytes));
+  const int alloc_err = slot_payload_size > TL_EMBED_CAP ? ENOSPC :
+    posix_fallocate(ring.fd, slot_off, static_cast<off_t>(record_bytes));
   if (alloc_err != 0) {
     RMW_UDS_LOG_WARN_THROTTLE(
-      5000, "posix_fallocate(latched slot) failed: %s — sample not latched",
-      std::strerror(alloc_err));
+      5000, "latched sample (%zu bytes) could not be stored in shared memory (%s) — "
+      "a late joiner does not get it",
+      payload_size, std::strerror(alloc_err));
+    // Empty the slot (seq 0, never written): the older sample in it would reach a
+    // late joiner as if it were current. Not a plain store, which would SIGBUS if
+    // the slot has no page yet; a pwrite that fails left nothing there to empty.
+    const uint32_t never_written = 0;
+    [[maybe_unused]] const ssize_t n =
+      pwrite(ring.fd, &never_written, sizeof(never_written), slot_off);
     return false;
   }
 
   auto * record = reinterpret_cast<ShmRecordHeader *>(slot_base);
   // Per-record seqlock, absolute-index protocol shared with the payload ring:
-  // odd while the bytes are in flux, even once committed. exchange is an
-  // acq_rel RMW so the payload write cannot be reordered ahead of it.
+  // odd while the bytes are in flux, even once committed. The release fence
+  // keeps the payload write from becoming visible ahead of the odd seq: an
+  // acq_rel exchange alone does not on ARMv8.0 (see write_slot_payload).
   record->seq.exchange(
     static_cast<uint32_t>(index * 2 - 1), std::memory_order_acq_rel);
+  std::atomic_thread_fence(std::memory_order_release);
   record->payload_len = static_cast<uint32_t>(slot_payload_size);
   std::memcpy(slot_base + sizeof(ShmRecordHeader), &slot_hdr, sizeof(WireHeader));
   std::memcpy(
@@ -929,13 +944,7 @@ bool tl_ring_latch(
   record->seq.store(
     static_cast<uint32_t>(index * 2), std::memory_order_release);
 
-  // Evict the overwritten slot's durable segment only AFTER the new record is
-  // committed: until then a puller could still legitimately read the old one.
-  // The evicted handle goes back to the caller so its munmap + shm_unlink
-  // run after cache_mutex is released.
-  evicted_out = std::move(ring.durable_segs[slot]);
   ring.durable_segs[slot] = std::move(staged_seg);
-  ring.next_index = index + 1;
   return true;
 }
 
@@ -969,8 +978,8 @@ bool tl_ring_pull(
   }
   const size_t map_size = static_cast<size_t>(st.st_size);
   void * base = mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, 0);
-  close(fd);  // the mapping keeps the segment alive
   if (base == MAP_FAILED) {
+    close(fd);
     return false;
   }
 
@@ -988,10 +997,33 @@ bool tl_ring_pull(
     (map_size - SHM_RECORD_ALIGN) / stride;
   if (!ok) {
     munmap(base, map_size);
+    close(fd);
     return false;  // stale incarnation or malformed — skip silently
   }
   const uint32_t slots = header->slots;
   const auto * area = static_cast<const uint8_t *>(base) + SHM_RECORD_ALIGN;
+
+  // A slot's seq, or 0 in a page that was never written. The file is sparse, and
+  // reading such a page through the mapping would allocate it: 1 MiB for a /rosout
+  // cache, or a SIGBUS where /dev/shm is full.
+  off_t hole_end = 0;
+  off_t data_end = 0;
+  const auto slot_seq = [&](uint32_t i) -> uint32_t {
+      const off_t at = static_cast<off_t>(SHM_RECORD_ALIGN + i * stride);
+      if (at >= hole_end && at >= data_end) {
+        const off_t data = lseek(fd, at, SEEK_DATA);
+        if (data > at) {
+          hole_end = data;
+        } else if (data < 0 && errno == ENXIO) {
+          hole_end = st.st_size;  // no data from here on
+        } else {
+          data_end = lseek(fd, at, SEEK_HOLE);
+        }
+      }
+      return at < hole_end ? 0 :
+             reinterpret_cast<const ShmRecordHeader *>(area + i * stride)->seq.load(
+        std::memory_order_acquire);
+    };
 
   // Last seq the scan observed in EVERY slot, including the ones that yield
   // no record (never written, or given up on mid-write). A writer filling
@@ -1008,7 +1040,7 @@ bool tl_ring_pull(
     // slot's seq odd poisons that slot alone, and subscription creation
     // never spins on memory a dead writer owned.
     for (int retry = 0; retry < 16; ++retry) {
-      const uint32_t s1 = record->seq.load(std::memory_order_acquire);
+      const uint32_t s1 = slot_seq(i);
       observed[i] = s1;
       if (s1 == 0) {
         break;  // never written
@@ -1054,16 +1086,16 @@ bool tl_ring_pull(
   // writer latched during the scan — the result is not a point-in-time
   // snapshot, and a sequence gap in it may hide a sample the scan missed.
   if (overlapped_out) {
+    hole_end = data_end = 0;  // a slot in a hole may have been written since
     for (uint32_t i = 0; i < slots; ++i) {
-      const auto * rec_hdr =
-        reinterpret_cast<const ShmRecordHeader *>(area + i * stride);
-      if (rec_hdr->seq.load(std::memory_order_acquire) != observed[i]) {
+      if (slot_seq(i) != observed[i]) {
         *overlapped_out = true;
         break;
       }
     }
   }
   munmap(base, map_size);
+  close(fd);
 
   // Oldest-first in sequence order; keep only the newest max_records so the
   // subscriber's depth trim never fires (and never warns) on the backlog.
@@ -1094,6 +1126,7 @@ void tl_ring_close(TlRingWriter & ring)
     ring.shm_name.clear();
   }
   ring.durable_segs.clear();  // dtors unlink the staged large payloads
+  ring.replaced = {};
   ring.slots = 0;
   ring.map_size = 0;
 }

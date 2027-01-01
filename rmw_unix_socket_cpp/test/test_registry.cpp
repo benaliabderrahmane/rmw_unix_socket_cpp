@@ -20,7 +20,11 @@
 #include <csignal>
 #include <cstddef>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #include <dirent.h>
 #include <fcntl.h>
@@ -36,6 +40,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 
+#include "../src/process.hpp"
 #include "../src/registry.hpp"
 
 #ifndef MADV_POPULATE_WRITE
@@ -137,7 +142,7 @@ TEST_F(RegistryTest, AddAndRemoveEntry)
   std::strncpy(entry.node_name, "test_node", sizeof(entry.node_name) - 1);
   std::strncpy(entry.node_namespace, "/test", sizeof(entry.node_namespace) - 1);
 
-  int32_t idx = rmw_uds::registry_add(header, entry);
+  auto idx = rmw_uds::registry_add(header, entry);
   ASSERT_GE(idx, 0);
 
   auto results = rmw_uds::registry_query(
@@ -162,7 +167,7 @@ TEST_F(RegistryTest, GenerationIncrementsOnChange)
   entry.pid = getpid();
   std::strncpy(entry.topic_name, "/gen_test", sizeof(entry.topic_name) - 1);
 
-  int32_t idx = rmw_uds::registry_add(header, entry);
+  auto idx = rmw_uds::registry_add(header, entry);
   ASSERT_GE(idx, 0);
   uint64_t gen1 = rmw_uds::registry_generation(header);
   EXPECT_GT(gen1, gen0);
@@ -180,7 +185,7 @@ TEST_F(RegistryTest, QueryReturnsNamesOfEveryLength)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
   const size_t path_cap = sizeof(rmw_uds::RegistryEntry::socket_path) - 1;
-  std::vector<int32_t> added;
+  std::vector<rmw_uds::RegistryIndex> added;
   for (size_t len = 0; len < sizeof(rmw_uds::RegistryEntry::node_name); ++len) {
     rmw_uds::RegistryEntry e;
     std::memset(&e, 0, sizeof(e));
@@ -192,7 +197,7 @@ TEST_F(RegistryTest, QueryReturnsNamesOfEveryLength)
     std::memset(e.topic_name, 't', len);
     std::memset(e.type_name, 'y', len);
     std::memset(e.socket_path, 'p', std::min(len, path_cap));
-    const int32_t idx = rmw_uds::registry_add(header, e);
+    const auto idx = rmw_uds::registry_add(header, e);
     ASSERT_GE(idx, 0) << "len " << len;
     added.push_back(idx);
   }
@@ -209,7 +214,7 @@ TEST_F(RegistryTest, QueryReturnsNamesOfEveryLength)
     EXPECT_EQ(std::string(std::min(len, path_cap), 'p'), r.socket_path) << "len " << len;
   }
 
-  for (const int32_t idx : added) {
+  for (const auto idx : added) {
     rmw_uds::registry_remove(header, idx);
   }
 }
@@ -230,8 +235,8 @@ TEST_F(RegistryTest, QueryFiltersByType)
   sub_entry.pid = getpid();
   std::strncpy(sub_entry.topic_name, "/topic_a", sizeof(sub_entry.topic_name) - 1);
 
-  int32_t idx1 = rmw_uds::registry_add(header, pub_entry);
-  int32_t idx2 = rmw_uds::registry_add(header, sub_entry);
+  auto idx1 = rmw_uds::registry_add(header, pub_entry);
+  auto idx2 = rmw_uds::registry_add(header, sub_entry);
   ASSERT_GE(idx1, 0);
   ASSERT_GE(idx2, 0);
 
@@ -276,9 +281,9 @@ TEST_F(RegistryTest, QueryTypeFilterExcludesOtherTypesSameTopic)
   srv_entry.pid = getpid();
   std::strncpy(srv_entry.topic_name, "/shared", sizeof(srv_entry.topic_name) - 1);
 
-  int32_t pub_idx = rmw_uds::registry_add(header, pub_entry);
-  int32_t sub_idx = rmw_uds::registry_add(header, sub_entry);
-  int32_t srv_idx = rmw_uds::registry_add(header, srv_entry);
+  auto pub_idx = rmw_uds::registry_add(header, pub_entry);
+  auto sub_idx = rmw_uds::registry_add(header, sub_entry);
+  auto srv_idx = rmw_uds::registry_add(header, srv_entry);
   ASSERT_GE(pub_idx, 0);
   ASSERT_GE(sub_idx, 0);
   ASSERT_GE(srv_idx, 0);
@@ -301,7 +306,7 @@ TEST_F(RegistryTest, QueryTypeFilterExcludesOtherTypesSameTopic)
 TEST_F(RegistryTest, MultipleEntriesSameType)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
-  std::vector<int32_t> indices;
+  std::vector<rmw_uds::RegistryIndex> indices;
 
   for (int i = 0; i < 50; ++i) {
     rmw_uds::RegistryEntry entry;
@@ -310,7 +315,7 @@ TEST_F(RegistryTest, MultipleEntriesSameType)
     entry.pid = getpid();
     std::snprintf(entry.node_name, sizeof(entry.node_name), "node_%d", i);
     std::strncpy(entry.node_namespace, "/", sizeof(entry.node_namespace) - 1);
-    int32_t idx = rmw_uds::registry_add(header, entry);
+    auto idx = rmw_uds::registry_add(header, entry);
     ASSERT_GE(idx, 0);
     indices.push_back(idx);
   }
@@ -318,7 +323,7 @@ TEST_F(RegistryTest, MultipleEntriesSameType)
   auto nodes = rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr);
   EXPECT_EQ(50u, nodes.size());
 
-  for (int32_t idx : indices) {
+  for (const auto idx : indices) {
     rmw_uds::registry_remove(header, idx);
   }
 }
@@ -331,14 +336,14 @@ TEST_F(RegistryTest, MultipleEntriesSameType)
 TEST_F(RegistryTest, HighWaterBoundsScanWithoutLosingTopEntry)
 {
   auto * header = rmw_uds::registry_header(registry_ptr);
-  std::vector<int32_t> idx;
+  std::vector<rmw_uds::RegistryIndex> idx;
   for (int i = 0; i < 5; ++i) {
     rmw_uds::RegistryEntry e;
     std::memset(&e, 0, sizeof(e));
     e.type = rmw_uds::ENTRY_NODE;
     e.pid = getpid();
     std::snprintf(e.node_name, sizeof(e.node_name), "hw_%d", i);
-    int32_t k = rmw_uds::registry_add(header, e);
+    auto k = rmw_uds::registry_add(header, e);
     ASSERT_GE(k, 0);
     idx.push_back(k);
   }
@@ -355,7 +360,7 @@ TEST_F(RegistryTest, HighWaterBoundsScanWithoutLosingTopEntry)
   auto all = rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr);
   EXPECT_EQ(5u, all.size());
 
-  for (int32_t k : idx) {
+  for (const auto k : idx) {
     rmw_uds::registry_remove(header, k);
   }
 }
@@ -380,8 +385,8 @@ TEST_F(RegistryTest, CleanupStaleRemovesDeadPidEntries)
   live_entry.pid = getpid();
   std::strncpy(live_entry.node_name, "alive", sizeof(live_entry.node_name) - 1);
 
-  int32_t dead_idx = rmw_uds::registry_add(header, dead_entry);
-  int32_t live_idx = rmw_uds::registry_add(header, live_entry);
+  auto dead_idx = rmw_uds::registry_add(header, dead_entry);
+  auto live_idx = rmw_uds::registry_add(header, live_entry);
   ASSERT_GE(dead_idx, 0);
   ASSERT_GE(live_idx, 0);
 
@@ -392,6 +397,122 @@ TEST_F(RegistryTest, CleanupStaleRemovesDeadPidEntries)
 
   ASSERT_EQ(1u, remaining.size());
   EXPECT_EQ("alive", remaining[0].node_name);
+}
+
+// A process that has exited is dead even before its parent collects it, and one whose
+// main thread has ended while another thread runs is not. /proc calls both zombies. It
+// also has an entry for a number that has come back as that of a thread.
+TEST_F(RegistryTest, CleanupTellsAnExitedProcessFromOneWithoutItsMainThread)
+{
+  const int own = static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0));
+  if (own < 0) {
+    GTEST_SKIP() << "no pidfd_open here (" << std::strerror(errno) << "): zombies count as alive";
+  }
+  close(own);
+  std::thread([] {
+      EXPECT_FALSE(rmw_uds::process_is_alive(static_cast<pid_t>(syscall(SYS_gettid))));
+    }).join();
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  const pid_t exited = fork();
+  ASSERT_GE(exited, 0);
+  if (exited == 0) {_exit(0);}
+  const pid_t running = fork();
+  ASSERT_GE(running, 0);
+  if (running == 0) {
+    std::thread([] {for (;;) {pause();}}).detach();
+    syscall(SYS_exit, 0);  // ends this thread only
+  }
+  for (const pid_t pid : {exited, running}) {
+    std::string stat;
+    for (int i = 0; i < 5000 && stat.find(") Z ") == std::string::npos; ++i) {
+      usleep(1000);
+      std::getline(std::ifstream("/proc/" + std::to_string(pid) + "/stat"), stat);
+    }
+    ASSERT_NE(std::string::npos, stat.find(") Z ")) << stat;
+    rmw_uds::RegistryEntry e;
+    std::memset(&e, 0, sizeof(e));
+    e.type = rmw_uds::ENTRY_NODE;
+    e.pid = pid;
+    std::snprintf(e.node_name, sizeof(e.node_name), pid == exited ? "exited" : "running");
+    ASSERT_GE(rmw_uds::registry_add(header, e), 0);
+  }
+
+  rmw_uds::registry_cleanup_stale(header);
+  const auto left = rmw_uds::registry_query(
+    header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr);
+  kill(running, SIGKILL);
+  waitpid(running, nullptr, 0);
+  waitpid(exited, nullptr, 0);
+  rmw_uds::registry_cleanup_stale(header);
+  EXPECT_TRUE(
+    rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr).empty());
+
+  ASSERT_EQ(1u, left.size());
+  EXPECT_EQ("running", left[0].node_name);
+}
+
+// A slot that was reaped and reused belongs to its new owner: the remove of the old
+// one, which comes when that endpoint is destroyed, must not touch it.
+TEST_F(RegistryTest, RemoveLeavesAReusedSlotAlone)
+{
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  rmw_uds::RegistryEntry e;
+  std::memset(&e, 0, sizeof(e));
+  e.type = rmw_uds::ENTRY_NODE;
+  e.pid = getpid();
+  std::snprintf(e.node_name, sizeof(e.node_name), "old");
+  const auto old_entry = rmw_uds::registry_add(header, e);
+  rmw_uds::registry_remove(header, old_entry);  // as a process that took it for dead does
+  std::snprintf(e.node_name, sizeof(e.node_name), "new");
+  const auto new_entry = rmw_uds::registry_add(header, e);
+  ASSERT_EQ(static_cast<int32_t>(old_entry), static_cast<int32_t>(new_entry));
+
+  rmw_uds::registry_remove(header, old_entry);
+  EXPECT_EQ(
+    1u, rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, "new", nullptr).size());
+  rmw_uds::registry_remove(header, new_entry);
+  EXPECT_TRUE(
+    rmw_uds::registry_query(header, rmw_uds::ENTRY_NODE, nullptr, nullptr, nullptr).empty());
+}
+
+// Any process of the domain can write a slot's path, so neither a reap nor a
+// remove may delete what it names: a root process would delete any file for it.
+TEST_F(RegistryTest, NeitherReapNorRemoveDeletesWhatASlotNames)
+{
+  auto * header = rmw_uds::registry_header(registry_ptr);
+  char file[] = "/tmp/rmw_uds_victim_XXXXXX";
+  int fd = mkstemp(file);
+  ASSERT_GE(fd, 0);
+  close(fd);
+  const char * segment = "/ros2_uds_tl_98_victim";  // the shape of a latched cache's name
+  fd = shm_open(segment, O_CREAT | O_RDWR, 0600);
+  ASSERT_GE(fd, 0);
+  close(fd);
+
+  for (const char * path : {static_cast<const char *>(file), segment}) {
+    rmw_uds::RegistryEntry entry;
+    std::memset(&entry, 0, sizeof(entry));
+    entry.type = rmw_uds::ENTRY_PUBLISHER;
+    std::strncpy(entry.socket_path, path, sizeof(entry.socket_path) - 1);
+    entry.pid = DEAD_PID;
+    ASSERT_GE(rmw_uds::registry_add(header, entry), 0);
+    rmw_uds::registry_cleanup_stale(header);
+    EXPECT_TRUE(
+      rmw_uds::registry_query(
+        header, rmw_uds::ENTRY_PUBLISHER, nullptr, nullptr, nullptr).empty());
+
+    entry.pid = getpid();
+    const auto idx = rmw_uds::registry_add(header, entry);
+    ASSERT_GE(idx, 0);
+    rmw_uds::registry_remove(header, idx);
+  }
+
+  EXPECT_EQ(0, access(file, F_OK)) << "a slot's path was unlinked";
+  fd = shm_open(segment, O_RDWR, 0);
+  EXPECT_GE(fd, 0) << "a slot's segment name was unlinked";
+  if (fd >= 0) {close(fd);}
+  unlink(file);
+  shm_unlink(segment);
 }
 
 // Fill the registry, then call registry_add again: the overflow path must
@@ -428,16 +549,14 @@ TEST_F(RegistryTest, AddReclaimsStaleSlotsOnOverflow)
   live.type = rmw_uds::ENTRY_NODE;
   live.pid = getpid();
   std::strncpy(live.node_name, "survivor", sizeof(live.node_name) - 1);
-  int32_t live_idx = rmw_uds::registry_add(header, live);
+  auto live_idx = rmw_uds::registry_add(header, live);
   EXPECT_GE(live_idx, 0);
 
   auto results = rmw_uds::registry_query(
     header, rmw_uds::ENTRY_NODE, nullptr, "survivor", nullptr);
   EXPECT_EQ(1u, results.size());
 
-  for (uint32_t i = 0; i < header->max_entries; ++i) {
-    rmw_uds::registry_remove(header, static_cast<int32_t>(i));
-  }
+  rmw_uds::registry_remove(header, live_idx);
   header->max_entries = original_max;
 }
 
@@ -481,7 +600,7 @@ TEST_F(RegistryTest, OpenReplacesShmWithWrongSize)
   e.type = rmw_uds::ENTRY_NODE;
   e.pid = getpid();
   std::strncpy(e.node_name, "post_recovery", sizeof(e.node_name) - 1);
-  int32_t idx = rmw_uds::registry_add(header, e);
+  auto idx = rmw_uds::registry_add(header, e);
   ASSERT_GE(idx, 0);
   rmw_uds::registry_remove(header, idx);
 }
@@ -533,7 +652,8 @@ static bool holds_open(pid_t pid, const struct stat & obj)
 }
 
 // An opener that finds another process initializing (holding the flock on a
-// version-0 object) waits for it rather than initializing the registry again.
+// version-0 object) waits for it rather than initializing the registry again,
+// and does not wait for that process to stop using it.
 TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
 {
   constexpr uint64_t kChildMark = 0x5eed;
@@ -549,11 +669,14 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
   const pid_t parent = getpid();
   int locked[2];
+  int opened[2];
   ASSERT_EQ(0, pipe(locked));
+  ASSERT_EQ(0, pipe(opened));
   pid_t child = fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
     close(locked[0]);
+    close(opened[1]);
     int fd = shm_open(name, O_RDWR, 0666);
     if (fd < 0 || flock(fd, LOCK_EX) != 0) {_exit(1);}
     auto _w [[maybe_unused]] = write(locked[1], "x", 1);
@@ -572,9 +695,13 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
     h->max_entries = rmw_uds::REGISTRY_MAX_ENTRIES;
     h->generation.store(kChildMark);  // initialize_header leaves generation 0
     h->version.store(rmw_uds::REGISTRY_VERSION, std::memory_order_release);
-    _exit(0);  // releases the lock
+    flock(fd, LOCK_SH);  // as every user of a registry does
+    char c;
+    auto _r [[maybe_unused]] = read(opened[0], &c, 1);
+    _exit(0);
   }
   close(locked[1]);
+  close(opened[0]);
   char c;
   auto _r [[maybe_unused]] = read(locked[0], &c, 1);
   close(locked[0]);
@@ -582,6 +709,7 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   const auto start = std::chrono::steady_clock::now();
   registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
   const auto waited = std::chrono::steady_clock::now() - start;
+  close(opened[1]);
   // Read before the reap: once the child has exited it has published, so a
   // read after it would also pass for an open that returned too early.
   uint64_t mark = 0;
@@ -597,6 +725,7 @@ TEST_F(RegistryTest, OpenWaitsForAnInitializerHoldingTheLock)
   ASSERT_GE(registry_fd, 0);
   EXPECT_EQ(kChildMark, mark) << "initialized instead of waiting";
   EXPECT_GE(waited, std::chrono::milliseconds(250)) << "initialized instead of waiting";
+  EXPECT_LT(waited, std::chrono::milliseconds(1500)) << "waited for the lock, not the registry";
   EXPECT_EQ(rmw_uds::REGISTRY_VERSION, version);
 }
 
@@ -625,12 +754,11 @@ TEST_F(RegistryTest, OpenGivesUpOnAStuckLockHolder)
   close(obj);
 }
 
-// An open that created or initialized the registry unlocks it before it
-// returns. If a policy refuses the unlock (EPERM from seccomp or an LSM), the
-// mapping keeps the lock for the life of the process, and every later opener
-// that misses the ready fast path times out on it. The open must fail and
-// release the lock with its mapping and descriptor.
-TEST_F(RegistryTest, OpenFailsAndReleasesTheLockWhenUnlockIsRefused)
+// An open that created or initialized the registry gives up its exclusive lock
+// before it returns. If a policy refuses the unlock (EPERM from seccomp or an
+// LSM), a mapping of that open file would keep the lock for the life of the
+// process, and every later opener would time out on it.
+TEST_F(RegistryTest, OpenReleasesTheExclusiveLockWhenUnlockIsRefused)
 {
   rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
   registry_ptr = nullptr;
@@ -657,10 +785,10 @@ TEST_F(RegistryTest, OpenFailsAndReleasesTheLockWhenUnlockIsRefused)
     }
     void * ptr = nullptr;
     size_t size = 0;
-    if (rmw_uds::registry_open(domain_id, &ptr, &size) >= 0) {_exit(2);}
+    if (rmw_uds::registry_open(domain_id, &ptr, &size) < 0) {_exit(2);}
     int fd = shm_open(name, O_RDWR, 0666);
     if (fd < 0) {_exit(3);}
-    _exit(flock(fd, LOCK_EX | LOCK_NB) == 0 ? 0 : 4);
+    _exit(flock(fd, LOCK_SH | LOCK_NB) == 0 ? 0 : 4);
   }
   int status = 0;
   ASSERT_EQ(child, waitpid(child, &status, 0));
@@ -669,18 +797,21 @@ TEST_F(RegistryTest, OpenFailsAndReleasesTheLockWhenUnlockIsRefused)
     GTEST_SKIP() << "cannot install a seccomp filter here";
   }
   EXPECT_EQ(0, WEXITSTATUS(status))
-    << "2: open succeeded with the lock still held, 3: no registry was created, "
-    "4: the lock is still held after the failed open";
+    << "2: the open failed, 3: no registry was created, 4: the exclusive lock is still held";
 }
 
-// Joining a running domain takes no lock, so a held lock does not stop it.
-TEST_F(RegistryTest, OpenOfAnInitializedRegistryIgnoresTheLock)
+// A process that holds the exclusive lock for good (stuck or hostile) delays those
+// that join a running domain, but does not stop them.
+TEST_F(RegistryTest, OpenOfAnInitializedRegistryGoesOnWithoutTheLock)
 {
   char name[64];
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
+  registry_ptr = nullptr;
+  registry_fd = -1;
   int other = shm_open(name, O_RDWR, 0666);
   ASSERT_GE(other, 0);
-  ASSERT_EQ(0, flock(other, LOCK_EX));
+  ASSERT_EQ(0, flock(other, LOCK_EX | LOCK_NB));
 
   void * ptr = nullptr;
   size_t size = 0;
@@ -688,11 +819,44 @@ TEST_F(RegistryTest, OpenOfAnInitializedRegistryIgnoresTheLock)
   int fd = rmw_uds::registry_open(domain_id, &ptr, &size);
   const auto waited = std::chrono::steady_clock::now() - start;
   EXPECT_GE(fd, 0);
-  EXPECT_LT(waited, std::chrono::milliseconds(500));
+  EXPECT_LT(waited, std::chrono::seconds(10));
   if (fd >= 0) {
     rmw_uds::registry_close(fd, ptr, size);
   }
   close(other);
+}
+
+// Every process shares the registry's flock from open to close, and an opener
+// deletes a registry of another layout only under the exclusive one. So a partial
+// upgrade gets an error instead of a second graph beside the first, and a registry
+// that nobody has open is replaced.
+TEST_F(RegistryTest, OpenNeverDeletesARegistryInUse)
+{
+  void * joined_ptr = nullptr;
+  size_t joined_size = 0;
+  const int joined = rmw_uds::registry_open(domain_id, &joined_ptr, &joined_size);
+  ASSERT_GE(joined, 0);
+  rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);  // its creator leaves
+  registry_ptr = nullptr;
+  rmw_uds::registry_header(joined_ptr)->version.store(rmw_uds::REGISTRY_VERSION + 1);
+
+  testing::internal::CaptureStderr();
+  registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
+  const std::string log = testing::internal::GetCapturedStderr();
+  struct stat st {};
+  EXPECT_EQ(0, fstat(joined, &st));
+  EXPECT_EQ(1u, st.st_nlink) << "deleted while a process has it open";
+  EXPECT_EQ(-1, registry_fd);
+  EXPECT_NE(std::string::npos, log.find("domain " + std::to_string(domain_id))) << log;
+  EXPECT_NE(std::string::npos, log.find("pid " + std::to_string(getpid()))) << log;
+
+  rmw_uds::registry_close(joined, joined_ptr, joined_size);
+  if (registry_fd < 0) {
+    registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
+  }
+  ASSERT_GE(registry_fd, 0);
+  EXPECT_EQ(
+    rmw_uds::REGISTRY_VERSION, rmw_uds::registry_header(registry_ptr)->version.load());
 }
 
 // The registry takes tmpfs memory only for the pages in use, so it fits a
@@ -706,21 +870,21 @@ TEST_F(RegistryTest, RegistryCommitsOnlyThePagesInUse)
     GTEST_SKIP() << "kernel before 5.14: the registry is zero-filled at creation, as before";
   }
   auto * header = rmw_uds::registry_header(registry_ptr);
-  std::vector<int32_t> indices;
+  std::vector<rmw_uds::RegistryIndex> indices;
   for (int i = 0; i < 10; ++i) {
     rmw_uds::RegistryEntry e;
     std::memset(&e, 0, sizeof(e));
     e.type = rmw_uds::ENTRY_NODE;
     e.pid = getpid();
     std::snprintf(e.node_name, sizeof(e.node_name), "sparse_%d", i);
-    int32_t idx = rmw_uds::registry_add(header, e);
+    auto idx = rmw_uds::registry_add(header, e);
     ASSERT_GE(idx, 0);
     indices.push_back(idx);
   }
   struct stat st;
   ASSERT_EQ(0, fstat(registry_fd, &st));
   EXPECT_LT(static_cast<int64_t>(st.st_blocks) * 512, 4 * 1024 * 1024);
-  for (int32_t idx : indices) {
+  for (const auto idx : indices) {
     rmw_uds::registry_remove(header, idx);
   }
 }
@@ -905,10 +1069,22 @@ TEST_F(RegistryTest, OpenReclaimsAStaleRegistryOnAFullDevShm)
   }
 }
 
-// Two openers waiting on the lock of the same stale (wrong-size) object: the
-// first reclaims it and creates a fresh registry; the second must join that
-// one, not unlink it and split the domain.
-TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
+// What another process does before the next flock() of this one.
+static std::function<void()> before_flock;
+
+// The one that registry_open calls, in place of the C library's.
+extern "C" int flock(int fd, int operation) noexcept
+{
+  if (before_flock) {
+    std::exchange(before_flock, nullptr)();
+  }
+  return static_cast<int>(syscall(SYS_flock, fd, operation));
+}
+
+// An opener has a stale (wrong-size) registry open, and before it gets the lock,
+// another one deletes it and creates a fresh one. The first must join that one,
+// not delete it by name and split the domain.
+TEST_F(RegistryTest, OpenJoinsTheRegistryThatReplacedAStaleOne)
 {
   rmw_uds::registry_close(registry_fd, registry_ptr, registry_size);
   registry_ptr = nullptr;
@@ -916,114 +1092,25 @@ TEST_F(RegistryTest, OpenersOfAStaleRegistryEndUpOnTheSameOne)
   char name[64];
   std::snprintf(name, sizeof(name), "/ros2_uds_%zu", domain_id);
   shm_unlink(name);
+  const int stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+  ASSERT_GE(stale, 0);
+  ASSERT_EQ(0, ftruncate(stale, 4096));
+  close(stale);
 
-  // A failed fork or ASSERT returns early: unlock the stale object, close the
-  // pipes, and kill and reap the children all the same.
-  struct Owned
-  {
-    int go[2] = {-1, -1};
-    int inode_pipe[2] = {-1, -1};
-    int stale = -1;
-    std::vector<pid_t> children;  // -1 once reaped: never kill a recycled pid
-    ~Owned()
-    {
-      if (stale >= 0) {
-        flock(stale, LOCK_UN);
-        close(stale);
-      }
-      for (int fd : {go[0], go[1], inode_pipe[0], inode_pipe[1]}) {
-        if (fd >= 0) {
-          close(fd);
-        }
-      }
-      for (pid_t pid : children) {
-        if (pid > 0) {
-          kill(pid, SIGKILL);
-          waitpid(pid, nullptr, 0);
-        }
-      }
-    }
-  } own;
-  int (&go)[2] = own.go;
-  int (&inode_pipe)[2] = own.inode_pipe;
-  int & stale = own.stale;
-  std::vector<pid_t> & children = own.children;
-  auto close_owned = [](int & fd) {
-      close(fd);
-      fd = -1;
+  int other_fd = -1;
+  void * other_ptr = nullptr;
+  size_t other_size = 0;
+  before_flock = [&]() {
+      other_fd = rmw_uds::registry_open(domain_id, &other_ptr, &other_size);
     };
-
-  // The children fork before the stale object exists, so they can hold it
-  // only through their own open, and start when go closes.
-  ASSERT_EQ(0, pipe(go));
-  ASSERT_EQ(0, pipe(inode_pipe));
-  for (int i = 0; i < 2; ++i) {
-    pid_t pid = fork();
-    if (pid < 0) {
-      ADD_FAILURE() << "fork failed";
-      break;
-    }
-    if (pid == 0) {
-      close(go[1]);
-      close(inode_pipe[0]);
-      char c;
-      auto _r [[maybe_unused]] = read(go[0], &c, 1);
-      void * ptr = nullptr;
-      size_t sz = 0;
-      int fd = rmw_uds::registry_open(domain_id, &ptr, &sz);
-      struct stat st;
-      ino_t ino = (fd >= 0 && fstat(fd, &st) == 0) ? st.st_ino : 0;
-      auto _w [[maybe_unused]] = write(inode_pipe[1], &ino, sizeof(ino));
-      _exit(fd >= 0 ? 0 : 1);
-    }
-    children.push_back(pid);
-  }
-  close_owned(go[0]);
-  close_owned(inode_pipe[1]);
-  stale = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
-  struct stat stale_st {};
-  const bool staged = stale >= 0 && ftruncate(stale, 4096) == 0 &&
-    flock(stale, LOCK_EX) == 0 && fstat(stale, &stale_st) == 0;  // openers queue behind
-  close_owned(go[1]);  // start the children, even on failure, so none is left waiting
-  ASSERT_TRUE(staged);
-  ASSERT_EQ(2u, children.size());
-  // Release the lock only once both openers hold the stale object: an opener
-  // that opened the name after the reclaim would join the fresh registry
-  // whatever registry_open does with a stale object it holds.
-  auto both_hold = [&]() {
-      return holds_open(children[0], stale_st) && holds_open(children[1], stale_st);
-    };
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!both_hold() && std::chrono::steady_clock::now() < deadline) {
-    usleep(1000);
-  }
-  EXPECT_TRUE(both_hold()) << "an opener never opened the stale object";
-  flock(stale, LOCK_UN);
-  close_owned(stale);
-
-  std::vector<ino_t> inodes;
-  ino_t ino;
-  while (read(inode_pipe[0], &ino, sizeof(ino)) == static_cast<ssize_t>(sizeof(ino))) {
-    inodes.push_back(ino);
-  }
-  close_owned(inode_pipe[0]);
-  for (pid_t & pid : children) {
-    int status = 0;
-    EXPECT_EQ(pid, waitpid(pid, &status, 0));
-    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    pid = -1;
-  }
-  ASSERT_EQ(2u, inodes.size());
-  EXPECT_EQ(inodes[0], inodes[1]) << "the openers ended up on different registries";
-  int now = shm_open(name, O_RDWR, 0666);
-  ASSERT_GE(now, 0);
-  struct stat st;
-  ASSERT_EQ(0, fstat(now, &st));
-  EXPECT_EQ(st.st_ino, inodes[0]) << "the name no longer points at their registry";
-  close(now);
-
-  registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);  // for TearDown
+  registry_fd = rmw_uds::registry_open(domain_id, &registry_ptr, &registry_size);
+  ASSERT_GE(other_fd, 0);
   ASSERT_GE(registry_fd, 0);
+  struct stat other, own;
+  ASSERT_EQ(0, fstat(other_fd, &other));
+  ASSERT_EQ(0, fstat(registry_fd, &own));
+  EXPECT_EQ(other.st_ino, own.st_ino) << "the openers ended up on different registries";
+  rmw_uds::registry_close(other_fd, other_ptr, other_size);
 }
 
 // Processes that open a new registry at the same instant all end up on one
@@ -1121,7 +1208,7 @@ TEST_F(RegistryTest, AddOverflowKeepsLivePidEntries)
   extra.type = rmw_uds::ENTRY_NODE;
   extra.pid = getpid();
   std::strncpy(extra.node_name, "extra", sizeof(extra.node_name) - 1);
-  int32_t extra_idx = rmw_uds::registry_add(header, extra);
+  auto extra_idx = rmw_uds::registry_add(header, extra);
   EXPECT_GE(extra_idx, 0);
 
   auto all = rmw_uds::registry_query(
@@ -1134,9 +1221,6 @@ TEST_F(RegistryTest, AddOverflowKeepsLivePidEntries)
       << "dead-PID entry '" << r.node_name << "' survived overflow cleanup";
   }
 
-  for (uint32_t i = 0; i < header->max_entries; ++i) {
-    rmw_uds::registry_remove(header, static_cast<int32_t>(i));
-  }
   header->max_entries = original_max;
 }
 
@@ -1155,30 +1239,30 @@ TEST_F(RegistryTest, DoorbellBitTracksDoorbellSlots)
   rmw_uds::RegistryEntry e;
   std::memset(&e, 0, sizeof(e));
   e.pid = getpid();
-  std::vector<int32_t> nodes;
+  std::vector<rmw_uds::RegistryIndex> nodes;
   e.type = rmw_uds::ENTRY_NODE;
   for (int i = 0; i < 70; ++i) {  // push the doorbell into the second word
     nodes.push_back(rmw_uds::registry_add(header, e));
     ASSERT_GE(nodes.back(), 0);
   }
   e.type = rmw_uds::ENTRY_DOORBELL;
-  const int32_t bell = rmw_uds::registry_add(header, e);
+  const auto bell = rmw_uds::registry_add(header, e);
   ASSERT_EQ(70, bell);
   EXPECT_TRUE(doorbell_bit(header, bell));
-  for (int32_t n : nodes) {
+  for (const auto n : nodes) {
     EXPECT_FALSE(doorbell_bit(header, n)) << "node slot " << n;
   }
   rmw_uds::registry_remove(header, bell);
   EXPECT_FALSE(doorbell_bit(header, bell)) << "remove left the bit set";
 
   e.pid = DEAD_PID;  // a crashed process's doorbell
-  const int32_t ghost = rmw_uds::registry_add(header, e);
+  const auto ghost = rmw_uds::registry_add(header, e);
   ASSERT_GE(ghost, 0);
   EXPECT_TRUE(doorbell_bit(header, ghost));
   rmw_uds::registry_cleanup_stale(header);
   EXPECT_FALSE(doorbell_bit(header, ghost)) << "stale reclaim left the bit set";
 
-  for (int32_t n : nodes) {
+  for (const auto n : nodes) {
     rmw_uds::registry_remove(header, n);
   }
 }
@@ -1224,21 +1308,21 @@ TEST_F(RegistryTest, MutationRingsOnlyDoorbellSlots)
   std::memset(&e, 0, sizeof(e));
   e.pid = getpid();
   e.type = rmw_uds::ENTRY_NODE;
-  std::vector<int32_t> fill;
+  std::vector<rmw_uds::RegistryIndex> fill;
   for (int i = 0; i < 130; ++i) {
     fill.push_back(rmw_uds::registry_add(header, e));
   }
   e.type = rmw_uds::ENTRY_DOORBELL;
   std::strncpy(e.socket_path, bind_socket("high").c_str(), sizeof(e.socket_path) - 1);
-  const int32_t high = rmw_uds::registry_add(header, e);  // word 2
+  const auto high = rmw_uds::registry_add(header, e);  // word 2
   rmw_uds::registry_remove(header, fill[5]);
   std::strncpy(e.socket_path, bind_socket("low").c_str(), sizeof(e.socket_path) - 1);
-  const int32_t low = rmw_uds::registry_add(header, e);  // reuses slot 5, word 0
+  const auto low = rmw_uds::registry_add(header, e);  // reuses slot 5, word 0
   ASSERT_EQ(130, high);
   ASSERT_EQ(5, low);
   e.type = rmw_uds::ENTRY_SUBSCRIPTION;
   std::strncpy(e.socket_path, bind_socket("data").c_str(), sizeof(e.socket_path) - 1);
-  const int32_t data = rmw_uds::registry_add(header, e);
+  const auto data = rmw_uds::registry_add(header, e);
   ASSERT_GE(data, 0);
   header->doorbell_bits[data / 64].fetch_or(uint64_t{1} << (data % 64));
   pending(socks[0]);
@@ -1246,16 +1330,16 @@ TEST_F(RegistryTest, MutationRingsOnlyDoorbellSlots)
 
   e.type = rmw_uds::ENTRY_NODE;
   e.socket_path[0] = '\0';
-  const int32_t node = rmw_uds::registry_add(header, e);
+  const auto node = rmw_uds::registry_add(header, e);
   EXPECT_EQ(1, pending(socks[0])) << "doorbell in slot " << high << " not rung";
   EXPECT_EQ(1, pending(socks[1])) << "doorbell in slot " << low << " not rung";
   EXPECT_EQ(0, pending(socks[2])) << "a stale bit sent the wake octet to a data socket";
 
   header->doorbell_bits[data / 64].fetch_and(~(uint64_t{1} << (data % 64)));
-  for (int32_t idx : {node, data, high, low}) {
+  for (const auto idx : {node, data, high, low}) {
     rmw_uds::registry_remove(header, idx);
   }
-  for (int32_t idx : fill) {
+  for (const auto idx : fill) {
     rmw_uds::registry_remove(header, idx);
   }
   for (size_t i = 0; i < socks.size(); ++i) {
@@ -1276,23 +1360,23 @@ TEST_F(RegistryTest, MutationRingsDoorbellsAtWordBoundary)
   std::memset(&e, 0, sizeof(e));
   e.pid = getpid();
   e.type = rmw_uds::ENTRY_NODE;
-  std::vector<int32_t> fill;
+  std::vector<rmw_uds::RegistryIndex> fill;
   for (int i = 0; i < 63; ++i) {
     fill.push_back(rmw_uds::registry_add(header, e));
   }
   e.type = rmw_uds::ENTRY_DOORBELL;
   std::strncpy(e.socket_path, bind_test_socket("b63", socks, paths).c_str(),
     sizeof(e.socket_path) - 1);
-  const int32_t b63 = rmw_uds::registry_add(header, e);
+  const auto b63 = rmw_uds::registry_add(header, e);
   std::strncpy(e.socket_path, bind_test_socket("b64", socks, paths).c_str(),
     sizeof(e.socket_path) - 1);
-  const int32_t b64 = rmw_uds::registry_add(header, e);
+  const auto b64 = rmw_uds::registry_add(header, e);
   ASSERT_EQ(63, b63);
   ASSERT_EQ(64, b64);
 
   e.type = rmw_uds::ENTRY_NODE;
   e.socket_path[0] = '\0';
-  const int32_t node = rmw_uds::registry_add(header, e);  // slot 65: one ring
+  const auto node = rmw_uds::registry_add(header, e);  // slot 65: one ring
   ASSERT_EQ(65, node);
   EXPECT_EQ(1, pending(socks[0])) << "doorbell in slot 63 not rung exactly once";
   EXPECT_EQ(1, pending(socks[1])) << "doorbell in slot 64 not rung exactly once";
@@ -1300,10 +1384,10 @@ TEST_F(RegistryTest, MutationRingsDoorbellsAtWordBoundary)
   EXPECT_EQ(1, pending(socks[0]));
   EXPECT_EQ(1, pending(socks[1]));
 
-  for (int32_t idx : {b63, b64}) {
+  for (const auto idx : {b63, b64}) {
     rmw_uds::registry_remove(header, idx);
   }
-  for (int32_t idx : fill) {
+  for (const auto idx : fill) {
     rmw_uds::registry_remove(header, idx);
   }
   for (size_t i = 0; i < socks.size(); ++i) {
@@ -1327,7 +1411,7 @@ TEST_F(RegistryTest, CorruptHeaderBoundsStayInsideTheRegistry)
   e.type = rmw_uds::ENTRY_DOORBELL;
   std::strncpy(e.socket_path, bind_test_socket("corrupt", socks, paths).c_str(),
     sizeof(e.socket_path) - 1);
-  const int32_t bell = rmw_uds::registry_add(header, e);
+  const auto bell = rmw_uds::registry_add(header, e);
   ASSERT_GE(bell, 0);
 
   const uint32_t original_max = header->max_entries;
@@ -1338,7 +1422,7 @@ TEST_F(RegistryTest, CorruptHeaderBoundsStayInsideTheRegistry)
   e.type = rmw_uds::ENTRY_NODE;
   e.socket_path[0] = '\0';
   std::strncpy(e.node_name, "corrupt_bounds", sizeof(e.node_name) - 1);
-  const int32_t node = rmw_uds::registry_add(header, e);
+  const auto node = rmw_uds::registry_add(header, e);
   ASSERT_GE(node, 0);
   EXPECT_EQ(1, pending(socks[0])) << "the doorbell was not rung";
   EXPECT_EQ(1u, rmw_uds::registry_query(

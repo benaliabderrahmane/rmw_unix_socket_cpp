@@ -258,7 +258,7 @@ bool subscription_needs_listener(UdsSubscription * sub)
 
 void forget_graph_events(UdsContext * ctx, void * endpoint, rmw_event_type_t matched_type)
 {
-  if (!ctx) {
+  if (!ctx || listener_is_inherited(ctx)) {
     return;
   }
   // Serialised with the callback setters, like their clear path: a set on
@@ -415,6 +415,9 @@ rmw_ret_t rmw_event_set_callback(
       RMW_SET_ERROR_MSG("event endpoint has no context");
       return RMW_RET_ERROR;
     }
+    if (rmw_uds::listener_is_inherited(ctx)) {
+      return rmw_uds::set_callback_without_listener(callback);
+    }
     // Serialised with listener_set_callback, which shares this socket watch.
     std::lock_guard<std::recursive_mutex> registration(ctx->listener_registration_mutex);
     if (callback) {
@@ -448,6 +451,9 @@ rmw_ret_t rmw_event_set_callback(
   if (!ctx) {
     RMW_SET_ERROR_MSG("event endpoint has no context");
     return RMW_RET_ERROR;
+  }
+  if (rmw_uds::listener_is_inherited(ctx)) {
+    return rmw_uds::set_callback_without_listener(callback);
   }
   // Serialised per context like listener_set_callback, so a concurrent set and
   // clear leave the callback and its graph_events entry agreeing. event_mutex

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 
 #include <string>
 
@@ -122,6 +123,59 @@ TEST(RmwInitTest, InitShutdownLifecycle)
   ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
   EXPECT_EQ(rmw_get_implementation_identifier(), context.implementation_identifier);
   EXPECT_EQ(96u, context.actual_domain_id);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
+// Whoever owns /tmp/ros2_uds can turn a domain's directory into a symlink. Init
+// refuses it, and leaves nothing in the directory behind it.
+TEST(RmwInitTest, InitRefusesASymlinkedSocketDirectory)
+{
+  char victim[] = "/tmp/rmw_uds_victim_XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(victim));
+  mkdir("/tmp/ros2_uds", 0777);
+  const char * link = "/tmp/ros2_uds/152";
+  unlink(link);
+  ASSERT_EQ(0, symlink(victim, link));
+
+  rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+  options.domain_id = 152;
+  options.enclave = rcutils_strdup("/", allocator);
+  rmw_context_t context = rmw_get_zero_initialized_context();
+  EXPECT_EQ(RMW_RET_ERROR, rmw_init(&options, &context));
+  rmw_reset_error();
+  EXPECT_EQ(nullptr, context.impl);
+
+  unlink(link);
+  EXPECT_EQ(0, rmdir(victim)) << "init created something behind the symlink";
+  EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
+// Docker's default soft limit (1024) is below what one Nav2 container uses.
+TEST(RmwInitTest, InitRaisesSoftFdLimitToHard)
+{
+  struct rlimit lim;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &lim));
+  if (lim.rlim_max <= 256) {
+    GTEST_SKIP() << "hard fd limit too low to lower the soft one";
+  }
+  lim.rlim_cur = 256;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &lim));
+
+  rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+  options.domain_id = 96;
+  options.enclave = rcutils_strdup("/", allocator);
+  rmw_context_t context = rmw_get_zero_initialized_context();
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options, &context));
+
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &lim));
+  EXPECT_EQ(lim.rlim_max, lim.rlim_cur);
 
   EXPECT_EQ(RMW_RET_OK, rmw_shutdown(&context));
   EXPECT_EQ(RMW_RET_OK, rmw_context_fini(&context));

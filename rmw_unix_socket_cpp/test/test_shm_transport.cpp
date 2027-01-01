@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -292,6 +293,47 @@ TEST_F(ShmTransportTest, ReservedUncommittedSlotFailsStaleDescriptor)
   rmw_uds::shm_stage_abort(ring);
 }
 
+// A record longer than the one it replaces also covers the records after it,
+// and memcpy need not write front to back: their payload can already hold new
+// bytes while their header still looks valid. So every record a reservation
+// overlaps must be invalid before its first byte is written.
+TEST_F(ShmTransportTest, AReservationInvalidatesEveryRecordItOverlaps)
+{
+  constexpr size_t kMin = 64 * 1024;
+  constexpr size_t kMax = 1024 * 1024;
+  struct Staged {uint64_t begin; uint64_t end; std::vector<uint8_t> wire;};
+  std::vector<Staged> valid;
+  stage(pattern(kMax, 0));  // sizes the ring once for all
+  std::minstd_rand rng(1);
+  int overlapped = 0;
+  for (int i = 0; i < 400; ++i) {
+    const size_t size = kMin + rng() % (kMax - kMin);
+    ASSERT_NE(nullptr, rmw_uds::shm_stage_reserve(ring, domain_id, size));
+    const uint64_t begin = ring.next_offset;
+    const uint64_t end = begin + sizeof(rmw_uds::ShmRecordHeader) + size;
+    for (auto it = valid.begin(); it != valid.end(); ) {
+      if (it->begin >= end || begin >= it->end) {
+        ++it;
+        continue;
+      }
+      ASSERT_FALSE(rmw_uds::shm_fetch_payload(cache, domain_id, it->wire))
+        << "record " << i << " overlaps one that still looks valid";
+      it = valid.erase(it);
+      ++overlapped;
+    }
+    // Not more than that: the ring holds four records of the largest size.
+    for (size_t back = 1; back <= 2 && back <= valid.size(); ++back) {
+      auto wire = valid[valid.size() - back].wire;
+      ASSERT_TRUE(rmw_uds::shm_fetch_payload(cache, domain_id, wire)) << "record " << i;
+    }
+    rmw_uds::ShmPayloadDescriptor desc{};
+    ASSERT_TRUE(rmw_uds::shm_stage_commit(ring, size, desc));
+    const auto * bytes = reinterpret_cast<const uint8_t *>(&desc);
+    valid.push_back({begin, end, std::vector<uint8_t>(bytes, bytes + sizeof(desc))});
+  }
+  EXPECT_GT(overlapped, 300);
+}
+
 TEST_F(ShmTransportTest, CommitOverReservationIsRejected)
 {
   uint8_t * dst = rmw_uds::shm_stage_reserve(ring, domain_id, 64 * 1024);
@@ -324,6 +366,29 @@ static rmw_uds::WireHeader make_tl_header(int64_t seq)
   hdr.sequence_number = seq;
   hdr.msg_type = 0;
   return hdr;
+}
+
+// Nothing more comes from the segment of a latched sample, and a mapping would keep its
+// memory allocated after the publisher has replaced the sample.
+TEST_F(ShmTransportTest, ADurableSegmentIsUnmappedOnceRead)
+{
+  const std::vector<uint8_t> payload(5000, 0x5a);  // not a whole number of pages
+  rmw_uds::ShmPayloadDescriptor desc;
+  const auto segment =
+    rmw_uds::shm_stage_durable(domain_id, payload.data(), payload.size(), desc);
+  ASSERT_NE(nullptr, segment);
+  const auto * bytes = reinterpret_cast<const uint8_t *>(&desc);
+  const std::vector<uint8_t> descriptor(bytes, bytes + sizeof(desc));
+
+  std::vector<uint8_t> copied = descriptor;
+  ASSERT_TRUE(rmw_uds::shm_fetch_payload(cache, domain_id, copied));
+  EXPECT_EQ(payload, copied);
+  EXPECT_TRUE(cache.mappings.empty()) << "after a copy";
+
+  ASSERT_TRUE(rmw_uds::shm_pin_payload(cache, domain_id, descriptor, desc));
+  EXPECT_EQ(1u, cache.mappings.size());
+  rmw_uds::shm_unpin(cache, desc);
+  EXPECT_TRUE(cache.mappings.empty()) << "after the last unpin";
 }
 
 TEST_F(ShmTransportTest, TlRingLatchAndPullRoundTrip)
@@ -543,6 +608,34 @@ TEST_F(ShmTransportTest, TlRingDepthClampAndNewestSuffix)
   EXPECT_EQ(total - static_cast<int64_t>(ring.slots) + 1,
     records.front().sequence_number);
   EXPECT_EQ(total, records.back().sequence_number);
+  rmw_uds::tl_ring_close(ring);
+}
+
+// Reading a page of the sparse cache that was never written would allocate it: the
+// first late joiner on /rosout would commit 1 MiB per publisher, and die of SIGBUS
+// where /dev/shm is full.
+TEST_F(ShmTransportTest, TlRingPullAllocatesNothing)
+{
+  rmw_uds::TlRingWriter ring;
+  uint8_t gid[16] = {3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3};
+  ASSERT_TRUE(rmw_uds::tl_ring_create(ring, domain_id, gid, 1000));
+  std::unique_ptr<rmw_uds::DurableShmSegment> evicted;
+  const uint8_t byte = 7;
+  for (int64_t seq : {1, 2, 500}) {  // the last one far behind a hole
+    auto hdr = make_tl_header(seq);
+    hdr.payload_size = 1;
+    ring.next_index = static_cast<uint64_t>(seq);
+    ASSERT_TRUE(rmw_uds::tl_ring_latch(ring, hdr, &byte, 1, nullptr, nullptr, evicted));
+  }
+  struct stat before, after;
+  ASSERT_EQ(0, fstat(ring.fd, &before));
+  std::vector<rmw_uds::TlPulledRecord> records;
+  int64_t max_seq = 0;
+  ASSERT_TRUE(rmw_uds::tl_ring_pull(ring.shm_name, gid, 1000, records, max_seq, nullptr));
+  ASSERT_EQ(0, fstat(ring.fd, &after));
+  ASSERT_EQ(3u, records.size());
+  EXPECT_EQ(500, records[2].sequence_number);
+  EXPECT_EQ(before.st_blocks, after.st_blocks);
   rmw_uds::tl_ring_close(ring);
 }
 

@@ -386,17 +386,18 @@ TEST(CrossProcessTest, LargeServiceRoundTrip)
 TEST(CrossProcessTest, ATakeNeverDeliversARecordThePublisherIsOverwriting)
 {
   // Issue #86: a subscription deserializes large payloads straight from the
-  // publisher's ring at take time. A child process publishes 1 MiB messages
-  // flat out, each filled with one byte value derived from its sequence
+  // publisher's ring at take time. A child process publishes messages of 0.6
+  // to 3 MB flat out, each filled with one byte value derived from its sequence
   // number, while this process takes them, now and then too slowly, so the
   // ring is lapped both while messages sit queued and while one is being
   // deserialized. Every message delivered must be whole: one byte value, the
   // one its sequence number names. The rest are lost (message_lost) or
-  // dropped by the KEEP_LAST queue. A separate process, so the overwrites are
-  // real concurrency that no sanitizer models as a race.
+  // dropped by the KEEP_LAST queue. The sizes vary, so that a message also
+  // overwrites ones behind the one it replaces. A separate process, so the
+  // overwrites are real concurrency that no sanitizer models as a race.
   // Domain 90: private to this test.
   constexpr size_t kDomain = 90;
-  constexpr size_t kSize = 1024 * 1024;
+  auto size_of = [](size_t seq) {return 600000 + seq * 7919 % 97 * 25000;};
   constexpr int kCount = 600;
   signal(SIGPIPE, SIG_IGN);
   int ready[2], done[2], ack[2];
@@ -424,7 +425,7 @@ TEST(CrossProcessTest, ATakeNeverDeliversARecordThePublisherIsOverwriting)
     if (!pub) {_exit(kChildEntityFailed);}
     test_msgs::msg::UnboundedSequences msg;
     for (int i = 1; i <= kCount; ++i) {
-      msg.uint8_values.assign(kSize, static_cast<uint8_t>(i));  // sequence number i
+      msg.uint8_values.assign(size_of(i), static_cast<uint8_t>(i));  // sequence number i
       if (rmw_publish(pub, &msg, nullptr) != RMW_RET_OK) {_exit(kChildEntityFailed);}
       usleep(400);  // about the parent's pace, so it laps the ring now and then
     }
@@ -466,9 +467,10 @@ TEST(CrossProcessTest, ATakeNeverDeliversARecordThePublisherIsOverwriting)
     if (taken) {
       ++delivered;
       const auto expected = static_cast<uint8_t>(info.publication_sequence_number);
-      if (got.uint8_values.size() != kSize ||
+      const size_t size = size_of(info.publication_sequence_number);
+      if (got.uint8_values.size() != size ||
         std::count(got.uint8_values.begin(), got.uint8_values.end(), expected) !=
-        static_cast<std::ptrdiff_t>(kSize))
+        static_cast<std::ptrdiff_t>(size))
       {
         ++torn;
       }

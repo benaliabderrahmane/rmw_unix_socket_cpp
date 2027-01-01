@@ -14,6 +14,8 @@
 
 #include "identifier.hpp"
 #include "registry.hpp"
+#include "shm_transport.hpp"
+#include "transport.hpp"
 #include "types.hpp"
 #include "validate.hpp"
 
@@ -56,7 +58,7 @@ static int64_t steady_now_ns()
 static constexpr int64_t CLEANUP_MIN_INTERVAL_NS = 1000000000;  // 1 s
 
 // Reclaiming slots whose owner died is garbage collection: it walks every live
-// entry and stats /proc/<pid> for each one. Running that on every graph query
+// entry and looks up its process. Running that on every graph query
 // made a single call cost tens of milliseconds on a large registry, and a tool
 // polling the graph paid it several times a second whether or not anything had
 // changed. Sweep at most once per interval instead.
@@ -85,7 +87,10 @@ static void maybe_cleanup_stale(rmw_uds::UdsContext * ctx, rmw_uds::RegistryHead
   {
     return;
   }
-  rmw_uds::registry_cleanup_stale(header);
+  if (rmw_uds::registry_cleanup_stale(header)) {
+    rmw_uds::cleanup_orphan_socket_files(ctx->domain_id);
+    rmw_uds::shm_cleanup_orphan_segments(ctx->domain_id);
+  }
 }
 
 static std::vector<rmw_uds::RegistryQueryResult> query_all(

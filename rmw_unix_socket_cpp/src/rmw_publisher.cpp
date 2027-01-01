@@ -192,7 +192,7 @@ rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * pub_data = static_cast<rmw_uds::UdsPublisher *>(publisher->data);
-  if (pub_data) {
+  if (pub_data && pub_data->registry_index.is_ours()) {
     // Releases this publisher's matched event state, and waits out a listener
     // recompute of it before the delete.
     rmw_uds::forget_graph_events(pub_data->context, pub_data, RMW_EVENT_PUBLICATION_MATCHED);
@@ -285,23 +285,26 @@ static rmw_ret_t transient_local_publish(
   rmw_uds::ShmPayloadDescriptor staged_desc;
   std::unique_ptr<rmw_uds::DurableShmSegment> staged_seg;
   if (payload.size() > rmw_uds::TL_EMBED_CAP) {
-    staged_seg = rmw_uds::shm_stage_durable(
-      pub_data->context->domain_id, payload.data(), payload.size(),
-      staged_desc);
+    auto stage = [&] {
+        return rmw_uds::shm_stage_durable(
+          pub_data->context->domain_id, payload.data(), payload.size(), staged_desc);
+      };
+    staged_seg = stage();
     if (!staged_seg) {
-      RMW_UDS_LOG_WARN_THROTTLE(
-        5000,
-        "latched sample (%zu bytes) could not be staged in shared memory — "
-        "not replayable to late joiners",
-        payload.size());
+      {
+        // Shared memory may be full: give up the samples kept for busy subscribers.
+        std::lock_guard<std::mutex> lock(pub_data->cache_mutex);
+        pub_data->tl_ring.replaced = {};
+      }
+      staged_seg = stage();
     }
   }
   const bool staged = static_cast<bool>(staged_seg);
 
   // Latch, fence, refresh, and fan out under cache_mutex, so concurrent
   // publishes on this publisher hit the wire in sequence order (the deleted
-  // push code held the same lock across its sends). The evicted slot's
-  // durable segment destructs (munmap + shm_unlink) after the lock drops.
+  // push code held the same lock across its sends). The evicted durable
+  // segment destructs (munmap + shm_unlink) after the lock drops.
   std::unique_ptr<rmw_uds::DurableShmSegment> evicted;
   bool latched = false;
   bool config_error = false;
@@ -320,21 +323,32 @@ static rmw_ret_t transient_local_publish(
 
     // Live fan-out: payloads at or above the datagram threshold reuse the
     // durable segment the latch just committed (same bytes, same
-    // descriptor). If the latch did NOT commit, the segment is already
-    // destroyed, so fall back to the inline send, which surfaces EMSGSIZE.
+    // descriptor). If the latch did NOT commit (no latched cache, or the
+    // staging or the slot failed), that segment is already destroyed, so the
+    // sample goes out as a volatile publish sends it: through the
+    // publisher's ring (shm_mutex, taken here under cache_mutex and nowhere
+    // the other way round), inline below the threshold or if shm fails. With
+    // no subscriber to send to, nothing is staged in the ring.
     const uint8_t * wire_data = payload.data();
     size_t wire_size = payload.size();
+    rmw_uds::ShmPayloadDescriptor ring_desc;
     if (staged && latched && payload.size() >= rmw_uds::SHM_PAYLOAD_THRESHOLD) {
       hdr.msg_type |= rmw_uds::SHM_PAYLOAD_FLAG;
       hdr.payload_size = static_cast<uint32_t>(sizeof(staged_desc));
       wire_data = reinterpret_cast<const uint8_t *>(&staged_desc);
       wire_size = sizeof(staged_desc);
+    } else if (targets && !targets->empty()) {
+      const auto wire = rmw_uds::shm_prepare_send(
+        pub_data->shm_ring, pub_data->shm_mutex, pub_data->context->domain_id,
+        payload.data(), payload.size(), hdr, ring_desc);
+      wire_data = wire.data;
+      wire_size = wire.size;
     }
 
     if (targets) {
       for (const auto & t : *targets) {
         if (rmw_uds::send_to(
-            pub_data->context->send_socket_fd,
+            pub_data->context->send_socket,
             t.socket_path, hdr, wire_data, wire_size,
             t.label.c_str()) == rmw_uds::SendResult::ConfigError)
         {
@@ -345,18 +359,21 @@ static rmw_ret_t transient_local_publish(
   }
   if (config_error) {
     RMW_SET_ERROR_MSG(
-      "UDS send: TRANSIENT_LOCAL message too large for kernel send buffer "
-      "(EMSGSIZE). Raise net.core.wmem_max or reduce message size.");
+      "UDS send: TRANSIENT_LOCAL message too large for a socket (EMSGSIZE), "
+      "and /dev/shm had no room for it");
     return RMW_RET_ERROR;
   }
   return RMW_RET_OK;
 }
 
+// Out of memory returns RMW_RET_BAD_ALLOC, except in serialization, which
+// reports RMW_RET_ERROR. Unwinding to the catch releases what the publish
+// allocated (PublishReportsBadAlloc fails each allocation in turn).
 rmw_ret_t rmw_publish(
   const rmw_publisher_t * publisher,
   const void * ros_message,
   rmw_publisher_allocation_t * allocation)
-{
+try {
   (void)allocation;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
@@ -430,7 +447,7 @@ rmw_ret_t rmw_publish(
   if (targets) {
     for (const auto & t : *targets) {
       if (rmw_uds::send_to(
-          pub_data->context->send_socket_fd,
+          pub_data->context->send_socket,
           t.socket_path, hdr, wire.data, wire.size,
           t.label.c_str()) == rmw_uds::SendResult::ConfigError)
       {
@@ -440,19 +457,23 @@ rmw_ret_t rmw_publish(
   }
   if (config_error) {
     RMW_SET_ERROR_MSG(
-      "UDS send: message too large for kernel send buffer (EMSGSIZE). "
-      "Raise net.core.wmem_max or reduce message size.");
+      "UDS send: message too large for a socket (EMSGSIZE), "
+      "and /dev/shm had no room for it");
     return RMW_RET_ERROR;
   }
 
   return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("out of memory publishing");
+  return RMW_RET_BAD_ALLOC;
 }
 
+// Out of memory returns RMW_RET_BAD_ALLOC, as in rmw_publish.
 rmw_ret_t rmw_publish_serialized_message(
   const rmw_publisher_t * publisher,
   const rmw_serialized_message_t * serialized_message,
   rmw_publisher_allocation_t * allocation)
-{
+try {
   (void)allocation;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(serialized_message, RMW_RET_INVALID_ARGUMENT);
@@ -501,7 +522,7 @@ rmw_ret_t rmw_publish_serialized_message(
   if (targets) {
     for (const auto & t : *targets) {
       if (rmw_uds::send_to(
-          pub_data->context->send_socket_fd,
+          pub_data->context->send_socket,
           t.socket_path, hdr, wire.data, wire.size,
           t.label.c_str()) == rmw_uds::SendResult::ConfigError)
       {
@@ -511,12 +532,15 @@ rmw_ret_t rmw_publish_serialized_message(
   }
   if (config_error) {
     RMW_SET_ERROR_MSG(
-      "UDS send: serialized message too large for kernel send buffer (EMSGSIZE). "
-      "Raise net.core.wmem_max or reduce message size.");
+      "UDS send: serialized message too large for a socket (EMSGSIZE), "
+      "and /dev/shm had no room for it");
     return RMW_RET_ERROR;
   }
 
   return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("out of memory publishing");
+  return RMW_RET_BAD_ALLOC;
 }
 
 rmw_ret_t rmw_publisher_count_matched_subscriptions(

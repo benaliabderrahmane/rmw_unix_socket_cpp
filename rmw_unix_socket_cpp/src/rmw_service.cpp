@@ -22,6 +22,7 @@
 #include "types.hpp"
 #include "validate.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 
@@ -105,8 +106,9 @@ rmw_service_t * rmw_create_service(
   srv_data->socket_path = rmw_uds::make_socket_path(ctx->domain_id, "srv");
   srv_data->socket_fd = rmw_uds::create_bound_socket(srv_data->socket_path);
   if (srv_data->socket_fd < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "failed to create service socket: %s", std::strerror(errno));
     delete srv_data;
-    RMW_SET_ERROR_MSG("failed to create service socket");
     return nullptr;
   }
 
@@ -161,7 +163,7 @@ rmw_ret_t rmw_destroy_service(rmw_node_t * node, rmw_service_t * service)
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
   auto * srv_data = static_cast<rmw_uds::UdsService *>(service->data);
-  if (srv_data) {
+  if (srv_data && srv_data->registry_index.is_ours()) {
     // Stop the listener watching this socket first: listener_unwatch blocks
     // until an in-flight drain has returned, so the delete below cannot race it.
     rmw_uds::listener_unwatch(srv_data->context, srv_data->socket_fd);
@@ -303,7 +305,7 @@ rmw_ret_t rmw_send_response(
   for (const auto & c : clients_local) {
     if (std::memcmp(c.gid, request_header->writer_guid, sizeof(c.gid)) == 0) {
       rmw_uds::send_to(
-        srv_data->context->send_socket_fd,
+        srv_data->context->send_socket,
         c.socket_path, hdr, wire.data, wire.size);
       return RMW_RET_OK;
     }
@@ -318,7 +320,7 @@ rmw_ret_t rmw_send_response(
     if (c.socket_path.empty()) {continue;}
     if (std::memcmp(c.gid, request_header->writer_guid, sizeof(c.gid)) == 0) {
       rmw_uds::send_to(
-        srv_data->context->send_socket_fd,
+        srv_data->context->send_socket,
         c.socket_path, hdr, wire.data, wire.size);
       return RMW_RET_OK;
     }
