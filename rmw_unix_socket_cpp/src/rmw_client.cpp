@@ -177,7 +177,8 @@ rmw_ret_t rmw_destroy_client(rmw_node_t * node, rmw_client_t * client)
     delete cli_data;
   }
 
-  rcutils_allocator_t alloc = node->context->options.allocator;
+  rcutils_allocator_t alloc =
+    static_cast<rmw_uds::UdsNode *>(node->data)->context->allocator;
   if (client->service_name) {
     alloc.deallocate(const_cast<char *>(client->service_name), alloc.state);
   }

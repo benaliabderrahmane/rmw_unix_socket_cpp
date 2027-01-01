@@ -32,6 +32,35 @@
 #include "rmw/rmw.h"
 #include "rmw/security_options.h"
 
+namespace rmw_uds
+{
+
+void context_release(UdsContext * ctx)
+{
+  if (ctx->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+    return;
+  }
+  // Doorbell teardown before the registry unmaps: registry_remove's slot
+  // teardown also unlinks the socket file. When the doorbell was never
+  // lazily registered there is no slot, so unlink the socket file here.
+  if (ctx->doorbell_registry_index >= 0 && ctx->registry_ptr) {
+    auto * header = registry_header(ctx->registry_ptr);
+    registry_remove(header, ctx->doorbell_registry_index);
+  } else if (!ctx->doorbell_path.empty()) {
+    unlink(ctx->doorbell_path.c_str());
+  }
+  if (ctx->doorbell_fd >= 0) {
+    close(ctx->doorbell_fd);
+  }
+  if (ctx->send_socket_fd >= 0) {
+    close(ctx->send_socket_fd);
+  }
+  registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
+  delete ctx;
+}
+
+}  // namespace rmw_uds
+
 extern "C"
 {
 
@@ -165,6 +194,7 @@ rmw_ret_t rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     domain_id = 0;
   }
   ctx->domain_id = domain_id;
+  ctx->allocator = options->allocator;
   try {
     ctx->context_id = rmw_uds::generate_context_id();
   } catch (...) {
@@ -348,23 +378,7 @@ rmw_ret_t rmw_context_fini(rmw_context_t * context)
     // Idempotent: rmw_shutdown normally joined it already, but a context
     // finalized without one must not delete ctx under a live thread.
     rmw_uds::listener_stop(ctx);
-    // Doorbell teardown before the registry unmaps: registry_remove's slot
-    // teardown also unlinks the socket file. When the doorbell was never
-    // lazily registered there is no slot, so unlink the socket file here.
-    if (ctx->doorbell_registry_index >= 0 && ctx->registry_ptr) {
-      auto * header = rmw_uds::registry_header(ctx->registry_ptr);
-      rmw_uds::registry_remove(header, ctx->doorbell_registry_index);
-    } else if (!ctx->doorbell_path.empty()) {
-      unlink(ctx->doorbell_path.c_str());
-    }
-    if (ctx->doorbell_fd >= 0) {
-      close(ctx->doorbell_fd);
-    }
-    if (ctx->send_socket_fd >= 0) {
-      close(ctx->send_socket_fd);
-    }
-    rmw_uds::registry_close(ctx->registry_fd, ctx->registry_ptr, ctx->registry_size);
-    delete ctx;
+    rmw_uds::context_release(ctx);
     context->impl = nullptr;
   }
 

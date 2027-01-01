@@ -16,6 +16,8 @@
 // out of order, a take_sequence that cannot fit) must fail cleanly, and the
 // SYSTEM_DEFAULT QoS values must resolve to concrete policies.
 
+#include <memory>
+
 #include "test_base.hpp"
 
 #include "rmw/error_handling.h"
@@ -191,4 +193,42 @@ TEST_F(MisuseTest, TakeSequenceRejectsZeroCountAndOverCapacity)
   EXPECT_EQ(RMW_RET_OK, rmw_message_info_sequence_fini(&infos));
   EXPECT_EQ(RMW_RET_OK, rmw_message_sequence_fini(&seq));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
+}
+
+// A second rclcpp::init finalizes, and frees, the first context while nodes
+// and executors created from it are still alive. Destroying them afterwards
+// must work, and must not touch what another context registered meanwhile.
+TEST_F(MisuseTest, DestroyAfterContextFini)
+{
+  auto old_context = std::make_unique<rmw_context_t>(rmw_get_zero_initialized_context());
+  ASSERT_EQ(RMW_RET_OK, rmw_init(&options, old_context.get()));
+  rmw_node_t * old_node = rmw_create_node(old_context.get(), "old_node", "/");
+  ASSERT_NE(nullptr, old_node);
+  const rmw_qos_profile_t qos = rmw_qos_profile_default;
+  rmw_publisher_t * pub = rmw_create_publisher(old_node, msg_ts, "/old", &qos, &pub_opts);
+  rmw_subscription_t * sub = rmw_create_subscription(old_node, msg_ts, "/old", &qos, &sub_opts);
+  rmw_service_t * srv = rmw_create_service(old_node, srv_ts, "/old_srv", &qos);
+  rmw_client_t * cli = rmw_create_client(old_node, srv_ts, "/old_srv", &qos);
+  rmw_wait_set_t * ws = rmw_create_wait_set(old_context.get(), 0);
+  ASSERT_TRUE(pub && sub && srv && cli && ws);
+
+  ASSERT_EQ(RMW_RET_OK, rmw_shutdown(old_context.get()));
+  ASSERT_EQ(RMW_RET_OK, rmw_context_fini(old_context.get()));
+  old_context.reset();
+  rmw_publisher_t * new_pub = rmw_create_publisher(node, msg_ts, "/new", &qos, &pub_opts);
+  ASSERT_NE(nullptr, new_pub);
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(old_node, cli));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(old_node, srv));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(old_node, sub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(old_node, pub));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_node(old_node));
+
+  size_t count = 99;
+  ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/old", &count));
+  EXPECT_EQ(0u, count);
+  ASSERT_EQ(RMW_RET_OK, rmw_count_publishers(node, "/new", &count));
+  EXPECT_EQ(1u, count);
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, new_pub));
 }

@@ -208,6 +208,7 @@ rmw_wait_set_t * rmw_create_wait_set(rmw_context_t * context, size_t max_conditi
     return nullptr;
   }
   rmw_uds::listener_add_delivery_fd(ws_data->context, ws_data->delivery_fd);
+  ws_data->context->refs.fetch_add(1, std::memory_order_relaxed);
 
   ws->implementation_identifier = rmw_uds::identifier;
   ws->data = ws_data;
@@ -227,6 +228,7 @@ rmw_ret_t rmw_destroy_wait_set(rmw_wait_set_t * wait_set)
     // Deregister strictly BEFORE the close, under delivery_fds_mutex: the
     // other order lets a signal write 8 bytes into a recycled fd number.
     rmw_uds::listener_remove_delivery_fd(ws_data->context, ws_data->delivery_fd);
+    rmw_uds::context_release(ws_data->context);
     if (ws_data->delivery_fd >= 0) {
       close(ws_data->delivery_fd);
     }

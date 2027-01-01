@@ -124,6 +124,7 @@ rmw_node_t * rmw_create_node(
     std::lock_guard<std::mutex> lock(ctx->graph_gcs_mutex);
     ctx->graph_gcs.push_back(graph_gc);
   }
+  ctx->refs.fetch_add(1, std::memory_order_relaxed);
 
   return node;
 }
@@ -135,6 +136,7 @@ rmw_ret_t rmw_destroy_node(rmw_node_t * node)
     node, node->implementation_identifier,
     rmw_uds::identifier, return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
 
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
   auto * node_data = static_cast<rmw_uds::UdsNode *>(node->data);
   if (node_data) {
     // Remove from registry
@@ -156,11 +158,13 @@ rmw_ret_t rmw_destroy_node(rmw_node_t * node)
       auto _r [[maybe_unused]] = rmw_destroy_guard_condition(node_data->graph_guard_condition);
     }
 
+    if (node_data->context) {
+      alloc = node_data->context->allocator;
+      rmw_uds::context_release(node_data->context);
+    }
     delete node_data;
   }
 
-  rcutils_allocator_t alloc = node->context ?
-    node->context->options.allocator : rcutils_get_default_allocator();
   if (node->name) {
     alloc.deallocate(const_cast<char *>(node->name), alloc.state);
   }

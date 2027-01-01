@@ -175,7 +175,8 @@ rmw_ret_t rmw_destroy_service(rmw_node_t * node, rmw_service_t * service)
     delete srv_data;
   }
 
-  rcutils_allocator_t alloc = node->context->options.allocator;
+  rcutils_allocator_t alloc =
+    static_cast<rmw_uds::UdsNode *>(node->data)->context->allocator;
   if (service->service_name) {
     alloc.deallocate(const_cast<char *>(service->service_name), alloc.state);
   }

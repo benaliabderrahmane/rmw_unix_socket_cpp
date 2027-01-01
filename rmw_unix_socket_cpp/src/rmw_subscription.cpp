@@ -353,7 +353,8 @@ rmw_ret_t rmw_destroy_subscription(
     delete sub_data;
   }
 
-  rcutils_allocator_t alloc = node->context->options.allocator;
+  rcutils_allocator_t alloc =
+    static_cast<rmw_uds::UdsNode *>(node->data)->context->allocator;
   if (subscription->topic_name) {
     alloc.deallocate(const_cast<char *>(subscription->topic_name), alloc.state);
   }
