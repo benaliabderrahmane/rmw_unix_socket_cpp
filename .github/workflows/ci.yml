@@ -20,10 +20,8 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     container:
       image: ros:${{ matrix.ros_distro }}-ros-base
-      # Default Docker /dev/shm is 64MB; one domain registry mmap is ~37MB
-      # and rmw_shutdown doesn't shm_unlink, so tests that init multiple
-      # domains across processes exhaust tmpfs and crash with SIGBUS.
-      options: --shm-size=1g
+      # Docker's default 64 MB /dev/shm, as on build.ros2.org: on Linux 5.14+
+      # the registry takes only the pages it uses.
     steps:
       - name: Install build prerequisites
         shell: bash
