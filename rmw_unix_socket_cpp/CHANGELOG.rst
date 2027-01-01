@@ -13,19 +13,6 @@ Forthcoming
   ``RMW_RET_UNSUPPORTED`` stubs. Each service or client is one endpoint, since it
   is one socket rather than a DDS reader/writer pair.
 
-**Fixed**
-
-* **A stale-slot sweep no longer wipes a live endpoint.** Two sweeps of one
-  dead entry could interleave so that one reaped the slot, a live process
-  re-added an endpoint of the same type there, and the other, having checked
-  the slot's ``seq`` and then claimed it by its type, tore down the live entry
-  and unlinked its socket, leaving that endpoint silently deaf. Every remover
-  now claims a slot by a compare-and-swap of its ``seq``. **Upgrade note:** the
-  registry layout version is unchanged, but 0.7.0 and earlier claim by a
-  compare-and-swap of the slot's type, and a process claiming one way can
-  own a slot a process claiming the other way owns too. Upgrade every process
-  using a domain together.
-
 0.7.0 (2026-12-11)
 ------------------
 
