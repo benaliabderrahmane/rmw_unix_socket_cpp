@@ -504,8 +504,8 @@ rmw_ret_t rmw_event_set_callback(
     doorbell_wanted = true;  // flagged once listed, below
     RMW_UDS_LOG_WARN_THROTTLE(
       5000,
-      "no graph doorbell (registry full?): matched callbacks hear no graph "
-      "change until a registry slot frees and the doorbell is registered");
+      "no graph doorbell (registry or /dev/shm full?): matched callbacks hear no graph "
+      "change until the listener, which keeps retrying, registers it");
   }
   bool listed = true;
   bool none_listed = false;

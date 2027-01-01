@@ -54,6 +54,7 @@ TEST(RmwInitTest, InitOptionsLifecycle)
 }
 
 static void * failing_allocate(size_t, void *) {return nullptr;}
+static void * failing_zero_allocate(size_t, size_t, void *) {return nullptr;}
 
 TEST(RmwInitTest, InitOptionsCopyReportsEnclaveAllocFailure)
 {
@@ -70,11 +71,43 @@ TEST(RmwInitTest, InitOptionsCopyReportsEnclaveAllocFailure)
     std::string::npos,
     std::string(rmw_get_error_string().str).find("failed to copy enclave"));
   rmw_reset_error();
-  // rcl finalizes dst after a failed copy.
+  // rmw: "If copy fails, destination init options will remain zero
+  // initialized", so the same dst takes a retry.
+  EXPECT_EQ(nullptr, copy.implementation_identifier);
+  options.allocator = allocator;
+  ASSERT_EQ(RMW_RET_OK, rmw_init_options_copy(&options, &copy));
   EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&copy));
 
-  options.allocator = allocator;
   EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+}
+
+// The security root path and the static peers are copied before the enclave:
+// a failure there must leave dst zero-initialized too.
+TEST(RmwInitTest, InitOptionsCopyLeavesDstZeroWhenSecurityOrPeersFail)
+{
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  for (bool peers : {false, true}) {
+    SCOPED_TRACE(peers ? "static peers" : "security root path");
+    rmw_init_options_t options = rmw_get_zero_initialized_init_options();
+    ASSERT_EQ(RMW_RET_OK, rmw_init_options_init(&options, allocator));
+    if (peers) {
+      ASSERT_EQ(RMW_RET_OK, rmw_discovery_options_init(&options.discovery_options, 1, &allocator));
+    } else {
+      options.security_options.security_root_path = rcutils_strdup("/keys", allocator);
+    }
+    options.allocator.allocate = failing_allocate;
+    options.allocator.zero_allocate = failing_zero_allocate;  // static peers use it
+
+    rmw_init_options_t copy = rmw_get_zero_initialized_init_options();
+    EXPECT_NE(RMW_RET_OK, rmw_init_options_copy(&options, &copy));
+    rmw_reset_error();
+    EXPECT_EQ(nullptr, copy.implementation_identifier);
+    options.allocator = allocator;
+    ASSERT_EQ(RMW_RET_OK, rmw_init_options_copy(&options, &copy));
+    EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&copy));
+
+    EXPECT_EQ(RMW_RET_OK, rmw_init_options_fini(&options));
+  }
 }
 
 TEST(RmwInitTest, InitShutdownLifecycle)
