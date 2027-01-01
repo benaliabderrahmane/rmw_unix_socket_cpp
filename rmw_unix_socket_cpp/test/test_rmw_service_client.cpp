@@ -14,6 +14,7 @@
 
 #include "test_base.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 
@@ -364,4 +365,67 @@ TEST_F(ServiceClientTest, SendResponseToGoneClientReturnsOk)
   response.bool_value = true;
   response.int32_value = 7;
   EXPECT_EQ(RMW_RET_OK, rmw_send_response(srv, &request_id, &response));
+}
+
+// A depth below 100 does not shrink the queues, and one above it raises them.
+TEST_F(ServiceClientTest, QueuesKeepTheDepthButAtLeast100)
+{
+  auto * ws = rmw_create_wait_set(&context, 1);
+  ASSERT_NE(nullptr, ws);
+  rmw_time_t zero{0, 0};
+  for (size_t depth : {10, 150}) {
+    qos.depth = depth;
+    const size_t bound = std::max<size_t>(depth, 100);
+    auto * service = rmw_create_service(node, ts, "/queue_bound", &qos);
+    auto * client = rmw_create_client(node, ts, "/queue_bound", &qos);
+    ASSERT_NE(nullptr, service);
+    ASSERT_NE(nullptr, client);
+    // Queues what is in the sockets, as they hold only a few messages.
+    auto drain = [&]() {
+        void * srv_slot = service->data;
+        void * cli_slot = client->data;
+        rmw_services_t srvs{1, &srv_slot};
+        rmw_clients_t clis{1, &cli_slot};
+        rmw_ret_t ret = rmw_wait(nullptr, nullptr, &srvs, &clis, nullptr, ws, &zero);
+        EXPECT_TRUE(ret == RMW_RET_OK || ret == RMW_RET_TIMEOUT);
+      };
+
+    test_msgs::srv::BasicTypes::Request request;
+    test_msgs::srv::BasicTypes::Response response;
+    rmw_service_info_t info;
+    int64_t seq_id = 0;
+    for (size_t i = 0; i < bound + 5; ++i) {
+      ASSERT_EQ(RMW_RET_OK, rmw_send_request(client, &request, &seq_id));
+      drain();
+    }
+    size_t requests = 0;
+    rmw_request_id_t last{};
+    bool taken = true;
+    while (true) {
+      ASSERT_EQ(RMW_RET_OK, rmw_take_request(service, &info, &request, &taken));
+      if (!taken) {break;}
+      ++requests;
+      last = info.request_id;
+      ASSERT_EQ(RMW_RET_OK, rmw_send_response(service, &info.request_id, &response));
+      drain();
+    }
+    EXPECT_EQ(bound, requests);
+
+    // Five more than the client keeps: the last request answered again.
+    size_t responses = 0;
+    for (size_t i = 0; i < 5; ++i) {
+      ASSERT_EQ(RMW_RET_OK, rmw_send_response(service, &last, &response));
+      drain();
+    }
+    while (true) {
+      ASSERT_EQ(RMW_RET_OK, rmw_take_response(client, &info, &response, &taken));
+      if (!taken) {break;}
+      ++responses;
+    }
+    EXPECT_EQ(bound, responses);
+
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, client));
+    EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, service));
+  }
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_wait_set(ws));
 }

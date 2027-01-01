@@ -15,6 +15,7 @@
 #include "test_base.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -22,14 +23,21 @@
 #include <vector>
 
 #include <dirent.h>
+#include <dlfcn.h>
+#include <sys/epoll.h>
 
 #include "test_msgs/msg/basic_types.hpp"
+#include "test_msgs/msg/unbounded_sequences.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
 #include "rcutils/strdup.h"
+#include "rmw/error_handling.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
+
+#include "drain.hpp"
+#include "types.hpp"
 
 // Records what a listener callback was handed. rmw_event_callback_t is a plain
 // function pointer, so the fixture passes one of these as its user_data.
@@ -288,6 +296,280 @@ TEST_F(ListenerCallbackTest, BatchCountMatchesWhatCanBeTaken)
   EXPECT_GT(takeable, 0u);
   EXPECT_LE(takeable, qos.depth);
   EXPECT_FALSE(counter.saw_zero.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// A take pops the oldest entry, which may be one no callback was told of yet.
+// What is left must still be reported once and only once: here B is reported
+// to the first callback, and a callback set after a clear is not told of it
+// again (a cleared callback's credits are dropped, not its reports).
+TEST_F(ListenerCallbackTest, AnEntryTakenBeforeAnyCallbackIsNotReportedTwice)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::BasicTypes>();
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_taken_first", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_taken_first", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+
+  for (int32_t i = 0; i < 2; ++i) {  // A, B
+    test_msgs::msg::BasicTypes msg;
+    msg.int32_value = i;
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  }
+  wait_on_subscription(sub);  // drains both, no callback yet
+  test_msgs::msg::BasicTypes recv;
+  bool taken = false;
+  ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+  ASSERT_TRUE(taken);
+  EXPECT_EQ(0, recv.int32_value);
+
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter));
+  EXPECT_EQ(1u, counter.events.load());  // B
+  ASSERT_EQ(RMW_RET_OK, rmw_subscription_set_on_new_message_callback(sub, nullptr, nullptr));
+  CallbackCounter second;
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &second));
+  EXPECT_EQ(0u, second.events.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+// A ring record the publisher overwrote is dropped from the queue at drain
+// time, but the executor still holds its take credit. One 250 kB publish laps
+// four queued 64 KiB records at once, so the queue shrinks below the credits
+// already handed out. New messages ride on those credits, and the consumer
+// empties the queue, with fewer takes than credits. If that left the unspent
+// credits standing, every later message would count against them and its
+// callback would never come; if the drop voided the credits, new messages would
+// get credits of their own and the executor would take more often than it can
+// find.
+enum class Consumer
+{
+  TakeUntilOneFindsNothing,
+  OneTakeSequenceForEveryCredit,
+  TakeWhileWaitSaysReady,  // never makes a take that finds nothing
+};
+static void lap_then_empty_the_queue(
+  rmw_node_t * node, rmw_wait_set_t * ws, rmw_qos_profile_t qos, CallbackCounter & counter,
+  const char * topic, Consumer consumer)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::UnboundedSequences>();
+  qos.depth = 20;  // more than the 15 ring records, so only lapping drops
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, topic, &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, topic, &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter));
+
+  // 15 records of 64 KiB fill the 1 MiB ring (SHM_RING_MIN_BYTES). Paced: a
+  // container's own netns keeps net.unix.max_dgram_qlen at the kernel default
+  // of 10, so a burst of 15 can overflow the socket and drop descriptors.
+  test_msgs::msg::UnboundedSequences small;
+  small.uint8_values.resize(64 * 1024);
+  for (size_t i = 0; i < 15; ++i) {
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
+    ASSERT_TRUE(await_events(counter, i + 1));
+  }
+  // Wraps to the ring's start and overwrites the four oldest records, still
+  // under a quarter of the ring, so the ring is not regrown. A small message
+  // sent behind it, in the datagram and not the ring, refills the queue in the
+  // same drain: the listener waits on listener_mutex until both are sent. The
+  // drain drops the four and reports them lost: wait for that report, which
+  // checks the drop happened instead of assuming it after a fixed sleep.
+  rmw_event_t lost_event = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    RMW_RET_OK, rmw_subscription_event_init(&lost_event, sub, RMW_EVENT_MESSAGE_LOST));
+  test_msgs::msg::UnboundedSequences large;
+  large.uint8_values.resize(250 * 1000);
+  test_msgs::msg::UnboundedSequences tiny;
+  tiny.uint8_values.resize(8);
+  auto * ctx = static_cast<rmw_uds::UdsSubscription *>(sub->data)->context;
+  {
+    std::lock_guard<std::mutex> hold(ctx->listener_mutex);
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &large, nullptr));
+    ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &tiny, nullptr));
+  }
+  size_t lost = 0;
+  for (int waited = 0; lost == 0 && waited < 5000; waited += 5) {
+    rmw_message_lost_status_t status{};
+    bool event_taken = false;
+    ASSERT_EQ(RMW_RET_OK, rmw_take_event(&lost_event, &status, &event_taken));
+    lost += event_taken ? status.total_count_change : 0;
+    if (lost == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  ASSERT_GT(lost, 0u);
+  EXPECT_EQ(RMW_RET_OK, rmw_event_fini(&lost_event));
+  // The drain fires the callback after it records the loss, still under
+  // listener_mutex: taking it waits the callback out.
+  { std::lock_guard<std::mutex> settled(ctx->listener_mutex); }
+
+  // The 15 credits already handed out cover the two new messages: the four
+  // dropped records' credits are still the executor's to spend.
+  const size_t credits = counter.events.load();
+  EXPECT_EQ(15u, credits);
+  size_t taken_count = 0;
+  if (consumer == Consumer::OneTakeSequenceForEveryCredit) {
+    std::vector<test_msgs::msg::UnboundedSequences> msgs(credits);
+    std::vector<void *> ptrs;
+    for (auto & m : msgs) {
+      ptrs.push_back(&m);
+    }
+    std::vector<rmw_message_info_t> infos(credits);
+    rmw_message_sequence_t seq{};
+    seq.data = ptrs.data();
+    seq.capacity = credits;
+    rmw_message_info_sequence_t info_seq{};
+    info_seq.data = infos.data();
+    info_seq.capacity = credits;
+    ASSERT_EQ(
+      RMW_RET_OK, rmw_take_sequence(sub, credits, &seq, &info_seq, &taken_count, nullptr));
+  } else if (consumer == Consumer::TakeWhileWaitSaysReady) {
+    for (;;) {
+      void * arr[1] = {sub->data};
+      rmw_subscriptions_t subs{1, arr};
+      const rmw_time_t zero{0, 0};
+      const rmw_ret_t ret = rmw_wait(&subs, nullptr, nullptr, nullptr, nullptr, ws, &zero);
+      ASSERT_TRUE(ret == RMW_RET_OK || ret == RMW_RET_TIMEOUT);
+      if (!arr[0]) {
+        break;
+      }
+      test_msgs::msg::UnboundedSequences recv;
+      bool taken = false;
+      ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+      ASSERT_TRUE(taken);
+      ++taken_count;
+    }
+  } else {
+    for (bool taken = true; taken; ) {
+      test_msgs::msg::UnboundedSequences recv;
+      taken = false;
+      ASSERT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+      taken_count += taken ? 1 : 0;
+    }
+  }
+  // The scenario this pins: some credits found nothing because records lapped.
+  ASSERT_LT(taken_count, credits);
+  EXPECT_EQ(13u, taken_count);  // 11 intact records, the large one, the small one
+
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &small, nullptr));
+  EXPECT_TRUE(await_events(counter, credits + 1));
+  EXPECT_FALSE(counter.saw_zero.load());
+
+  auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
+  auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
+}
+
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCredits)
+{
+  lap_then_empty_the_queue(
+    node, ws, qos, counter, "/listener_lapped", Consumer::TakeUntilOneFindsNothing);
+}
+
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCreditsToATakeSequence)
+{
+  lap_then_empty_the_queue(
+    node, ws, qos, counter, "/listener_lapped_sequence", Consumer::OneTakeSequenceForEveryCredit);
+}
+
+TEST_F(ListenerCallbackTest, LappedRingRecordsGiveBackTheirCreditsToWaitSetTakes)
+{
+  lap_then_empty_the_queue(
+    node, ws, qos, counter, "/listener_lapped_wait", Consumer::TakeWhileWaitSaysReady);
+}
+
+// A record can lap between the drain's pin and its prune, so the prune can drop
+// every entry, the one just pushed included. That window is too short to hit
+// from outside the drain, so this calls the step that follows the drops. With
+// entries left, credited stays; with none, no credit has anything to cover, and
+// a consumer that waits sees nothing ready, makes no take, and must still hear
+// of the next message.
+TEST(DrainSettle, DropsThatEmptyTheQueueClearItsCredits)
+{
+  std::deque<rmw_uds::ReceivedMessage> queue(1);
+  size_t unnotified = 3;
+  size_t credited = 2;
+  rmw_uds::DrainTarget t;
+  t.queue = &queue;
+  t.unnotified = &unnotified;
+  t.credited = &credited;
+  rmw_uds::settle_after_drops(t);
+  EXPECT_EQ(1u, unnotified);
+  EXPECT_EQ(2u, credited);
+
+  queue.clear();
+  rmw_uds::settle_after_drops(t);
+  EXPECT_EQ(0u, unnotified);
+  EXPECT_EQ(0u, credited);
+  queue.emplace_back();
+  ++unnotified;
+  EXPECT_EQ(1u, rmw_uds::report_fresh(t));  // the next message is announced
+}
+
+// epoll_ctl interposer, as in test_rmw_wait.cpp: fails EPOLL_CTL_ADD with
+// ENOSPC for one fd, so listener_watch fails for that endpoint.
+static std::atomic<int> g_unwatchable_fd{-1};
+extern "C" int epoll_ctl(int epfd, int op, int fd, struct epoll_event * event)
+{
+  using epoll_ctl_fn = int (*)(int, int, int, struct epoll_event *);
+  static const auto real = reinterpret_cast<epoll_ctl_fn>(dlsym(RTLD_NEXT, "epoll_ctl"));
+  if (op == EPOLL_CTL_ADD && fd >= 0 && fd == g_unwatchable_fd.load()) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return real(epfd, op, fd, event);
+}
+
+// A registration whose socket watch fails is rolled back after its backlog
+// flush credited the queued entry. At depth 1 a kept credit fills the queue,
+// so the callback set on retry would never hear of a new message.
+TEST_F(ListenerCallbackTest, AFailedRegistrationGivesBackItsCredits)
+{
+  auto * ts = rosidl_typesupport_cpp::get_message_type_support_handle<
+    test_msgs::msg::BasicTypes>();
+  qos.depth = 1;
+  auto pub_opts = rmw_get_default_publisher_options();
+  auto * pub = rmw_create_publisher(node, ts, "/listener_failed_watch", &qos, &pub_opts);
+  auto sub_opts = rmw_get_default_subscription_options();
+  auto * sub = rmw_create_subscription(node, ts, "/listener_failed_watch", &qos, &sub_opts);
+  ASSERT_NE(nullptr, pub);
+  ASSERT_NE(nullptr, sub);
+
+  test_msgs::msg::BasicTypes msg;
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  wait_on_subscription(sub);  // queued, no callback yet
+
+  g_unwatchable_fd = static_cast<rmw_uds::UdsSubscription *>(sub->data)->socket_fd;
+  const rmw_ret_t failed =
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &counter);
+  g_unwatchable_fd = -1;
+  rmw_reset_error();
+  EXPECT_EQ(RMW_RET_ERROR, failed);
+  EXPECT_EQ(1u, counter.events.load());  // the flush ran before the watch failed
+
+  CallbackCounter retry;
+  ASSERT_EQ(
+    RMW_RET_OK,
+    rmw_subscription_set_on_new_message_callback(sub, CallbackCounter::fire, &retry));
+  EXPECT_EQ(0u, retry.events.load());  // the entry was already reported
+
+  ASSERT_EQ(RMW_RET_OK, rmw_publish(pub, &msg, nullptr));
+  EXPECT_TRUE(await_events(retry));
 
   auto _s [[maybe_unused]] = rmw_destroy_subscription(node, sub);
   auto _p [[maybe_unused]] = rmw_destroy_publisher(node, pub);
