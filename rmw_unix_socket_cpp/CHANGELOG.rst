@@ -2,6 +2,17 @@
 Changelog for package rmw_unix_socket_cpp
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+
+**Fixed**
+
+* **A node or executor can outlive its context.** A second ``rclcpp::init``
+  finalizes the first context while nodes created from it may still be alive,
+  and destroying one afterwards crashed the process (#122). The sockets and the
+  registry mapping of a finalized context now stay open until its last node and
+  wait set are destroyed.
+
 0.7.0 (2026-12-11)
 ------------------
 
