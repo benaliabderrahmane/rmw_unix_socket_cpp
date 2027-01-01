@@ -174,7 +174,7 @@ That request is not honored as written. The kernel clamps the value to the syste
 
 The kernel stores twice the clamped request, and an `AF_UNIX` datagram must fit within that doubled buffer minus 32 bytes. On a stock kernel `wmem_max` is `212992` bytes (208 KiB), so the usable single-datagram payload is about 416 KiB, more than six times what the inline path ever carries. The receiving socket sets no size: `SO_RCVBUF`, and with it `net.core.rmem_max`, has no effect on a Unix datagram socket (unix(7)). Its queue is limited in datagrams, by `net.unix.max_dgram_qlen`.
 
-A message that exceeds the cap is not split or queued. `sendmsg()` fails immediately with `EMSGSIZE`, or with `ENOBUFS` from about 4 MB up where a raised `wmem_max` would allow the size. The transport treats this as a configuration error rather than transient backpressure, and the error message names the fix directly:
+A message that exceeds the cap is not split or queued. `sendmsg()` fails immediately with `EMSGSIZE`, or, on most kernels, with `ENOBUFS` from about 4 MB up where a raised `wmem_max` would allow the size. The transport treats this as a configuration error rather than transient backpressure, and the error message names the fix directly:
 
 ```
 UDS send to '%s' failed: message too big for a socket (%zu bytes incl. header).

@@ -622,8 +622,9 @@ TEST_F(QosTest, PublishReturnsErrorOnEMSGSIZE)
   auto _r2 [[maybe_unused]] = rmw_destroy_publisher(node, pub);
 }
 
-// With /dev/shm full, 5 MB cannot be sent at all: the socket refuses it with EMSGSIZE, or
-// with ENOBUFS on a host whose net.core.wmem_max was raised.
+// With /dev/shm full, the socket refuses 5 MB with EMSGSIZE, or with ENOBUFS on a host
+// whose net.core.wmem_max was raised. Some kernels then do send it, as on GitHub's ARM
+// machines. Either way publish() must not return OK for a message that is lost.
 TEST_F(QosTest, PublishReturnsErrorWhenOnlyShmCouldCarryTheMessage)
 {
   const auto seq_ts = rosidl_typesupport_cpp::get_message_type_support_handle<
@@ -639,9 +640,15 @@ TEST_F(QosTest, PublishReturnsErrorWhenOnlyShmCouldCarryTheMessage)
   msg.uint8_values.resize(5 * 1024 * 1024);
 
   setenv("RMW_UDS_TEST_FORCE_SHM_FAILURE", "1", 1);
-  EXPECT_EQ(RMW_RET_ERROR, rmw_publish(pub, &msg, nullptr));
+  const rmw_ret_t ret = rmw_publish(pub, &msg, nullptr);
   unsetenv("RMW_UDS_TEST_FORCE_SHM_FAILURE");
   rmw_reset_error();
+
+  test_msgs::msg::UnboundedSequences recv;
+  bool taken = false;
+  EXPECT_EQ(RMW_RET_OK, rmw_take(sub, &recv, &taken, nullptr));
+  EXPECT_EQ(taken ? RMW_RET_OK : RMW_RET_ERROR, ret);
+  EXPECT_EQ(taken ? msg.uint8_values.size() : 0u, recv.uint8_values.size());
 
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_subscription(node, sub));
   EXPECT_EQ(RMW_RET_OK, rmw_destroy_publisher(node, pub));

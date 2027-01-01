@@ -285,7 +285,7 @@ SendResult send_to(
   // caller supplies one) names the offending subscriber; the destination
   // path also encodes its prefix+pid (see make_socket_path).
   int err = errno;
-  // From about 4 MB up the kernel cannot allocate a datagram, whatever the send buffer
+  // From about 4 MB up most kernels cannot allocate a datagram, whatever the send buffer
   // allows. Such a message is only sent through a socket when /dev/shm is full.
   if (err == ENOBUFS && payload_size >= SHM_PAYLOAD_THRESHOLD) {
     err = EMSGSIZE;
