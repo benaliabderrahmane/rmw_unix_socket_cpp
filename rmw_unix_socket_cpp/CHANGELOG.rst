@@ -24,7 +24,7 @@ Forthcoming
 * **GitHub releases have no tarballs any more.** The packages come from the ROS
   repositories.
 * **A KEEP_LAST subscription no longer logs a warning when it drops its oldest
-  message.** That is what KEEP_LAST means. ``message_lost`` still counts it.
+  message.** That is what KEEP_LAST means.
 
 **Fixed**
 
