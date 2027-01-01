@@ -15,6 +15,7 @@
 #include "test_base.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -27,6 +28,12 @@
 #include "rmw/names_and_types.h"
 #include "rmw/qos_profiles.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/error_handling.h"
+#include "rmw/get_service_endpoint_info.h"
+#include "rosidl_typesupport_cpp/service_type_support.hpp"
+#include "test_msgs/srv/basic_types.hpp"
+#endif
 
 TEST_F(RmwUdsNodeTest, GetNodeNames)
 {
@@ -228,3 +235,89 @@ TEST_F(RmwUdsNodeTest, CompareGidsEqual)
   EXPECT_EQ(RMW_RET_OK, rmw_compare_gids_equal(&gid1, &gid2, &result));
   EXPECT_FALSE(result);
 }
+
+#if __has_include("rmw/get_service_endpoint_info.h")
+// Services and clients report the history and depth they were created with,
+// as publishers and subscriptions do.
+TEST_F(RmwUdsNodeTest, InfoByServiceReportsHistoryAndDepth)
+{
+  auto * ts = rosidl_typesupport_cpp::get_service_type_support_handle<
+    test_msgs::srv::BasicTypes>();
+  rmw_qos_profile_t qos = rmw_qos_profile_services_default;
+  qos.history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
+  qos.depth = 7;
+  auto * srv = rmw_create_service(node, ts, "/info_by_service", &qos);
+  auto * cli = rmw_create_client(node, ts, "/info_by_service", &qos);
+  ASSERT_NE(nullptr, srv);
+  ASSERT_NE(nullptr, cli);
+
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  for (bool servers : {true, false}) {
+    auto info = rmw_get_zero_initialized_service_endpoint_info_array();
+    ASSERT_EQ(
+      RMW_RET_OK, servers ?
+      rmw_get_servers_info_by_service(node, &alloc, "/info_by_service", false, &info) :
+      rmw_get_clients_info_by_service(node, &alloc, "/info_by_service", false, &info));
+    ASSERT_EQ(1u, info.size);
+    EXPECT_EQ(RMW_QOS_POLICY_HISTORY_KEEP_LAST, info.info_array[0].qos_profiles[0].history);
+    EXPECT_EQ(7u, info.info_array[0].qos_profiles[0].depth);
+    EXPECT_EQ(RMW_RET_OK, rmw_service_endpoint_info_array_fini(&info, &alloc));
+  }
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_client(node, cli));
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
+}
+
+// Allocates while *state is positive, counting it down, then fails.
+static void * allocate_then_fail(size_t size, void * state)
+{
+  auto * left = static_cast<int *>(state);
+  return (*left)-- > 0 ? std::malloc(size) : nullptr;
+}
+
+// The array is allocated and the first name copy fails: that failure is
+// reported as RMW_RET_BAD_ALLOC, not RMW_RET_ERROR.
+TEST_F(RmwUdsNodeTest, InfoByServiceReportsBadAllocFromSetters)
+{
+  auto * ts = rosidl_typesupport_cpp::get_service_type_support_handle<
+    test_msgs::srv::BasicTypes>();
+  auto * srv = rmw_create_service(node, ts, "/info_by_service_oom", &rmw_qos_profile_services_default);
+  ASSERT_NE(nullptr, srv);
+
+  int left = 1;
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  alloc.allocate = allocate_then_fail;
+  alloc.state = &left;
+  auto info = rmw_get_zero_initialized_service_endpoint_info_array();
+  EXPECT_EQ(
+    RMW_RET_BAD_ALLOC,
+    rmw_get_servers_info_by_service(node, &alloc, "/info_by_service_oom", false, &info));
+  EXPECT_EQ(nullptr, info.info_array);
+  rmw_reset_error();
+
+  EXPECT_EQ(RMW_RET_OK, rmw_destroy_service(node, srv));
+}
+
+// A valid allocator may return null for a zero-size request.
+static void * null_for_zero_allocate(size_t size, void *)
+{
+  return size ? std::malloc(size) : nullptr;
+}
+
+// With no endpoint the result is empty and nothing is allocated, as rmw_dds_common returns it.
+TEST_F(RmwUdsNodeTest, InfoByServiceWithoutEndpointsAllocatesNothing)
+{
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  alloc.allocate = null_for_zero_allocate;
+  for (bool servers : {true, false}) {
+    auto info = rmw_get_zero_initialized_service_endpoint_info_array();
+    EXPECT_EQ(
+      RMW_RET_OK, servers ?
+      rmw_get_servers_info_by_service(node, &alloc, "/no_such_service", false, &info) :
+      rmw_get_clients_info_by_service(node, &alloc, "/no_such_service", false, &info));
+    EXPECT_EQ(0u, info.size);
+    EXPECT_EQ(nullptr, info.info_array);
+  }
+  rmw_reset_error();
+}
+#endif
